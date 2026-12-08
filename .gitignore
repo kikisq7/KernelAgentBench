@@ -27,3 +27,4 @@ results/*
 
 julia/LocalPreferences.toml
 julia/test/results/
+qr/results/
