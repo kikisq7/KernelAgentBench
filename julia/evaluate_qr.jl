@@ -179,12 +179,11 @@ function time_case(A, warmups, repetitions, atol, rtol)
             push!(baseline_samples, ms)
         end
     end
-    ok, max_abs, rel, recon, orth = acceptable(A, Q, R, Qb, Rb, atol, rtol)
+    ok, max_abs, rel, _, _ = acceptable(A, Q, R, Qb, Rb, atol, rtol)
     baseline_median = median(baseline_samples)
     candidate_median = median(candidate_samples)
     return Dict(
         "shape" => [size(A, 1), size(A, 2)],
-        "dtype" => string(eltype(A)),
         "baseline_samples_ms" => baseline_samples,
         "candidate_samples_ms" => candidate_samples,
         "baseline_median_ms" => baseline_median,
@@ -195,8 +194,6 @@ function time_case(A, warmups, repetitions, atol, rtol)
         "correct" => ok,
         "max_abs_error" => max_abs,
         "relative_l2_error" => rel,
-        "reconstruction" => recon,
-        "orthogonality" => orth,
         "timer" => on_cuda(DEVICE) ? "cuda_event" : "cpu_ns",
     )
 end
@@ -230,6 +227,8 @@ function main()
     rtol32 = parse(Float64, get(OPTIONS, "float32-rtol", "1e-5"))
     output = get(OPTIONS, "output", joinpath(ROOT, "qr", "results", "qr-$(BACKEND).json"))
     candidate_id = get(OPTIONS, "candidate-id", "qr-$(BACKEND)-baseline")
+    language = get(OPTIONS, "language", BACKEND == "cpu" ? "julia-cpu" : "julia-ka")
+    evaluator_version = "householder-qr-julia-$(BACKEND)-v1"
 
     correctness = Dict[]
     index = 0
@@ -250,21 +249,22 @@ function main()
 
     speedups = [row["speedup"] for row in workloads if row["correct"]]
     geomean = isempty(speedups) ? nothing : exp(sum(log, speedups) / length(speedups))
+    correct = all(row["correct"] for row in correctness) && all(row["correct"] for row in workloads)
     record = Dict(
         "schema_version" => "3.0",
         "candidate_id" => candidate_id,
-        "language" => BACKEND == "cpu" ? "julia-cpu" : "julia-ka",
+        "language" => language,
         "backend" => BACKEND,
-        "kernel_family" => "householder_qr",
-        "created_at" => Dates.format(now(), "yyyy-mm-ddTHH:MM:SS"),
-        "correct" => all(row["correct"] for row in correctness) && all(row["correct"] for row in workloads),
-        "status" => "passed",
+        "evaluator_version" => evaluator_version,
+        "created_at" => string(Dates.now(Dates.UTC)),
+        "correct" => correct,
+        "status" => correct ? "passed" : "failed",
         "geometric_mean_speedup" => geomean,
         "correctness_cases" => correctness,
         "workloads" => workloads,
         "environment" => environment_metadata(),
+        "error" => nothing,
     )
-    record["status"] = record["correct"] ? "passed" : "failed"
     mkpath(dirname(output))
     open(output, "w") do io
         JSON3.write(io, record)
