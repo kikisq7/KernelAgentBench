@@ -127,7 +127,7 @@ class LanguageTarget(StrictModel):
     prompt_path: str
     backend: Literal["cpu", "cuda", "ka", "opencl", "triton", "cubecl"] = "ka"
     # Which solver the evaluator builds. Same language id can exist in two studies.
-    kernel_family: Literal["gray_scott", "gray_scott_3d"] = "gray_scott"
+    kernel_family: Literal["gray_scott", "gray_scott_3d", "householder_qr"] = "gray_scott"
     requires_gpu: bool = True
     evaluate_locally: bool = False
     workspace_paths: list[str] = Field(default_factory=list)
@@ -252,7 +252,7 @@ class CandidateManifest(StrictModel):
     task_version: str
     study_hash: str
     prompt_sha256: str
-    kernel_family: Literal["gray_scott", "gray_scott_3d"] = "gray_scott"
+    kernel_family: Literal["gray_scott", "gray_scott_3d", "householder_qr"] = "gray_scott"
     evaluation: EvaluationConfig
 
 

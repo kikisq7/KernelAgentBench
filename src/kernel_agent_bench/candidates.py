@@ -19,6 +19,7 @@ TRIAL_INPUT_PATHS = (
     "prompts",
     "stencil2d",
     "stencil3d",
+    "qr",
 )
 
 

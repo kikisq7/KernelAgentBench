@@ -409,6 +409,12 @@ def julia_3d_command(workspace: Path, threads: int) -> list[str]:
     return command
 
 
+def julia_qr_command(workspace: Path, threads: int) -> list[str]:
+    command = julia_command(workspace, threads)
+    command[-1] = str(workspace / "julia" / "evaluate_qr.jl")
+    return command
+
+
 def _run_local_evaluator(command: list[str], workspace: Path, output: Path) -> Path:
     completed = subprocess.run(
         command,
@@ -565,6 +571,14 @@ def evaluate_candidate_local(project: Path, workspace: Path, bundle: Path) -> Pa
     )
     output = project / "results" / f"{manifest.candidate_id}.json"
     output.parent.mkdir(parents=True, exist_ok=True)
+    if manifest.kernel_family == "householder_qr":
+        command = [
+            *julia_qr_command(workspace, manifest.evaluation.cpu_threads),
+            *manifest_evaluator_args(manifest, output),
+        ]
+        if manifest.language == "julia-ka":
+            command.extend(["--device", "cuda"])
+        return _run_local_evaluator(command, workspace, output)
     if manifest.kernel_family == "gray_scott_3d":
         return _evaluate_3d_local(project, workspace, manifest, output)
     if manifest.language == "cpp-cpu":
@@ -683,6 +697,16 @@ unset CUDA_HOME
     evaluator_args = manifest_evaluator_args(manifest, _normalize_abs(result))
     if manifest.kernel_family == "gray_scott_3d":
         command = _remote_3d_command(manifest, relative_project.as_posix(), evaluator_args)
+    elif manifest.kernel_family == "householder_qr":
+        executable = [
+            "julia",
+            f"--project={relative_project}/julia",
+            f"{relative_project}/julia/evaluate_qr.jl",
+        ]
+        qr_args = list(evaluator_args)
+        if manifest.language == "julia-ka":
+            qr_args.extend(["--device", "cuda"])
+        command = " ".join(shlex.quote(value) for value in executable + qr_args)
     elif is_julia_language(manifest.language):
         executable = [
             "julia",
