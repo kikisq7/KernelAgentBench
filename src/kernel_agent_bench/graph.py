@@ -555,6 +555,7 @@ class TrialGraph:
             updates = {
                 "salloc_job_id": current.salloc_job_id.strip(),
                 "scratch_root": current.scratch_root,
+                "exclude": current.exclude.strip(),
             }
             orcd = orcd.model_copy(update=updates)
         with trace_span(

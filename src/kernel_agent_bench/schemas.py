@@ -196,6 +196,8 @@ class OrcdConfig(StrictModel):
     account: str = ""
     qos: str = ""
     reservation: str = ""
+    # Slurm --exclude list. node2433 returns CUDA_ERROR_SYSTEM_NOT_READY.
+    exclude: str = ""
     email: str = ""
     scratch_root: str
     ssh_host: str

@@ -648,18 +648,28 @@ def render_slurm(
     relative_project = _normalize_abs(project).relative_to(repository)
     scratch = Path(config.scratch_root) / "kernel-agent-bench"
     setup = "\n".join(config.setup_commands)
+    if is_julia_language(manifest.language) and julia_backend_for_language(manifest.language) in {
+        "cuda",
+        "ka",
+    }:
+        # module purge drops Slurm's CUDA_VISIBLE_DEVICES. An empty value
+        # means no device, which makes CUDA.functional() false on the H200.
+        setup = (
+            'if [ -n "${CUDA_VISIBLE_DEVICES+x}" ]; then _kab_cvd_set=1; _kab_cvd=$CUDA_VISIBLE_DEVICES; '
+            "else _kab_cvd_set=0; fi\n"
+            + setup
+            + "\n"
+            + 'if [ "$_kab_cvd_set" = 1 ]; then export CUDA_VISIBLE_DEVICES="$_kab_cvd"; '
+            "else unset CUDA_VISIBLE_DEVICES; fi"
+        )
     if is_julia_language(manifest.language):
         julia_project = f"{relative_project}/julia"
-        setup = (
-            setup
-            + ("\n" if setup else "")
-            + f"julia --project={shlex.quote(julia_project)} "
-            + "-e 'using Pkg; Pkg.instantiate()'"
-        )
-        # module load cuda puts the toolkit on LD_LIBRARY_PATH. CUDA.jl then
-        # loads nvJitLink from that path, and cuModuleLoadDataEx reports
-        # KernelException while linking the candidate. That is the loader,
-        # not the candidate. Drop the toolkit path so CUDA.jl uses its artifacts.
+        # module load cuda puts the toolkit on LD_LIBRARY_PATH. Instantiating
+        # while that toolkit is visible makes CUDA.jl bind to it; unsetting
+        # CUDA_HOME afterwards then leaves CUDA.functional() false. Strip the
+        # toolkit first, as the working QR baseline job does, so CUDA.jl uses
+        # its artifacts. Leaving the toolkit on the path also makes
+        # cuModuleLoadDataEx fail with KernelException while linking.
         if julia_backend_for_language(manifest.language) in {"cuda", "ka"}:
             setup += """
 _kab_ld=""
@@ -675,6 +685,31 @@ unset IFS
 export LD_LIBRARY_PATH="$_kab_ld"
 unset CUDA_HOME
 """
+        setup = (
+            setup
+            + ("\n" if setup else "")
+            + f"julia --project={shlex.quote(julia_project)} "
+            + "-e 'using Pkg; Pkg.instantiate()'"
+        )
+        # A login-node precompile records CUDA_Runtime_jll as cuda=none.
+        # Instantiate then reuses that cache on the H200, so CUDA.functional()
+        # stays false. Recompile the runtime JLL in this process; the evaluator
+        # is a new Julia process and loads the rebuilt cache.
+        if julia_backend_for_language(manifest.language) in {"cuda", "ka"}:
+            setup += (
+                "\n"
+                + f"julia --project={shlex.quote(julia_project)} -e "
+                + shlex.quote(
+                    "import CUDA\n"
+                    'println(stderr, "CUDA_VISIBLE_DEVICES=" * get(ENV, "CUDA_VISIBLE_DEVICES", "<unset>"))\n'
+                    "if !CUDA.functional()\n"
+                    '    reason = try; CUDA.functional(true); "unknown"; catch err; sprint(showerror, err); end\n'
+                    '    println(stderr, "CUDA.functional() is false: ", reason)\n'
+                    '    println(stderr, "recompiling CUDA_Runtime_jll on this node")\n'
+                    '    Base.compilecache(Base.PkgId(Base.UUID("76a88914-d11a-5bdc-97e0-2f5a05c973a2"), "CUDA_Runtime_jll"))\n'
+                    "end\n"
+                )
+            )
     elif manifest.language == "cpp":
         setup = setup + ("\n" if setup else "") + "module load gcc"
     elif manifest.language == "python-triton":
@@ -765,6 +800,7 @@ unset CUDA_HOME
             _directive("account", config.account),
             _directive("qos", config.qos),
             _directive("reservation", config.reservation),
+            _directive("exclude", config.exclude),
             _directive("mail-user", config.email),
             _directive("mail-type", "END,FAIL" if config.email else ""),
             _directive("output", str(project / "results" / "slurm-%j.out")),
@@ -1006,19 +1042,40 @@ def wait_until_salloc_running(config: OrcdConfig, *, poll_seconds: int = 30) -> 
         raise RuntimeError(f"held salloc {job_id} ended in {state or 'missing'}")
 
 
+def slurm_accounting_state(config: OrcdConfig, job_id: str) -> str:
+    """Allocation state from sacct. Empty when the job is not in accounting yet."""
+    try:
+        output = _ssh_stdout(
+            config,
+            f"sacct -j {shlex.quote(job_id)} -n -X -o State",
+        )
+    except RuntimeError:
+        return ""
+    return output.split()[0] if output else ""
+
+
 def wait_for_slurm_job(config: OrcdConfig, job_id: str, *, poll_seconds: int = 30) -> str:
-    """Poll with short SSH commands so the mux is not held open like salloc."""
-    last_state = ""
+    """Poll with short SSH commands so the mux is not held open like salloc.
+
+    An empty squeue is not completion. A just-submitted job, or a job that
+    squeue misses for one poll, is still running. sacct is the terminal record.
+    """
     while True:
         try:
-            last_state = _ssh_stdout(config, f"squeue -j {shlex.quote(job_id)} -h -o %T")
+            queued = _ssh_stdout(config, f"squeue -j {shlex.quote(job_id)} -h -o %T")
         except RuntimeError as exc:
-            if "Invalid job id" in str(exc) or "slurm_load_jobs error" in str(exc):
-                return "COMPLETED"
-            probe_ssh(config)
-            last_state = _ssh_stdout(config, f"squeue -j {shlex.quote(job_id)} -h -o %T")
-        state = last_state.split()[0] if last_state else "COMPLETED"
-        if state in _TERMINAL_SLURM or not last_state:
+            if "Invalid job id" not in str(exc) and "slurm_load_jobs error" not in str(exc):
+                probe_ssh(config)
+                queued = _ssh_stdout(config, f"squeue -j {shlex.quote(job_id)} -h -o %T")
+            else:
+                queued = ""
+        state = queued.split()[0] if queued else ""
+        if not state:
+            state = slurm_accounting_state(config, job_id)
+            if not state:
+                time.sleep(poll_seconds)
+                continue
+        if state in _TERMINAL_SLURM:
             return state
         time.sleep(poll_seconds)
 

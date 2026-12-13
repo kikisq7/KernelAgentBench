@@ -345,6 +345,7 @@ def test_slurm_renderer_freezes_candidate_evaluation(
     assert f"--language {language}" in script
     if language in {"julia-cuda", "julia-ka"}:
         assert "unset CUDA_HOME" in script
+        assert script.index("unset CUDA_HOME") < script.index("Pkg.instantiate()")
         assert script.index("unset CUDA_HOME") < script.index(expected_command)
     else:
         assert "unset CUDA_HOME" not in script
