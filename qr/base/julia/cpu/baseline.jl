@@ -1,9 +1,10 @@
 module HouseholderQRBaseline
 
-# Unblocked Householder QR with an explicit full Q.
+# CPU Householder QR as supplied: unblocked, with an explicit full Q.
 # A = Q * R, Q is m×m and orthogonal, R is m×n and upper triangular.
 # The reflector is the stable choice H x = -sign(x_1) ||x|| e_1.
 # A zero active column is left unchanged.
+# householder_qr is the supplied function, line for line.
 
 using LinearAlgebra
 
@@ -13,22 +14,20 @@ function householder_qr(A::AbstractMatrix{T}) where {T<:Real}
     R = Matrix{float(T)}(A)
     m, n = size(R)
     Q = Matrix{eltype(R)}(I, m, m)
-    FT = eltype(R)
 
     for k in 1:min(m, n)
-        # Owning copy. The trailing update below writes this column.
-        v = FT.(R[k:end, k])
+        v = R[k:end, k]                  # copy the active column
         s = norm(v)
         iszero(s) && continue
 
         v ./= s
-        v[1] += copysign(one(s), v[1])
+        v[1] += copysign(one(s), v[1])   # avoid cancellation
         v ./= norm(v)
 
         B = @view R[k:end, k:end]
         U = @view Q[:, k:end]
-        B .-= 2 .* (v * (v' * B))
-        U .-= 2 .* ((U * v) * v')
+        B .-= 2 .* (v * (v' * B))        # R ← H R
+        U .-= 2 .* ((U * v) * v')        # Q ← Q H
     end
 
     return Q, triu!(R)

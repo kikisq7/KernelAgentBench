@@ -1,7 +1,8 @@
 #!/bin/sh
-# Correctness for the CPU Householder baseline and the same algorithm on the
-# KernelAbstractions CPU backend. GPU timing is a separate evaluate_qr.jl run
-# with --backend ka --device cuda.
+# Correctness checks for the Householder QR baselines and candidates, like
+# stencil3d/verify/run.sh. The KernelAbstractions test also runs on CUDA when
+# this machine has a working GPU.
 set -eu
 cd "$(dirname "$0")/../.."
-julia --threads=4 --project=julia julia/test/runtests_qr.jl
+julia --threads=4 --project=julia julia/test/runtests_qr.jl cpu
+julia --threads=4 --project=julia julia/test/runtests_qr.jl ka

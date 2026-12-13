@@ -1,9 +1,13 @@
 #!/usr/bin/env julia
 
-# Score a Householder QR candidate against its own baseline.
-# Correctness is the factorization (A ≈ Q R, Q orthogonal, R upper triangular)
-# and a direct match of the candidate factors to the baseline factors.
-# The timed region is one factorization, after prepare has copied the matrix.
+# Score a Householder QR candidate against its own baseline, the same way
+# evaluate_3d.jl scores Gray-Scott:
+# * prepare_* puts A on the device; run_* is the timed factorization;
+#   *_factors brings Q and R back. Only run_* is inside the timer.
+# * Correctness is a hard gate, in Float32 and Float64, against the baseline's
+#   Q and R (isapprox, per-dtype tolerance), plus exact upper-triangular R.
+#   Timed runs only happen when every correctness case passes.
+# * The last timed run of each size is checked again in Float64.
 
 using Dates
 using JSON3
@@ -32,294 +36,293 @@ parse_shapes(value) = [
 const OPTIONS = parse_args(ARGS)
 const BACKEND = get(OPTIONS, "backend", "cpu")
 BACKEND in ("cpu", "ka") || error("backend must be cpu or ka")
+# The scored KernelAbstractions device is the H200. --device cpu runs the same
+# kernels on the KernelAbstractions CPU backend.
+const REQUESTED_DEVICE = lowercase(get(OPTIONS, "device", BACKEND == "ka" ? "cuda" : "cpu"))
 
+if BACKEND == "ka"
+    using KernelAbstractions
+    if REQUESTED_DEVICE in ("cuda", "auto")
+        # Top level, so CUDABackend() is not a newer world age than this script.
+        using CUDA
+    end
+end
 include(joinpath(ROOT, "qr", "base", "julia", BACKEND, "baseline.jl"))
 include(joinpath(ROOT, "qr", "optimized", "julia", BACKEND, "candidate.jl"))
 using .HouseholderQRBaseline
 using .HouseholderQRCandidate
-# The scored KernelAbstractions device is the H200. Pass --device cpu to run
-# the same kernels on the KernelAbstractions CPU backend.
-const REQUESTED_DEVICE = get(OPTIONS, "device", BACKEND == "ka" ? "cuda" : "cpu")
-if BACKEND == "ka"
-    using KernelAbstractions
-    if REQUESTED_DEVICE == "cuda"
-        # Load CUDA at top level. Loading it inside select_device would make
-        # CUDABackend() a newer world age than this script.
-        using CUDA
-    end
-end
 
-function select_device(backend, requested)
-    backend == "cpu" && return nothing
-    requested in ("cpu", "auto") && return KernelAbstractions.CPU()
-    if requested == "cuda"
+# Device selection is outside the scoring try below. A node whose GPU does not
+# come up crashes the job, which leaves the trial resumable, instead of
+# recording an error against the candidate.
+function select_device()
+    BACKEND == "cpu" && return nothing
+    REQUESTED_DEVICE == "cpu" && return KernelAbstractions.CPU()
+    if REQUESTED_DEVICE in ("cuda", "auto")
         CUDA.functional() || error("CUDA was requested but CUDA.functional() is false")
         return CUDABackend()
     end
-    error("unknown QR device $(requested)")
+    error("unknown QR device $(REQUESTED_DEVICE)")
 end
 
-const DEVICE = select_device(BACKEND, REQUESTED_DEVICE)
+const DEVICE = select_device()
+on_cuda() = DEVICE !== nothing && nameof(typeof(DEVICE)) == :CUDABackend
+timer_name() = on_cuda() ? "cuda_event" : "cpu_ns"
 
-function prepare(which, A)
-    if DEVICE === nothing
-        return which == :baseline ? prepare_baseline(A) : prepare_candidate(A)
-    end
-    return which == :baseline ? prepare_baseline(A; backend=DEVICE) : prepare_candidate(A; backend=DEVICE)
+prepare(which, A) = DEVICE === nothing ?
+    (which == :baseline ? prepare_baseline(A) : prepare_candidate(A)) :
+    (which == :baseline ? prepare_baseline(A; backend=DEVICE) : prepare_candidate(A; backend=DEVICE))
+run!(which, state) = which == :baseline ? run_baseline!(state) : run_candidate!(state)
+factors(which, state) = which == :baseline ? baseline_factors(state) : candidate_factors(state)
+
+function synchronize_device()
+    DEVICE === nothing && return nothing
+    KernelAbstractions.synchronize(DEVICE)
+    return nothing
 end
 
-function factors_of(which, state)
-    return which == :baseline ? baseline_factors(state) : candidate_factors(state)
-end
-
-function run!(which, state)
-    return which == :baseline ? run_baseline!(state) : run_candidate!(state)
-end
-
-function residual(A, Q, R)
-    scale = max(norm(A), one(real(eltype(Q))))
-    orth = norm(Q'Q - I(size(Q, 1)))
-    recon = norm(A - Q * R)
-    return recon / scale, orth
-end
-
-function match_error(Q, R, Qb, Rb)
-    max_abs = max(maximum(abs.(Q .- Qb)), maximum(abs.(R .- Rb)))
-    denom = max(norm(Qb), norm(Rb), one(eltype(Qb)))
-    rel = max(norm(Q - Qb), norm(R - Rb)) / denom
-    return max_abs, rel
-end
-
-function acceptable(A, Q, R, Qb, Rb, atol, rtol; compare_factors=true)
-    recon, orth = residual(A, Q, R)
-    max_abs, rel = match_error(Q, R, Qb, Rb)
-    m = size(A, 1)
-    math_ok = recon <= atol + rtol && orth <= atol + rtol * sqrt(m) && tril(R, -1) == zero(R)
-    # A numerically dependent column has no unique null-space basis: the
-    # reflector there is built from rounding noise, so two correct
-    # reassociations return different Q columns. Those cases are judged on the
-    # factorization alone (A = QR, QᵀQ = I, R triangular), not on matching the
-    # baseline's Q.
-    match_ok = !compare_factors || (
-        max_abs <= atol + rtol * max(maximum(abs, Qb), maximum(abs, Rb), one(eltype(Qb))) &&
-        rel <= rtol
-    )
-    return math_ok && match_ok && all(isfinite, Q) && all(isfinite, R), max_abs, rel, recon, orth
-end
-
-function on_cuda(device)
-    return device !== nothing && nameof(typeof(device)) == :CUDABackend
-end
-
-function cuda_elapsed_ms(f)
-    cuda = getfield(Main, :CUDA)
-    cuda.synchronize()
-    start = cuda.CuEvent()
-    stop = cuda.CuEvent()
-    cuda.record(start)
-    f()
-    cuda.record(stop)
-    cuda.synchronize(stop)
-    # CUDA.elapsed reports seconds. cuEventElapsedTime is milliseconds.
-    return Float64(cuda.elapsed(start, stop) * 1000)
-end
-
-function timed_ms(which, A)
-    state = prepare(which, A)
-    if on_cuda(DEVICE)
-        ms = cuda_elapsed_ms(() -> run!(which, state))
-    else
-        started = time_ns()
+# Same shape as timing_gpu.jl's timed_run!: CUDA events on the H200, the host
+# clock after a device synchronize everywhere else.
+function timed_run!(which, state)
+    synchronize_device()
+    if on_cuda()
+        # CUDA.@elapsed, written out: the macro cannot expand when CUDA is not loaded.
+        cuda = getfield(Main, :CUDA)
+        start, stop = cuda.CuEvent(), cuda.CuEvent()
+        cuda.record(start)
         run!(which, state)
-        ms = Float64((time_ns() - started) / 1e6)
+        cuda.record(stop)
+        cuda.synchronize(stop)
+        return Float64(cuda.elapsed(start, stop) * 1000)
     end
-    return ms, factors_of(which, state)
+    started = time_ns()
+    run!(which, state)
+    synchronize_device()
+    return Float64((time_ns() - started) / 1e6)
 end
 
-function correctness_matrix(T, shape, index)
-    rng = Random.MersenneTwister(20260918 + index)
+function host_factors(which, state)
+    synchronize_device()
+    Q, R = factors(which, state)
+    return Array(Q), Array(R)
+end
+
+function run_both(A)
+    baseline_state = prepare(:baseline, A)
+    candidate_state = prepare(:candidate, A)
+    run!(:baseline, baseline_state)
+    run!(:candidate, candidate_state)
+    return host_factors(:baseline, baseline_state), host_factors(:candidate, candidate_state)
+end
+
+function errors(Q, R, Qb, Rb)
+    max_abs = max(maximum(abs.(Q .- Qb); init=0.0), maximum(abs.(R .- Rb); init=0.0))
+    relative = max(
+        norm(Q - Qb) / max(norm(Qb), floatmin(Float64)),
+        norm(R - Rb) / max(norm(Rb), floatmin(Float64)),
+    )
+    return Float64(max_abs), Float64(relative)
+end
+
+function matches(A, Q, R, Qb, Rb, atol, rtol)
+    m, n = size(A)
+    T = eltype(A)
+    return eltype(Q) == T && eltype(R) == T &&
+           size(Q) == (m, m) && size(R) == (m, n) &&
+           all(isfinite, Q) && all(isfinite, R) &&
+           all(iszero, tril(R, -1)) &&
+           isapprox(Q, Qb; atol=atol, rtol=rtol) &&
+           isapprox(R, Rb; atol=atol, rtol=rtol)
+end
+
+function factorization_residuals(A, Q, R)
+    scale = max(norm(A), one(eltype(A)))
+    return Float64(norm(A - Q * R) / scale), Float64(norm(Q'Q - I(size(Q, 1))))
+end
+
+# Gaussian entries, the same values in both dtypes. The 8x8 case has an exact
+# zero column, which the reflector loop must skip.
+function correctness_matrix(shape, dtype)
     m, n = shape
-    A = randn(rng, T, m, n)
-    # Same structural cases for Float32 and Float64. An exact zero column must
-    # be skipped; a copied column is a numerical null space.
-    if (m, n) == (8, 8)
-        A[:, 2] .= 0
-    elseif (m, n) == (17, 13)
-        A[:, 3] .= A[:, 1]
+    A = randn(MersenneTwister(20260918 + 1000m + n), Float64, m, n)
+    (m, n) == (8, 8) && (A[:, 2] .= 0)
+    return dtype.(A)
+end
+
+function parse_dtypes(text)
+    names = filter(!isempty, split(text, ','))
+    isempty(names) && error("correctness-dtypes is empty")
+    return map(names) do name
+        name == "Float32" && return Float32
+        name == "Float64" && return Float64
+        error("unknown dtype $name")
     end
-    return A
 end
 
-function check_case(A, atol, rtol)
-    Qb, Rb = timed_ms(:baseline, A)[2]
-    Q, R = timed_ms(:candidate, A)[2]
-    # 17x13 has a repeated column (see correctness_matrix): factors are not unique.
-    ok, max_abs, rel, recon, orth = acceptable(
-        A, Q, R, Qb, Rb, atol, rtol; compare_factors=size(A) != (17, 13),
-    )
-    return Dict(
-        "shape" => [size(A, 1), size(A, 2)],
-        "dtype" => string(eltype(A)),
-        "correct" => ok,
-        "max_abs_error" => max_abs,
-        "relative_l2_error" => rel,
-        "reconstruction" => recon,
-        "orthogonality" => orth,
-    )
+function candidate_correctness(shapes, atol, rtol, dtypes)
+    cases = []
+    for dtype in dtypes, shape in shapes
+        case_atol = dtype == Float32 ? 1e-5 : atol
+        case_rtol = dtype == Float32 ? 1e-5 : rtol
+        A = correctness_matrix(shape, dtype)
+        (Qb, Rb), (Q, R) = run_both(A)
+        max_abs, relative = errors(Q, R, Qb, Rb)
+        reconstruction, orthogonality = factorization_residuals(A, Q, R)
+        push!(cases, Dict(
+            "dtype" => string(dtype), "shape" => collect(shape),
+            "correct" => matches(A, Q, R, Qb, Rb, case_atol, case_rtol),
+            "atol" => case_atol, "rtol" => case_rtol,
+            "max_abs_error" => max_abs, "relative_l2_error" => relative,
+            "reconstruction" => reconstruction, "orthogonality" => orthogonality,
+        ))
+    end
+    return all(case["correct"] for case in cases), cases
 end
 
-function time_case(A, warmups, repetitions, atol, rtol)
+function benchmark_workload(shape, warmups, repetitions, atol, rtol)
+    A = randn(MersenneTwister(7 + 1000shape[1] + shape[2]), Float64, shape...)
     for _ in 1:warmups
-        timed_ms(:baseline, A)
-        timed_ms(:candidate, A)
+        timed_run!(:baseline, prepare(:baseline, A))
+        timed_run!(:candidate, prepare(:candidate, A))
     end
     baseline_samples = Float64[]
     candidate_samples = Float64[]
-    Qb = Rb = Q = R = nothing
+    last_baseline = last_candidate = nothing
     for repetition in 1:repetitions
+        baseline_state = prepare(:baseline, A)
+        candidate_state = prepare(:candidate, A)
         if isodd(repetition)
-            ms, (Qb, Rb) = timed_ms(:baseline, A)
-            push!(baseline_samples, ms)
-            ms, (Q, R) = timed_ms(:candidate, A)
-            push!(candidate_samples, ms)
+            push!(baseline_samples, timed_run!(:baseline, baseline_state))
+            push!(candidate_samples, timed_run!(:candidate, candidate_state))
         else
-            ms, (Q, R) = timed_ms(:candidate, A)
-            push!(candidate_samples, ms)
-            ms, (Qb, Rb) = timed_ms(:baseline, A)
-            push!(baseline_samples, ms)
+            push!(candidate_samples, timed_run!(:candidate, candidate_state))
+            push!(baseline_samples, timed_run!(:baseline, baseline_state))
         end
+        last_baseline, last_candidate = baseline_state, candidate_state
     end
-    ok, max_abs, rel, _, _ = acceptable(A, Q, R, Qb, Rb, atol, rtol)
-    baseline_median = median(baseline_samples)
-    candidate_median = median(candidate_samples)
+    # Readback is not timed. It is recorded so work moved out of run_candidate!
+    # into candidate_factors shows up.
+    started = time_ns()
+    Qb, Rb = host_factors(:baseline, last_baseline)
+    baseline_factors_ms = (time_ns() - started) / 1e6
+    started = time_ns()
+    Q, R = host_factors(:candidate, last_candidate)
+    candidate_factors_ms = (time_ns() - started) / 1e6
+    max_abs, relative = errors(Q, R, Qb, Rb)
+    baseline_median, candidate_median = median(baseline_samples), median(candidate_samples)
     return Dict(
-        "shape" => [size(A, 1), size(A, 2)],
+        "shape" => collect(shape),
         "baseline_samples_ms" => baseline_samples,
         "candidate_samples_ms" => candidate_samples,
         "baseline_median_ms" => baseline_median,
         "candidate_median_ms" => candidate_median,
         "baseline_std_ms" => length(baseline_samples) > 1 ? std(baseline_samples) : 0.0,
         "candidate_std_ms" => length(candidate_samples) > 1 ? std(candidate_samples) : 0.0,
+        "baseline_factors_ms" => baseline_factors_ms,
+        "candidate_factors_ms" => candidate_factors_ms,
         "speedup" => baseline_median / candidate_median,
-        "correct" => ok,
+        "correct" => matches(A, Q, R, Qb, Rb, atol, rtol),
         "max_abs_error" => max_abs,
-        "relative_l2_error" => rel,
-        "timer" => on_cuda(DEVICE) ? "cuda_event" : "cpu_ns",
+        "relative_l2_error" => relative,
+        "timer" => timer_name(),
     )
 end
 
 function environment_metadata()
     meta = Dict{String,Any}(
+        "backend" => BACKEND,
         "hostname" => gethostname(),
         "julia_version" => string(VERSION),
         "julia_threads" => Threads.nthreads(),
-        "device" => DEVICE === nothing ? "cpu" : string(typeof(DEVICE)),
-        "timer" => on_cuda(DEVICE) ? "cuda_event" : "cpu_ns",
+        "device" => DEVICE === nothing ? "cpu" : string(nameof(typeof(DEVICE))),
+        "timer" => timer_name(),
     )
-    if on_cuda(DEVICE)
-        cuda = getfield(Main, :CUDA)
-        meta["gpu_name"] = cuda.name(cuda.device())
-        meta["gpu_capability"] = string(cuda.capability(cuda.device()))
+    if on_cuda()
+        meta["gpu_name"] = CUDA.name(CUDA.device())
+        meta["gpu_capability"] = string(CUDA.capability(CUDA.device()))
     end
     return meta
 end
 
 function main()
+    options = OPTIONS
+    language = get(options, "language", BACKEND == "cpu" ? "julia-cpu" : "julia-ka")
+    candidate_id = get(options, "candidate-id", "manual")
+    output = get(options, "output", joinpath(ROOT, "results", "$candidate_id.json"))
+    performance_shapes = parse_shapes(get(options, "shapes", "256x256,512x512,1024x1024"))
     correctness_shapes = parse_shapes(get(
-        OPTIONS, "correctness-shapes", "1x1,1x4,4x1,3x5,5x3,8x8,17x13",
+        options, "correctness-shapes", "1x1,1x4,4x1,3x5,5x3,8x8,17x13",
     ))
-    performance_shapes = parse_shapes(get(OPTIONS, "shapes", "128x128,256x256,512x512"))
-    warmups = parse(Int, get(OPTIONS, "warmups", "1"))
-    repetitions = parse(Int, get(OPTIONS, "repetitions", "3"))
-    atol = parse(Float64, get(OPTIONS, "atol", "1e-10"))
-    rtol = parse(Float64, get(OPTIONS, "rtol", "1e-8"))
-    atol32 = parse(Float64, get(OPTIONS, "float32-atol", "1e-5"))
-    rtol32 = parse(Float64, get(OPTIONS, "float32-rtol", "1e-5"))
-    output = get(OPTIONS, "output", joinpath(ROOT, "qr", "results", "qr-$(BACKEND).json"))
-    candidate_id = get(OPTIONS, "candidate-id", "qr-$(BACKEND)-baseline")
-    language = get(OPTIONS, "language", BACKEND == "cpu" ? "julia-cpu" : "julia-ka")
-    evaluator_version = "householder-qr-julia-$(BACKEND)-v1"
-
+    warmups = parse(Int, get(options, "warmups", "1"))
+    repetitions = parse(Int, get(options, "repetitions", "3"))
+    atol = parse(Float64, get(options, "atol", "1e-10"))
+    rtol = parse(Float64, get(options, "rtol", "1e-8"))
+    threads = parse(Int, get(options, "threads", "0"))
     started = time()
-    correctness = Dict[]
-    workloads = Dict[]
-    # An exception from the candidate (or baseline) is a scored result, not a
-    # crash: the agent needs the stack to fix a bug that the CPU public test
-    # cannot reach, such as a CUDA-only code path. Device selection happened at
-    # load time, outside this try, so a broken GPU node still crashes the job
-    # and leaves the trial resumable instead of blaming the candidate.
-    record = try
-        index = 0
-        for shape in correctness_shapes, (T, this_atol, this_rtol) in (
-            (Float64, atol, rtol),
-            (Float32, atol32, rtol32),
-        )
-            index += 1
-            push!(correctness, check_case(correctness_matrix(T, shape, index), this_atol, this_rtol))
+    evaluator_version = "householder-qr-julia-$(BACKEND)-v2"
+    result = try
+        get(options, "dtype", "Float64") == "Float64" || error("timed runs are Float64")
+        dtypes = parse_dtypes(get(options, "correctness-dtypes", "Float32,Float64"))
+        threads == 0 || Threads.nthreads() == threads ||
+            error("expected $(threads) Julia threads, got $(Threads.nthreads())")
+        compile_started = time()
+        for dtype in dtypes
+            run_both(correctness_matrix((16, 12), dtype))
         end
-
-        rng = Random.MersenneTwister(7)
-        for shape in performance_shapes
-            A = randn(rng, Float64, shape...)
-            push!(workloads, time_case(A, warmups, repetitions, atol, rtol))
-        end
-
-        speedups = [row["speedup"] for row in workloads if row["correct"]]
-        geomean = isempty(speedups) ? nothing : exp(sum(log, speedups) / length(speedups))
-        correct = all(row["correct"] for row in correctness) && all(row["correct"] for row in workloads)
+        compile_seconds = time() - compile_started
+        correct, correctness_cases = candidate_correctness(correctness_shapes, atol, rtol, dtypes)
+        workloads = correct ? [
+            benchmark_workload(shape, warmups, repetitions, atol, rtol)
+            for shape in performance_shapes
+        ] : []
+        all_correct = correct && all(workload["correct"] for workload in workloads)
+        speedup = all_correct && !isempty(workloads) ?
+                  exp(mean(log(workload["speedup"]) for workload in workloads)) : nothing
         Dict(
-            "schema_version" => "3.0",
-            "candidate_id" => candidate_id,
-            "language" => language,
-            "backend" => BACKEND,
-            "evaluator_version" => evaluator_version,
-            "created_at" => string(Dates.now(Dates.UTC)),
-            "correct" => correct,
-            "status" => correct ? "passed" : "failed",
-            "geometric_mean_speedup" => geomean,
-            "correctness_cases" => correctness,
-            "workloads" => workloads,
+            "schema_version" => "3.0", "candidate_id" => candidate_id, "language" => language,
+            "backend" => BACKEND, "evaluator_version" => evaluator_version,
+            "status" => all_correct ? "passed" : "failed", "correct" => all_correct,
+            "correctness_cases" => correctness_cases, "workloads" => workloads,
+            "geometric_mean_speedup" => speedup, "compile_seconds" => compile_seconds,
             "end_to_end_seconds" => time() - started,
             "environment" => environment_metadata(),
-            "error" => nothing,
+            "error" => nothing, "created_at" => string(Dates.now(Dates.UTC)),
         )
     catch exception
+        # A candidate exception is a scored result, not a crash: the agent
+        # needs the stack, for example for a CUDA-only scalar-indexing error
+        # that the CPU public test cannot reach.
         Dict(
-            "schema_version" => "3.0",
-            "candidate_id" => candidate_id,
-            "language" => language,
-            "backend" => BACKEND,
-            "evaluator_version" => evaluator_version,
-            "created_at" => string(Dates.now(Dates.UTC)),
-            "correct" => false,
-            "status" => "error",
-            "geometric_mean_speedup" => nothing,
-            "correctness_cases" => correctness,
-            "workloads" => Dict[],
+            "schema_version" => "3.0", "candidate_id" => candidate_id, "language" => language,
+            "backend" => BACKEND, "evaluator_version" => evaluator_version,
+            "status" => "error", "correct" => false, "workloads" => [],
+            "geometric_mean_speedup" => nothing, "compile_seconds" => nothing,
             "end_to_end_seconds" => time() - started,
             "environment" => environment_metadata(),
             "error" => sprint(showerror, exception, catch_backtrace()),
+            "created_at" => string(Dates.now(Dates.UTC)),
         )
     end
-    geomean = record["geometric_mean_speedup"]
     mkpath(dirname(output))
-    open(output, "w") do io
-        JSON3.write(io, record)
-        println(io)
+    open(output, "w") do handle
+        JSON3.pretty(handle, result; allow_inf=true)
+        write(handle, '\n')
     end
-    println(record["status"], " ", candidate_id, " geomean ", geomean)
-    record["status"] == "error" && println(record["error"])
-    for row in workloads
+    println(output)
+    println(result["status"], " ", candidate_id, " geomean ", something(result["geometric_mean_speedup"], "n/a"))
+    result["status"] == "error" && println(result["error"])
+    for row in result["workloads"]
         println(
-            "  ", row["shape"][1], "x", row["shape"][2],
+            "  ", join(row["shape"], "x"),
             "  ", round(row["baseline_median_ms"]; digits=2), " / ",
             round(row["candidate_median_ms"]; digits=2), " ms",
             "  ", round(row["speedup"]; digits=3), "x",
             row["correct"] ? "" : "  INCORRECT",
         )
     end
-    record["status"] == "passed" || exit(record["status"] == "failed" ? 2 : 1)
-    return nothing
+    status = result["status"]
+    status == "passed" && return
+    exit(status == "failed" ? 2 : 1)
 end
 
 main()

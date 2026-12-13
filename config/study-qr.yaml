@@ -1,10 +1,14 @@
 # Householder QR study.
 #
-# The baseline is unblocked Householder QR with an explicit full Q
-# (qr/base/julia). It is the timing denominator and the correctness oracle.
+# The baselines are the supplied CPU and KernelAbstractions Householder QR
+# routines (qr/base/julia), split into prepare / run / factors like the
+# Gray-Scott baselines. They are the timing denominator and the correctness
+# oracle. v2: the KA timed region is the device factorization only, and the
+# correctness cases are Gaussian matrices (plus an exact zero column) matched
+# to the baseline in Float32 and Float64, as in the 3D study.
 # This file does not start trials.
-study_id: householder-qr-v1
-task_version: householder-qr-v1
+study_id: householder-qr-v2
+task_version: householder-qr-v2
 seed: 20260918
 replicates: 1
 trace_content: true

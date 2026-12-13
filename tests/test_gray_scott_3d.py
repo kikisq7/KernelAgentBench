@@ -92,7 +92,7 @@ def test_qr_study_is_in_the_agent_loop() -> None:
     from kernel_agent_bench.orcd import julia_qr_command
 
     study = load_study(PROJECT / "config" / "study-qr.yaml")
-    assert study.study_id == "householder-qr-v1"
+    assert study.study_id == "householder-qr-v2"
     assert [language.id for language in study.languages] == ["julia-cpu", "julia-ka"]
     assert {language.kernel_family for language in study.languages} == {"householder_qr"}
     assert study.evaluation.correctness_dtypes == ["Float32", "Float64"]
