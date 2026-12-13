@@ -10,7 +10,7 @@ using CUDA
 
 const ROOT = normpath(joinpath(@__DIR__, "..", ".."))
 const REQUESTED = isempty(ARGS) ? "cpu" : ARGS[1]
-REQUESTED in ("cpu", "ka") || error("backend must be cpu or ka")
+REQUESTED in ("cpu", "ka", "cuda") || error("backend must be cpu, ka, or cuda")
 
 const SHAPES = ((1, 1), (1, 4), (4, 1), (3, 5), (5, 3), (8, 8), (17, 13))
 const EXTRA_SHAPES = ((6, 4), (33, 20), (20, 33), (64, 64))
@@ -77,3 +77,4 @@ end
 
 REQUESTED == "cpu" && include("cpu_tests_qr.jl")
 REQUESTED == "ka" && include("ka_tests_qr.jl")
+REQUESTED == "cuda" && include("cuda_tests_qr.jl")

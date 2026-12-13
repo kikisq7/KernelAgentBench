@@ -565,6 +565,39 @@ def _remote_3d_command(manifest: CandidateManifest, relative_project: str, evalu
     raise ValueError(f"unsupported 3D candidate language: {manifest.language}")
 
 
+def _remote_qr_command(manifest: CandidateManifest, relative_project: str, evaluator_args: list[str]) -> str:
+    """The H200 command for a Householder QR candidate, one evaluator per language."""
+    rel = relative_project
+    quoted = " ".join(shlex.quote(value) for value in evaluator_args)
+    if is_julia_language(manifest.language):
+        args = list(evaluator_args)
+        if manifest.language in {"julia-ka", "julia-cuda"}:
+            args.extend(["--device", "cuda"])
+        executable = ["julia", f"--project={rel}/julia", f"{rel}/julia/evaluate_qr.jl"]
+        return " ".join(shlex.quote(value) for value in executable + args)
+    if manifest.language == "python-triton":
+        return f'"$KAB_TRITON_VENV/bin/python" {shlex.quote(rel + "/python/evaluate_qr.py")} {quoted}'
+    if manifest.language == "cpp":
+        binary = f"{rel}/.build/evaluate_opencl_qr"
+        source = f"{rel}/cpp/evaluate_opencl_qr.cpp"
+        return (
+            f'mkdir -p "$(dirname {binary})"\n'
+            "COMPILE_STARTED=$(date +%s%N)\n"
+            f"g++ -O3 -std=c++17 -pthread -ffp-contract=off -I{rel}/cpp {source} -o {binary} "
+            f'-I"${{CUDA_HOME:-/usr/local/cuda}}/include" '
+            f'-L"${{CUDA_HOME:-/usr/local/cuda}}/lib64" -lOpenCL\n'
+            "COMPILE_ENDED=$(date +%s%N)\n"
+            "COMPILE_SECONDS=$(python3 -c "
+            "'import sys; print((int(sys.argv[2])-int(sys.argv[1]))/1e9)' "
+            '"$COMPILE_STARTED" "$COMPILE_ENDED")\n'
+            + binary
+            + " "
+            + quoted
+            + ' --compile-seconds "$COMPILE_SECONDS"'
+        )
+    raise ValueError(f"unsupported Householder QR candidate language: {manifest.language}")
+
+
 def evaluate_candidate_local(project: Path, workspace: Path, bundle: Path) -> Path:
     manifest = CandidateManifest.model_validate_json(
         (bundle / "manifest.json").read_text(encoding="utf-8")
@@ -733,15 +766,7 @@ unset CUDA_HOME
     if manifest.kernel_family == "gray_scott_3d":
         command = _remote_3d_command(manifest, relative_project.as_posix(), evaluator_args)
     elif manifest.kernel_family == "householder_qr":
-        executable = [
-            "julia",
-            f"--project={relative_project}/julia",
-            f"{relative_project}/julia/evaluate_qr.jl",
-        ]
-        qr_args = list(evaluator_args)
-        if manifest.language == "julia-ka":
-            qr_args.extend(["--device", "cuda"])
-        command = " ".join(shlex.quote(value) for value in executable + qr_args)
+        command = _remote_qr_command(manifest, relative_project.as_posix(), evaluator_args)
     elif is_julia_language(manifest.language):
         executable = [
             "julia",

@@ -35,12 +35,14 @@ parse_shapes(value) = [
 
 const OPTIONS = parse_args(ARGS)
 const BACKEND = get(OPTIONS, "backend", "cpu")
-BACKEND in ("cpu", "ka") || error("backend must be cpu or ka")
+BACKEND in ("cpu", "ka", "cuda") || error("backend must be cpu, ka, or cuda")
 # The scored KernelAbstractions device is the H200. --device cpu runs the same
 # kernels on the KernelAbstractions CPU backend.
-const REQUESTED_DEVICE = lowercase(get(OPTIONS, "device", BACKEND == "ka" ? "cuda" : "cpu"))
+# The cuda backend is CUDA.jl kernels and always runs on the GPU.
+const REQUESTED_DEVICE = lowercase(get(OPTIONS, "device", BACKEND == "cpu" ? "cpu" : "cuda"))
+BACKEND == "cuda" && REQUESTED_DEVICE != "cuda" && error("the cuda backend needs --device cuda")
 
-if BACKEND == "ka"
+if BACKEND in ("ka", "cuda")
     using KernelAbstractions
     if REQUESTED_DEVICE in ("cuda", "auto")
         # Top level, so CUDABackend() is not a newer world age than this script.
@@ -69,7 +71,8 @@ const DEVICE = select_device()
 on_cuda() = DEVICE !== nothing && nameof(typeof(DEVICE)) == :CUDABackend
 timer_name() = on_cuda() ? "cuda_event" : "cpu_ns"
 
-prepare(which, A) = DEVICE === nothing ?
+# Only the KernelAbstractions candidates take a backend; CUDA.jl ones are on the GPU by construction.
+prepare(which, A) = BACKEND != "ka" ?
     (which == :baseline ? prepare_baseline(A) : prepare_candidate(A)) :
     (which == :baseline ? prepare_baseline(A; backend=DEVICE) : prepare_candidate(A; backend=DEVICE))
 run!(which, state) = which == :baseline ? run_baseline!(state) : run_candidate!(state)
@@ -246,7 +249,7 @@ end
 
 function main()
     options = OPTIONS
-    language = get(options, "language", BACKEND == "cpu" ? "julia-cpu" : "julia-ka")
+    language = get(options, "language", "julia-$(BACKEND)")
     candidate_id = get(options, "candidate-id", "manual")
     output = get(options, "output", joinpath(ROOT, "results", "$candidate_id.json"))
     performance_shapes = parse_shapes(get(options, "shapes", "256x256,512x512,1024x1024"))

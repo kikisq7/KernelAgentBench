@@ -9,27 +9,60 @@
             "title": "Atol",
             "type": "number"
           },
+          "correctness_dtypes": {
+            "default": [
+              "Float64"
+            ],
+            "items": {
+              "enum": [
+                "Float32",
+                "Float64"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Correctness Dtypes",
+            "type": "array"
+          },
           "correctness_shapes": {
             "items": {
-              "maxItems": 2,
-              "minItems": 2,
-              "prefixItems": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "integer"
-                }
-              ],
+              "items": {
+                "type": "integer"
+              },
               "type": "array"
             },
             "title": "Correctness Shapes",
             "type": "array"
           },
+          "correctness_steps": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Correctness Steps",
+            "type": "array"
+          },
+          "cpu_threads": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Cpu Threads",
+            "type": "integer"
+          },
           "dtype": {
-            "default": "Float32",
+            "default": "Float64",
             "title": "Dtype",
             "type": "string"
+          },
+          "float64_atol": {
+            "default": 1e-10,
+            "minimum": 0,
+            "title": "Float64 Atol",
+            "type": "number"
+          },
+          "float64_rtol": {
+            "default": 1e-08,
+            "minimum": 0,
+            "title": "Float64 Rtol",
+            "type": "number"
           },
           "max_regression_fraction": {
             "exclusiveMaximum": 1,
@@ -45,16 +78,9 @@
           },
           "performance_shapes": {
             "items": {
-              "maxItems": 2,
-              "minItems": 2,
-              "prefixItems": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "integer"
-                }
-              ],
+              "items": {
+                "type": "integer"
+              },
               "type": "array"
             },
             "title": "Performance Shapes",
@@ -119,6 +145,16 @@
         "title": "Iteration",
         "type": "integer"
       },
+      "kernel_family": {
+        "default": "gray_scott",
+        "enum": [
+          "gray_scott",
+          "gray_scott_3d",
+          "householder_qr"
+        ],
+        "title": "Kernel Family",
+        "type": "string"
+      },
       "language": {
         "title": "Language",
         "type": "string"
@@ -148,7 +184,7 @@
         "type": "string"
       },
       "schema_version": {
-        "default": "2.1",
+        "default": "3.0",
         "title": "Schema Version",
         "type": "string"
       },
@@ -186,6 +222,18 @@
       "WorkloadResult": {
         "additionalProperties": false,
         "properties": {
+          "baseline_factors_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Baseline Factors Ms"
+          },
           "baseline_median_ms": {
             "title": "Baseline Median Ms",
             "type": "number"
@@ -201,6 +249,18 @@
             "default": 0,
             "title": "Baseline Std Ms",
             "type": "number"
+          },
+          "candidate_factors_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Candidate Factors Ms"
           },
           "candidate_median_ms": {
             "title": "Candidate Median Ms",
@@ -231,16 +291,9 @@
             "type": "number"
           },
           "shape": {
-            "maxItems": 2,
-            "minItems": 2,
-            "prefixItems": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "integer"
-              }
-            ],
+            "items": {
+              "type": "integer"
+            },
             "title": "Shape",
             "type": "array"
           },
@@ -385,7 +438,7 @@
         "title": "Result Sha256"
       },
       "schema_version": {
-        "default": "2.1",
+        "default": "3.0",
         "title": "Schema Version",
         "type": "string"
       },
@@ -437,6 +490,13 @@
             "minimum": 1,
             "title": "Max Wall Seconds",
             "type": "integer"
+          },
+          "no_improvement_streak_to_stop": {
+            "default": 2,
+            "maximum": 5,
+            "minimum": 1,
+            "title": "No Improvement Streak To Stop",
+            "type": "integer"
           }
         },
         "required": [
@@ -456,27 +516,60 @@
             "title": "Atol",
             "type": "number"
           },
+          "correctness_dtypes": {
+            "default": [
+              "Float64"
+            ],
+            "items": {
+              "enum": [
+                "Float32",
+                "Float64"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Correctness Dtypes",
+            "type": "array"
+          },
           "correctness_shapes": {
             "items": {
-              "maxItems": 2,
-              "minItems": 2,
-              "prefixItems": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "integer"
-                }
-              ],
+              "items": {
+                "type": "integer"
+              },
               "type": "array"
             },
             "title": "Correctness Shapes",
             "type": "array"
           },
+          "correctness_steps": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Correctness Steps",
+            "type": "array"
+          },
+          "cpu_threads": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Cpu Threads",
+            "type": "integer"
+          },
           "dtype": {
-            "default": "Float32",
+            "default": "Float64",
             "title": "Dtype",
             "type": "string"
+          },
+          "float64_atol": {
+            "default": 1e-10,
+            "minimum": 0,
+            "title": "Float64 Atol",
+            "type": "number"
+          },
+          "float64_rtol": {
+            "default": 1e-08,
+            "minimum": 0,
+            "title": "Float64 Rtol",
+            "type": "number"
           },
           "max_regression_fraction": {
             "exclusiveMaximum": 1,
@@ -492,16 +585,9 @@
           },
           "performance_shapes": {
             "items": {
-              "maxItems": 2,
-              "minItems": 2,
-              "prefixItems": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "integer"
-                }
-              ],
+              "items": {
+                "type": "integer"
+              },
               "type": "array"
             },
             "title": "Performance Shapes",
@@ -550,7 +636,10 @@
             "enum": [
               "cpu",
               "cuda",
-              "ka"
+              "ka",
+              "opencl",
+              "triton",
+              "cubecl"
             ],
             "title": "Backend",
             "type": "string"
@@ -580,6 +669,16 @@
           },
           "id": {
             "title": "Id",
+            "type": "string"
+          },
+          "kernel_family": {
+            "default": "gray_scott",
+            "enum": [
+              "gray_scott",
+              "gray_scott_3d",
+              "householder_qr"
+            ],
+            "title": "Kernel Family",
             "type": "string"
           },
           "prompt_path": {
@@ -619,14 +718,43 @@
             "title": "Alias",
             "type": "string"
           },
+          "effort": {
+            "default": "",
+            "enum": [
+              "",
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "title": "Effort",
+            "type": "string"
+          },
           "match": {
             "title": "Match",
+            "type": "string"
+          },
+          "model_id": {
+            "default": "",
+            "title": "Model Id",
             "type": "string"
           },
           "newest": {
             "default": true,
             "title": "Newest",
             "type": "boolean"
+          },
+          "provider": {
+            "default": "cursor",
+            "enum": [
+              "cursor",
+              "anthropic",
+              "openai"
+            ],
+            "title": "Provider",
+            "type": "string"
           }
         },
         "required": [
@@ -715,6 +843,11 @@
             "title": "Cache Write Tokens",
             "type": "integer"
           },
+          "disjoint": {
+            "default": false,
+            "title": "Disjoint",
+            "type": "boolean"
+          },
           "input_tokens": {
             "default": 0,
             "title": "Input Tokens",
@@ -749,6 +882,19 @@
     },
     "additionalProperties": false,
     "properties": {
+      "first_correct_iteration": {
+        "anyOf": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "First agent iteration whose H200 evaluation passed the full correctness gate.",
+        "title": "First Correct Iteration"
+      },
       "h200_evaluations": {
         "title": "H200 Evaluations",
         "type": "integer"
@@ -803,7 +949,7 @@
         "type": "string"
       },
       "schema_version": {
-        "default": "2.1",
+        "default": "3.0",
         "title": "Schema Version",
         "type": "string"
       },
@@ -829,6 +975,19 @@
       },
       "token_usage": {
         "$ref": "#/$defs/TokenRecord"
+      },
+      "tokens_to_correctness": {
+        "anyOf": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Cumulative agent tokens through the first fully correct H200 evaluation.",
+        "title": "Tokens To Correctness"
       },
       "trial_id": {
         "title": "Trial Id",

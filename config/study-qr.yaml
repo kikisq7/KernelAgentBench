@@ -3,9 +3,11 @@
 # The baselines are the supplied CPU and KernelAbstractions Householder QR
 # routines (qr/base/julia), split into prepare / run / factors like the
 # Gray-Scott baselines. They are the timing denominator and the correctness
-# oracle. v2: the KA timed region is the device factorization only, and the
-# correctness cases are Gaussian matrices (plus an exact zero column) matched
-# to the baseline in Float32 and Float64, as in the 3D study.
+# oracle. The GPU tracks are KernelAbstractions, CUDA.jl, OpenCL, and Triton:
+# the Gray-Scott GPU languages, without Rust. v2: the timed region is the
+# device factorization only, and the correctness cases are Gaussian matrices
+# (plus an exact zero column) matched to the baseline in Float32 and Float64,
+# as in the 3D study.
 # This file does not start trials.
 study_id: householder-qr-v2
 task_version: householder-qr-v2
@@ -73,6 +75,52 @@ languages:
       - prompts/optimize_householder_qr_ka.md
     public_test_command: julia --threads=4 --project=julia julia/test/runtests_qr.jl ka
     prompt_path: prompts/optimize_householder_qr_ka.md
+  - id: julia-cuda
+    backend: cuda
+    kernel_family: householder_qr
+    requires_gpu: true
+    evaluate_locally: false
+    editable_paths: [qr/optimized/julia/cuda/candidate.jl]
+    workspace_paths:
+      - qr/base/julia/cuda
+      - qr/optimized/julia/cuda
+      - julia
+      - prompts/optimize_householder_qr_cuda.md
+    public_test_command: julia --project=julia julia/test/runtests_qr.jl cuda
+    prompt_path: prompts/optimize_householder_qr_cuda.md
+  - id: cpp
+    backend: opencl
+    kernel_family: householder_qr
+    requires_gpu: true
+    evaluate_locally: false
+    editable_paths:
+      - qr/optimized/cpp/candidate_kernel.cl
+      - qr/optimized/cpp/candidate_opencl.hpp
+    workspace_paths:
+      - qr/base/cpp
+      - qr/optimized/cpp
+      - cpp/householder_qr
+      - cpp/evaluate_opencl_qr.cpp
+      - cpp/test/opencl_correctness_qr.cpp
+      - cpp/test/run_opencl_tests_qr.sh
+      - prompts/optimize_householder_qr_cpp.md
+    public_test_command: bash cpp/test/run_opencl_tests_qr.sh
+    prompt_path: prompts/optimize_householder_qr_cpp.md
+  - id: python-triton
+    backend: triton
+    kernel_family: householder_qr
+    requires_gpu: true
+    evaluate_locally: false
+    editable_paths: [qr/optimized/python/gpu/candidate.py]
+    workspace_paths:
+      - qr/base/python
+      - qr/optimized/python
+      - python/evaluate_qr.py
+      - python/tests/run_tests_qr.py
+      - python/requirements-gpu.txt
+      - prompts/optimize_householder_qr_python.md
+    public_test_command: python3 python/tests/run_tests_qr.py triton
+    prompt_path: prompts/optimize_householder_qr_python.md
 
 budgets:
   max_agent_iterations: 5

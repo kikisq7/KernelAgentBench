@@ -290,6 +290,10 @@ class WorkloadResult(StrictModel):
     max_abs_error: float
     relative_l2_error: float
     timer: str | None = None
+    # Householder QR only: untimed host readback of Q and R, so work moved out of
+    # the timed run into the factors call is visible.
+    baseline_factors_ms: float | None = None
+    candidate_factors_ms: float | None = None
 
 
 class EvaluationResult(StrictModel):

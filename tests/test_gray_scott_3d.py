@@ -93,7 +93,9 @@ def test_qr_study_is_in_the_agent_loop() -> None:
 
     study = load_study(PROJECT / "config" / "study-qr.yaml")
     assert study.study_id == "householder-qr-v2"
-    assert [language.id for language in study.languages] == ["julia-cpu", "julia-ka"]
+    assert [language.id for language in study.languages] == [
+        "julia-cpu", "julia-ka", "julia-cuda", "cpp", "python-triton"
+    ]
     assert {language.kernel_family for language in study.languages} == {"householder_qr"}
     assert study.evaluation.correctness_dtypes == ["Float32", "Float64"]
     assert study.replicates == 1
@@ -107,9 +109,63 @@ def test_qr_study_is_in_the_agent_loop() -> None:
     assert cpu.evaluate_locally and cpu.evaluation is not None
     assert cpu.evaluation.cpu_threads == 4
     assert cpu.evaluation.performance_shapes == [(256, 256), (512, 512), (1024, 1024)]
-    ka = study.languages[1]
-    assert ka.requires_gpu and not ka.evaluate_locally
+    for gpu in study.languages[1:]:
+        assert gpu.requires_gpu and not gpu.evaluate_locally
+        assert gpu.evaluation is None
     assert julia_qr_command(PROJECT, 4)[-1].endswith("evaluate_qr.jl")
+
+
+def test_qr_gpu_languages_render_their_own_evaluators(tmp_path: Path) -> None:
+    from kernel_agent_bench.orcd import _remote_qr_command, manifest_evaluator_args
+    from kernel_agent_bench.schemas import CandidateManifest
+
+    study_evaluation = EvaluationConfig.model_validate({
+        "dtype": "Float64",
+        "correctness_shapes": [[1, 1], [17, 13]],
+        "correctness_steps": [1],
+        "correctness_dtypes": ["Float32", "Float64"],
+        "performance_shapes": [[256, 256]],
+        "steps": 1,
+        "warmups": 1,
+        "repetitions": 3,
+        "atol": 1e-10,
+        "rtol": 1e-8,
+        "max_regression_fraction": 0.03,
+        "min_relative_improvement": 0.05,
+    })
+    expected = {
+        "julia-ka": ("julia/evaluate_qr.jl", ["--backend", "ka", "--device", "cuda"]),
+        "julia-cuda": ("julia/evaluate_qr.jl", ["--backend", "cuda", "--device", "cuda"]),
+        "python-triton": ("python/evaluate_qr.py", ["--backend", "triton"]),
+        "cpp": ("evaluate_opencl_qr", ["--compile-seconds"]),
+    }
+    for language, (script, flags) in expected.items():
+        manifest = CandidateManifest(
+            candidate_id=f"qr-{language}", trial_id="t", baseline_commit="0" * 40, patch_sha256="0" * 64,
+            patch_file="patch.diff", iteration=1, language=language, task_version="householder-qr-v2",
+            study_hash="0" * 64, prompt_sha256="0" * 64, kernel_family="householder_qr",
+            evaluation=study_evaluation,
+        )
+        args = manifest_evaluator_args(manifest, tmp_path / "result.json")
+        command = _remote_qr_command(manifest, "KernelAgentBench", args)
+        assert script in command, language
+        for flag in flags:
+            assert flag in command, (language, flag)
+        assert "evaluate_3d" not in command and "evaluate_candidate" not in command
+
+
+def test_qr_result_may_carry_factor_readback_times() -> None:
+    row = {
+        "shape": [4, 4], "baseline_samples_ms": [1.0], "candidate_samples_ms": [1.0],
+        "baseline_median_ms": 1.0, "candidate_median_ms": 1.0, "speedup": 1.0, "correct": True,
+        "max_abs_error": 0.0, "relative_l2_error": 0.0, "timer": "cuda_event",
+        "baseline_factors_ms": 0.1, "candidate_factors_ms": 0.1,
+    }
+    result = EvaluationResult.model_validate({
+        "candidate_id": "x", "language": "julia-cpu", "evaluator_version": "v", "status": "passed",
+        "correct": True, "workloads": [row],
+    })
+    assert result.workloads[0].candidate_factors_ms == 0.1
 
 
 def test_two_d_study_is_unchanged() -> None:
