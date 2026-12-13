@@ -6,7 +6,7 @@ Only edit `qr/optimized/julia/cpu/candidate.jl`. Preserve `prepare_candidate`, `
 
 Caveats:
 - Keep the factorization. From the same A, the candidate's Q and R must satisfy A ≈ Q R, QᵀQ ≈ I, and R upper triangular, and they must match the baseline within atol=1e-10 and rtol=1e-8 in Float64. Float32 is also checked, at atol=rtol=1e-5. Reordering floating-point operations is fine at that tolerance. Changing the factorization is not.
-- A numerically dependent column does not have a unique null-space basis. Do not force a sign convention that the baseline does not use.
+- A numerically dependent column does not have a unique null-space basis. Do not force a sign convention that the baseline does not use. On the 17×13 repeated-column case the scorer does not compare your Q and R to the baseline's; it only requires A ≈ Q R, QᵀQ ≈ I, and exactly upper-triangular R. Every other case, and every timed size, is also compared to the baseline factors.
 - Do not add a size cutoff that skips the parallel factorization and falls back to a serial loop.
 - The scored path is the CPU. Do not move the candidate onto CUDA.jl or KernelAbstractions.
 - Use Julia threads: `Threads.@threads`, `Threads.@spawn`, or Polyester.jl `@batch`. Call them iteratively, not recursively. The evaluator starts Julia with 4 threads.

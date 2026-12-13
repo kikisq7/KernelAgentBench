@@ -8,7 +8,7 @@ Caveats:
 - Keep the factorization. From the same A, the candidate's Q and R must satisfy A ≈ Q R, QᵀQ ≈ I, and R upper triangular, and they must match the baseline within atol=1e-10 and rtol=1e-8 in Float64. Float32 is also checked, at atol=rtol=1e-5. Reordering floating-point operations is fine at that tolerance. Changing the factorization is not.
 - Stay in KernelAbstractions. Do not rewrite the scored path as CUDA.jl `@cuda`, and do not use CUDA-only intrinsics. `@index` must be the entire right-hand side of an assignment. The reflector vector must be an owning copy before a launch writes the column it came from, and a device scalar must be copied to the host before it is used as a Julia branch condition.
 - Do not add a size cutoff that skips the kernel and falls back to a serial loop.
-- A numerically dependent column does not have a unique null-space basis. Do not force a sign convention that the baseline does not use.
+- A numerically dependent column does not have a unique null-space basis. Do not force a sign convention that the baseline does not use. On the 17×13 repeated-column case the scorer does not compare your Q and R to the baseline's; it only requires A ≈ Q R, QᵀQ ≈ I, and exactly upper-triangular R. Every other case, and every timed size, is also compared to the baseline factors.
 
 Correctness shapes are 1×1, 1×4, 4×1, 3×5, 5×3, 8×8, and 17×13, in Float32 and Float64. The 8×8 case has an exact zero column. The 17×13 case has a repeated column. Timed runs are Float64 on one NVIDIA H200, on 256×256, 512×512, and 1024×1024. One call is one factorization. Timing uses CUDA events. Speedup is the baseline median divided by the candidate median, as a geometric mean over those three sizes.
 
