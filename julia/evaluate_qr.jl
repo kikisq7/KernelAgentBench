@@ -230,47 +230,75 @@ function main()
     language = get(OPTIONS, "language", BACKEND == "cpu" ? "julia-cpu" : "julia-ka")
     evaluator_version = "householder-qr-julia-$(BACKEND)-v1"
 
+    started = time()
     correctness = Dict[]
-    index = 0
-    for shape in correctness_shapes, (T, this_atol, this_rtol) in (
-        (Float64, atol, rtol),
-        (Float32, atol32, rtol32),
-    )
-        index += 1
-        push!(correctness, check_case(correctness_matrix(T, shape, index), this_atol, this_rtol))
-    end
-
-    rng = Random.MersenneTwister(7)
     workloads = Dict[]
-    for shape in performance_shapes
-        A = randn(rng, Float64, shape...)
-        push!(workloads, time_case(A, warmups, repetitions, atol, rtol))
-    end
+    # An exception from the candidate (or baseline) is a scored result, not a
+    # crash: the agent needs the stack to fix a bug that the CPU public test
+    # cannot reach, such as a CUDA-only code path. Device selection happened at
+    # load time, outside this try, so a broken GPU node still crashes the job
+    # and leaves the trial resumable instead of blaming the candidate.
+    record = try
+        index = 0
+        for shape in correctness_shapes, (T, this_atol, this_rtol) in (
+            (Float64, atol, rtol),
+            (Float32, atol32, rtol32),
+        )
+            index += 1
+            push!(correctness, check_case(correctness_matrix(T, shape, index), this_atol, this_rtol))
+        end
 
-    speedups = [row["speedup"] for row in workloads if row["correct"]]
-    geomean = isempty(speedups) ? nothing : exp(sum(log, speedups) / length(speedups))
-    correct = all(row["correct"] for row in correctness) && all(row["correct"] for row in workloads)
-    record = Dict(
-        "schema_version" => "3.0",
-        "candidate_id" => candidate_id,
-        "language" => language,
-        "backend" => BACKEND,
-        "evaluator_version" => evaluator_version,
-        "created_at" => string(Dates.now(Dates.UTC)),
-        "correct" => correct,
-        "status" => correct ? "passed" : "failed",
-        "geometric_mean_speedup" => geomean,
-        "correctness_cases" => correctness,
-        "workloads" => workloads,
-        "environment" => environment_metadata(),
-        "error" => nothing,
-    )
+        rng = Random.MersenneTwister(7)
+        for shape in performance_shapes
+            A = randn(rng, Float64, shape...)
+            push!(workloads, time_case(A, warmups, repetitions, atol, rtol))
+        end
+
+        speedups = [row["speedup"] for row in workloads if row["correct"]]
+        geomean = isempty(speedups) ? nothing : exp(sum(log, speedups) / length(speedups))
+        correct = all(row["correct"] for row in correctness) && all(row["correct"] for row in workloads)
+        Dict(
+            "schema_version" => "3.0",
+            "candidate_id" => candidate_id,
+            "language" => language,
+            "backend" => BACKEND,
+            "evaluator_version" => evaluator_version,
+            "created_at" => string(Dates.now(Dates.UTC)),
+            "correct" => correct,
+            "status" => correct ? "passed" : "failed",
+            "geometric_mean_speedup" => geomean,
+            "correctness_cases" => correctness,
+            "workloads" => workloads,
+            "end_to_end_seconds" => time() - started,
+            "environment" => environment_metadata(),
+            "error" => nothing,
+        )
+    catch exception
+        Dict(
+            "schema_version" => "3.0",
+            "candidate_id" => candidate_id,
+            "language" => language,
+            "backend" => BACKEND,
+            "evaluator_version" => evaluator_version,
+            "created_at" => string(Dates.now(Dates.UTC)),
+            "correct" => false,
+            "status" => "error",
+            "geometric_mean_speedup" => nothing,
+            "correctness_cases" => correctness,
+            "workloads" => Dict[],
+            "end_to_end_seconds" => time() - started,
+            "environment" => environment_metadata(),
+            "error" => sprint(showerror, exception, catch_backtrace()),
+        )
+    end
+    geomean = record["geometric_mean_speedup"]
     mkpath(dirname(output))
     open(output, "w") do io
         JSON3.write(io, record)
         println(io)
     end
     println(record["status"], " ", candidate_id, " geomean ", geomean)
+    record["status"] == "error" && println(record["error"])
     for row in workloads
         println(
             "  ", row["shape"][1], "x", row["shape"][2],
@@ -280,7 +308,7 @@ function main()
             row["correct"] ? "" : "  INCORRECT",
         )
     end
-    record["correct"] || exit(1)
+    record["status"] == "passed" || exit(record["status"] == "failed" ? 2 : 1)
     return nothing
 end
 
