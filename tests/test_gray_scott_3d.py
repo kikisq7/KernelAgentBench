@@ -94,7 +94,8 @@ def test_qr_study_is_in_the_agent_loop() -> None:
     study = load_study(PROJECT / "config" / "study-qr.yaml")
     assert study.study_id == "householder-qr-v2"
     assert [language.id for language in study.languages] == [
-        "julia-cpu", "julia-ka", "julia-cuda", "cpp", "python-triton"
+        "julia-cpu", "cpp-cpu", "python-cpu",
+        "julia-ka", "julia-cuda", "cpp", "python-triton",
     ]
     assert {language.kernel_family for language in study.languages} == {"householder_qr"}
     assert study.evaluation.correctness_dtypes == ["Float32", "Float64"]
@@ -105,11 +106,15 @@ def test_qr_study_is_in_the_agent_loop() -> None:
         evaluation = language.evaluation or study.evaluation
         assert evaluation.correctness_dtypes == ["Float32", "Float64"]
         assert evaluation.atol == 1e-10 and evaluation.rtol == 1e-8
-    cpu = study.languages[0]
-    assert cpu.evaluate_locally and cpu.evaluation is not None
-    assert cpu.evaluation.cpu_threads == 4
-    assert cpu.evaluation.performance_shapes == [(256, 256), (512, 512), (1024, 1024)]
-    for gpu in study.languages[1:]:
+    cpu_languages = [language for language in study.languages if language.backend == "cpu"]
+    assert [language.id for language in cpu_languages] == ["julia-cpu", "cpp-cpu", "python-cpu"]
+    for cpu in cpu_languages:
+        assert cpu.evaluate_locally and cpu.evaluation is not None
+        assert cpu.evaluation.cpu_threads == 4
+        assert cpu.evaluation.performance_shapes == [(256, 256), (512, 512), (1024, 1024)]
+    for gpu in study.languages:
+        if gpu.backend == "cpu":
+            continue
         assert gpu.requires_gpu and not gpu.evaluate_locally
         assert gpu.evaluation is None
     assert julia_qr_command(PROJECT, 4)[-1].endswith("evaluate_qr.jl")
@@ -174,7 +179,8 @@ def test_two_d_study_is_unchanged() -> None:
     study = load_study(PROJECT / "config" / "study.example.yaml")
     assert {language.kernel_family for language in study.languages} == {"gray_scott"}
     assert [language.id for language in study.languages] == [
-        "julia-cpu", "julia-cuda", "julia-ka", "cpp-cpu", "cpp", "python-cpu", "python-triton"
+        "julia-cpu", "cpp-cpu", "python-cpu",
+        "julia-cuda", "julia-ka", "cpp", "python-triton",
     ]
     assert study.evaluation.correctness_steps == [1, 5, 50]
     assert study.evaluation.correctness_dtypes == ["Float64"]

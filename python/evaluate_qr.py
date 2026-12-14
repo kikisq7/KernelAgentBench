@@ -101,14 +101,27 @@ def judge(A, Q, R, Qb, Rb, atol: float, rtol: float) -> dict[str, Any]:
 
 
 class Track:
-    def __init__(self) -> None:
-        import torch
+    def __init__(self, backend: str = "triton", threads: int = 0) -> None:
+        self.backend = backend
+        if backend == "cpu":
+            if threads:
+                try:
+                    import numba
 
-        self.torch = torch
-        if not torch.cuda.is_available():
-            raise SystemExit("CUDA is not available; the Triton evaluator needs the GPU")
-        self.baseline = load_module("qr_baseline", ROOT / "qr" / "base" / "python" / "gpu" / "baseline.py")
-        self.candidate = load_module("qr_candidate", ROOT / "qr" / "optimized" / "python" / "gpu" / "candidate.py")
+                    numba.set_num_threads(threads)
+                except ImportError:
+                    pass
+            self.torch = None
+            self.baseline = load_module("qr_cpu_baseline", ROOT / "qr" / "base" / "python" / "cpu" / "baseline.py")
+            self.candidate = load_module("qr_cpu_candidate", ROOT / "qr" / "optimized" / "python" / "cpu" / "candidate.py")
+        else:
+            import torch
+
+            self.torch = torch
+            if not torch.cuda.is_available():
+                raise SystemExit("CUDA is not available; the Triton evaluator needs the GPU")
+            self.baseline = load_module("qr_baseline", ROOT / "qr" / "base" / "python" / "gpu" / "baseline.py")
+            self.candidate = load_module("qr_candidate", ROOT / "qr" / "optimized" / "python" / "gpu" / "candidate.py")
 
     def functions(self, which: str):
         module = self.baseline if which == "baseline" else self.candidate
@@ -122,11 +135,16 @@ class Track:
         prepare, run, factors = self.functions(which)
         state = prepare(np.copy(A))
         run(state)
-        self.torch.cuda.synchronize()
+        if self.torch is not None:
+            self.torch.cuda.synchronize()
         return factors(state)
 
     def timed(self, which: str, state) -> float:
         _, run, _ = self.functions(which)
+        if self.backend == "cpu":
+            started = time.perf_counter()
+            run(state)
+            return (time.perf_counter() - started) * 1e3
         torch = self.torch
         torch.cuda.synchronize()
         start = torch.cuda.Event(enable_timing=True)
@@ -140,8 +158,8 @@ class Track:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--backend", default="triton")
-    parser.add_argument("--language", default="python-triton")
+    parser.add_argument("--backend", choices=("cpu", "triton"), default="triton")
+    parser.add_argument("--language", default="")
     parser.add_argument("--candidate-id", default="manual")
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--dtype", default="Float64")
@@ -157,14 +175,15 @@ def main() -> int:
     parser.add_argument("--steps", type=int, default=1)
     parser.add_argument("--threads", type=int, default=0)
     args = parser.parse_args()
+    language = args.language or ("python-cpu" if args.backend == "cpu" else "python-triton")
     output = args.output or ROOT / "results" / f"{args.candidate_id}.json"
     started = time.perf_counter()
     header: dict[str, Any] = {
         "schema_version": "3.0",
         "candidate_id": args.candidate_id,
-        "language": args.language,
-        "backend": "triton",
-        "evaluator_version": "householder-qr-python-triton-v1",
+        "language": language,
+        "backend": args.backend,
+        "evaluator_version": f"householder-qr-python-{args.backend}-v1",
     }
     try:
         if args.dtype != "Float64":
@@ -181,8 +200,8 @@ def main() -> int:
             raise RuntimeError("correctness-dtypes is empty")
         # A node whose GPU does not come up crashes the job (SystemExit below the
         # try's except Exception), leaving the trial resumable.
-        track = Track()
-        import torch
+        track = Track(args.backend, args.threads)
+        torch = track.torch
 
         compile_started = time.perf_counter()
         for _, dtype in dtypes:
@@ -250,7 +269,7 @@ def main() -> int:
                     "correct": judged["correct"],
                     "max_abs_error": judged["max_abs_error"],
                     "relative_l2_error": judged["relative_l2_error"],
-                    "timer": "cuda_event",
+                    "timer": "cpu_ns" if args.backend == "cpu" else "cuda_event",
                 })
         speedup = None
         if correct and workloads:
@@ -264,12 +283,20 @@ def main() -> int:
             "geometric_mean_speedup": speedup,
             "compile_seconds": compile_seconds,
             "end_to_end_seconds": time.perf_counter() - started,
-            "environment": {
-                "python": platform.python_version(),
-                "backend": "triton",
-                "gpu_name": torch.cuda.get_device_name(),
-                "torch": torch.__version__,
-            },
+            "environment": (
+                {
+                    "python": platform.python_version(),
+                    "backend": "cpu",
+                    "cpu_threads": args.threads or None,
+                }
+                if args.backend == "cpu"
+                else {
+                    "python": platform.python_version(),
+                    "backend": "triton",
+                    "gpu_name": torch.cuda.get_device_name(),
+                    "torch": torch.__version__,
+                }
+            ),
             "error": None,
             "created_at": datetime.now(UTC).isoformat(),
         }

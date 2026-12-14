@@ -62,6 +62,38 @@ languages:
       max_regression_fraction: 0.03
       min_relative_improvement: 0.05
       cpu_threads: 4
+  - id: cpp-cpu
+    backend: cpu
+    kernel_family: householder_qr
+    requires_gpu: false
+    evaluate_locally: true
+    editable_paths: [qr/optimized/cpp/cpu/candidate.hpp]
+    workspace_paths:
+      - qr/base/cpp/cpu
+      - qr/optimized/cpp/cpu
+      - cpp/householder_qr
+      - cpp/evaluate_cpu_qr.cpp
+      - cpp/test/cpu_correctness_qr.cpp
+      - cpp/test/run_cpu_tests_qr.sh
+      - prompts/optimize_householder_qr_cpp_cpu.md
+    public_test_command: bash cpp/test/run_cpu_tests_qr.sh
+    prompt_path: prompts/optimize_householder_qr_cpp_cpu.md
+    evaluation: *cpu_eval
+  - id: python-cpu
+    backend: cpu
+    kernel_family: householder_qr
+    requires_gpu: false
+    evaluate_locally: true
+    editable_paths: [qr/optimized/python/cpu/candidate.py]
+    workspace_paths:
+      - qr/base/python/cpu
+      - qr/optimized/python/cpu
+      - python/evaluate_qr.py
+      - python/tests/run_tests_qr_cpu.py
+      - prompts/optimize_householder_qr_python_cpu.md
+    public_test_command: python3 python/tests/run_tests_qr_cpu.py cpu
+    prompt_path: prompts/optimize_householder_qr_python_cpu.md
+    evaluation: *cpu_eval
   - id: julia-ka
     backend: ka
     kernel_family: householder_qr
@@ -127,6 +159,8 @@ budgets:
   max_h200_evaluations: 5
   max_total_tokens: 10000000
   max_wall_seconds: 21600
+  # Always use the full 5 agent turns; do not stop early on speedup plateaus.
+  no_improvement_streak_to_stop: 5
 
 # GPU sizes. One factorization, timed with CUDA events.
 evaluation:

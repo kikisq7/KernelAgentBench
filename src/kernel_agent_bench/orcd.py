@@ -402,6 +402,20 @@ def cpp_cpu_compile_command(workspace: Path, binary: Path) -> list[str]:
     ]
 
 
+def cpp_cpu_qr_compile_command(workspace: Path, binary: Path) -> list[str]:
+    return [
+        "g++",
+        "-O3",
+        "-std=c++17",
+        "-pthread",
+        "-ffp-contract=off",
+        f"-I{workspace / 'cpp'}",
+        str(workspace / "cpp" / "evaluate_cpu_qr.cpp"),
+        "-o",
+        str(binary),
+    ]
+
+
 def julia_command(workspace: Path, threads: int) -> list[str]:
     command = ["julia", f"--project={workspace / 'julia'}"]
     if threads:
@@ -611,13 +625,52 @@ def evaluate_candidate_local(project: Path, workspace: Path, bundle: Path) -> Pa
     output = project / "results" / f"{manifest.candidate_id}.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     if manifest.kernel_family == "householder_qr":
-        command = [
-            *julia_qr_command(workspace, manifest.evaluation.cpu_threads),
-            *manifest_evaluator_args(manifest, output),
-        ]
-        if manifest.language == "julia-ka":
-            command.extend(["--device", "cuda"])
-        return _run_local_evaluator(command, workspace, output)
+        args = manifest_evaluator_args(manifest, output)
+        if manifest.language == "cpp-cpu":
+            binary_dir = project / ".kernel-agent-bench" / "build"
+            binary_dir.mkdir(parents=True, exist_ok=True)
+            binary = binary_dir / f"evaluate_cpu_qr_{manifest.candidate_id}"
+            compile_command = cpp_cpu_qr_compile_command(workspace, binary)
+            compile_started = time.perf_counter()
+            compiled = subprocess.run(
+                compile_command,
+                cwd=workspace,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            compile_seconds = time.perf_counter() - compile_started
+            if compiled.returncode != 0 or not binary.is_file():
+                detail = "\n".join(
+                    part.strip() for part in (compiled.stderr, compiled.stdout) if part
+                ).strip()
+                raise RuntimeError(
+                    f"QR C++ CPU evaluator failed to compile ({compiled.returncode}): "
+                    f"{shlex.join(compile_command)}\n{detail}"
+                )
+            command = [str(binary), *args, "--compile-seconds", f"{compile_seconds:.6f}"]
+            return _run_local_evaluator(command, workspace, output)
+        if manifest.language == "python-cpu":
+            command = [
+                sys.executable,
+                str(workspace / "python" / "evaluate_qr.py"),
+                "--backend",
+                "cpu",
+                *args,
+            ]
+            return _run_local_evaluator(command, workspace, output)
+        if is_julia_language(manifest.language):
+            command = [
+                *julia_qr_command(workspace, manifest.evaluation.cpu_threads),
+                *args,
+            ]
+            if manifest.language == "julia-ka":
+                command.extend(["--device", "cuda"])
+            return _run_local_evaluator(command, workspace, output)
+        raise ValueError(
+            f"local Householder QR evaluation supports julia-cpu, cpp-cpu, and python-cpu; "
+            f"got {manifest.language}"
+        )
     if manifest.kernel_family == "gray_scott_3d":
         return _evaluate_3d_local(project, workspace, manifest, output)
     if manifest.language == "cpp-cpu":
