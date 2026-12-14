@@ -1284,10 +1284,9 @@ def _evaluate_candidate_remote_impl(
             eval_error = exc
     try:
         _run(rsync_download_command(config, transfer))
-    except RuntimeError:
-        if eval_error is not None:
-            raise eval_error from None
-        raise
+    except RuntimeError as rsync_exc:
+        if eval_error is None:
+            raise rsync_exc
     if transfer.local_result.is_file():
         return transfer.local_result
     if eval_error is not None:
