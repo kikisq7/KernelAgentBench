@@ -28,7 +28,9 @@ ssh_port: 22
 identity_file: ""
 remote_project: "REQUIRED"
 auto_evaluate: true
-# Empty: one sbatch job per eval (recommended). Set to a live salloc job id to srun on a hold.
+# Empty: one sbatch job per eval (recommended on ORCD). Each job runs on a GPU node; login only
+# submits via ssh and polls sacct. Set to a live salloc job id to reuse one hold (srun --jobid
+# on the allocation; the evaluator still executes on the compute node, not orcd-login).
 salloc_job_id: ""
 
 setup_commands:

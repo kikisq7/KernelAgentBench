@@ -12,11 +12,15 @@ from pathlib import Path
 
 from .schemas import (
     CandidateManifest,
+    EvaluationResult,
     OrcdConfig,
     is_julia_language,
     julia_backend_for_language,
     python_backend_for_language,
 )
+
+# Wall-clock cap for the evaluator inside a Slurm step (compile + correctness + timed).
+REMOTE_EVAL_TIMEOUT_SECONDS = 1200
 
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 
@@ -167,7 +171,9 @@ def salloc_command(config: OrcdConfig, *, wall_time: str | None = None) -> list[
 def srun_command(config: OrcdConfig, script: str) -> list[str]:
     command = ["srun", "--ntasks=1", f"--gres=gpu:{config.gpu_request}", "bash", script]
     if config.salloc_job_id:
-        command[1:1] = [f"--jobid={config.salloc_job_id}"]
+        # --overlap: extra steps on a held salloc without serializing on the login node.
+        # --jobid: run the evaluator as a GPU step on the allocation, not on orcd-login.
+        command[1:1] = [f"--jobid={config.salloc_job_id}", "--overlap"]
     return command
 
 
@@ -810,6 +816,10 @@ unset CUDA_HOME
             + " bash -lc "
             + shlex.quote(command)
         )
+    command = (
+        f"timeout --signal=KILL {REMOTE_EVAL_TIMEOUT_SECONDS} "
+        f"bash -c {shlex.quote(command)}"
+    )
 
     directives = "\n".join(
         line
@@ -837,6 +847,19 @@ unset CUDA_HOME
 {directives}
 
 set -euo pipefail
+# GPU evaluators must run inside a Slurm GPU step. This script is started with sbatch or
+# srun --jobid=<held-salloc> from the login node; those dispatch it to the compute node.
+# Refuse accidental `bash job.sbatch` on orcd-login, which would run OpenCL/Julia/CUDA on login.
+if [[ -z "${{SLURM_JOB_ID:-}}" ]]; then
+  echo "refusing to run: expected Slurm allocation SLURM_JOB_ID (use sbatch or srun --jobid=)" >&2
+  exit 1
+fi
+case "$(hostname -s)" in
+  *login*|*head*|login*)
+    echo "refusing to run GPU evaluator on login host $(hostname -s)" >&2
+    exit 1
+    ;;
+esac
 # The held allocation is 8GB. Julia's default malloc arenas exceed that and Slurm kills the step.
 export MALLOC_ARENA_MAX=2
 export GLIBC_TUNABLES=glibc.malloc.arena_max=2
@@ -909,6 +932,35 @@ PY
 def candidate_id(bundle: Path) -> str:
     data = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
     return str(data["candidate_id"])
+
+
+def _evaluation_backend(manifest: CandidateManifest) -> str | None:
+    if manifest.language == "cpp":
+        return "opencl"
+    if is_julia_language(manifest.language):
+        return julia_backend_for_language(manifest.language)
+    if manifest.language.startswith("python"):
+        return python_backend_for_language(manifest.language)
+    return None
+
+
+def write_synthetic_remote_evaluation_error(
+    path: Path,
+    manifest: CandidateManifest,
+    error: str,
+) -> None:
+    """When a remote step dies without writing JSON, synthesize an ingestible error result."""
+    result = EvaluationResult(
+        candidate_id=manifest.candidate_id,
+        language=manifest.language,
+        evaluator_version="kernel-agent-bench-remote-v1",
+        status="error",
+        correct=False,
+        backend=_evaluation_backend(manifest),
+        error=error[-8000:],
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(result.model_dump(mode="json"), indent=2) + "\n", encoding="utf-8")
 
 
 def remote_eval_command(config: OrcdConfig, script: str) -> str:
@@ -1239,5 +1291,10 @@ def _evaluate_candidate_remote_impl(
     if transfer.local_result.is_file():
         return transfer.local_result
     if eval_error is not None:
-        raise eval_error
+        write_synthetic_remote_evaluation_error(
+            transfer.local_result,
+            manifest,
+            repr(eval_error),
+        )
+        return transfer.local_result
     raise FileNotFoundError(f"H200 result was not downloaded: {transfer.local_result}")

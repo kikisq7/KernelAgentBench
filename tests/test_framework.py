@@ -12,6 +12,7 @@ from kernel_agent_bench.config import canonical_hash
 from kernel_agent_bench.graph import TrialGraph, geometric_mean
 from kernel_agent_bench.models import AgentRun, resolve_model_ids
 from kernel_agent_bench.orcd import (
+    REMOTE_EVAL_TIMEOUT_SECONDS,
     _parse_salloc_job_id,
     _parse_sbatch_job_id,
     cpp_cpu_compile_command,
@@ -27,6 +28,7 @@ from kernel_agent_bench.orcd import (
     salloc_command,
     ssh_control_path,
     ssh_handoff_commands,
+    write_synthetic_remote_evaluation_error,
 )
 from kernel_agent_bench.records import read_jsonl
 from kernel_agent_bench.schemas import (
@@ -366,6 +368,9 @@ def test_slurm_renderer_freezes_candidate_evaluation(
     )
     assert "/System/" not in remote_script
     assert "REPOSITORY=/home/user/UROPJulia/KernelAgentBench" in remote_script
+    assert "refusing to run GPU evaluator on login" in remote_script
+    assert "refusing to run: expected Slurm allocation SLURM_JOB_ID" in remote_script
+    assert f"timeout --signal=KILL {REMOTE_EVAL_TIMEOUT_SECONDS}" in remote_script
     commands = ssh_handoff_commands(config, bundle=bundle, local_project=project)
     assert any("sbatch --parsable" in command for command in commands)
     assert all("salloc " not in command for command in commands)
@@ -413,6 +418,7 @@ def test_rsync_stays_inside_one_candidate_directory(tmp_path: Path) -> None:
     assert remote_eval_command(config, "/tmp/job.sbatch") == "sbatch --parsable /tmp/job.sbatch"
     held = config.model_copy(update={"salloc_job_id": "23595210"})
     assert "--jobid=23595210" in remote_eval_command(held, "/tmp/job.sbatch")
+    assert "--overlap" in remote_eval_command(held, "/tmp/job.sbatch")
     assert "salloc " not in remote_eval_command(held, "/tmp/job.sbatch")
     assert "/candidates/" in remote_mkdir_command(transfer)
     assert remote_mkdir_command(transfer).startswith("mkdir -p ")
@@ -427,6 +433,30 @@ def test_rsync_stays_inside_one_candidate_directory(tmp_path: Path) -> None:
         CandidateManifest.model_validate(
             {**manifest.model_dump(mode="json"), "candidate_id": "../escape"}
         )
+
+
+def test_synthetic_remote_evaluation_error_is_ingestible(tmp_path: Path) -> None:
+    evaluation = _study().evaluation
+    manifest = CandidateManifest(
+        candidate_id="candidate-1",
+        trial_id="trial-1",
+        baseline_commit="abc123",
+        patch_sha256="0" * 64,
+        patch_file="candidate.patch",
+        iteration=1,
+        language="cpp",
+        task_version="test",
+        study_hash="1" * 64,
+        prompt_sha256="2" * 64,
+        kernel_family="householder_qr",
+        evaluation=evaluation,
+    )
+    path = tmp_path / "results" / "candidate-1.json"
+    write_synthetic_remote_evaluation_error(path, manifest, "killed (137)")
+    result = EvaluationResult.model_validate_json(path.read_text(encoding="utf-8"))
+    assert result.status == "error"
+    assert result.correct is False
+    assert result.backend == "opencl"
 
 
 def test_empty_langsmith_key_disables_hosted_tracing(monkeypatch: pytest.MonkeyPatch) -> None:
