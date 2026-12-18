@@ -1,0 +1,252 @@
+diff --git a/cpp/gray_scott/cpu/candidate.hpp b/cpp/gray_scott/cpu/candidate.hpp
+index 3cc6742..0f2b11c 100644
+--- a/cpp/gray_scott/cpu/candidate.hpp
++++ b/cpp/gray_scott/cpu/candidate.hpp
+@@ -2,44 +2,222 @@
+ 
+ #include "types.hpp"
+ 
++#include <atomic>
++#include <cstring>
++#include <thread>
++#include <vector>
++
+ // Editable C++ CPU candidate. Starts identical to baseline.hpp.
+ // Keep the Gray-Scott update, five-point stencil, fixed boundaries, and one
+ // step of Jacobi semantics. Timing is host CPU only.
+ 
+ namespace gray_scott_cpu_candidate {
++namespace detail {
++
++template <typename T>
++inline void copy_field_boundaries(const T* src, T* dst, int height, int width) {
++    const std::size_t stride = static_cast<std::size_t>(width);
++    std::memcpy(dst, src, stride * sizeof(T));
++    std::memcpy(dst + (static_cast<std::size_t>(height) - 1) * stride,
++                src + (static_cast<std::size_t>(height) - 1) * stride,
++                stride * sizeof(T));
++    for (int y = 1; y < height - 1; ++y) {
++        const std::size_t row = static_cast<std::size_t>(y) * stride;
++        dst[row] = src[row];
++        dst[row + stride - 1] = src[row + stride - 1];
++    }
++}
++
++template <typename T>
++inline void jacobi_interior_rows(
++    const T* __restrict u, const T* __restrict v, T* __restrict u_next, T* __restrict v_next,
++    int width, int y_begin, int y_end, T c_du, T c_dv, T dt, T c_feed_dt, T c_kill_dt
++) {
++    const std::size_t stride = static_cast<std::size_t>(width);
++    for (int y = y_begin; y < y_end; ++y) {
++        const std::size_t row = static_cast<std::size_t>(y) * stride;
++        for (int x = 1; x < width - 1; ++x) {
++            const std::size_t index = row + static_cast<std::size_t>(x);
++            const T u_center = u[index];
++            const T v_center = v[index];
++            const T lap_u = u[index - stride] + u[index + stride] + u[index - 1] + u[index + 1] -
++                T(4) * u_center;
++            const T lap_v = v[index - stride] + v[index + stride] + v[index - 1] + v[index + 1] -
++                T(4) * v_center;
++            const T reaction = u_center * v_center * v_center;
++            u_next[index] = u_center + c_du * lap_u - dt * reaction + c_feed_dt * (T(1) - u_center);
++            v_next[index] = v_center + c_dv * lap_v + dt * reaction - c_kill_dt * v_center;
++        }
++    }
++}
++
++struct RowRange {
++    int y_begin = 0;
++    int y_end = 0;
++};
++
++template <typename T>
++struct StepContext {
++    const T* u = nullptr;
++    const T* v = nullptr;
++    T* u_next = nullptr;
++    T* v_next = nullptr;
++    int width = 0;
++    T c_du{};
++    T c_dv{};
++    T dt{};
++    T c_feed_dt{};
++    T c_kill_dt{};
++
++    std::atomic<int> step_generation{0};
++    std::atomic<int> workers_done{0};
++    std::atomic<bool> stop{false};
++};
++
++template <typename T>
++inline void worker_main(StepContext<T>* ctx, RowRange range) {
++    int seen_generation = 0;
++    while (!ctx->stop.load(std::memory_order_relaxed)) {
++        while (seen_generation == ctx->step_generation.load(std::memory_order_acquire)) {
++            if (ctx->stop.load(std::memory_order_relaxed)) {
++                return;
++            }
++            std::this_thread::yield();
++        }
++        seen_generation = ctx->step_generation.load(std::memory_order_relaxed);
++        jacobi_interior_rows(
++            ctx->u, ctx->v, ctx->u_next, ctx->v_next, ctx->width, range.y_begin, range.y_end, ctx->c_du,
++            ctx->c_dv, ctx->dt, ctx->c_feed_dt, ctx->c_kill_dt
++        );
++        ctx->workers_done.fetch_add(1, std::memory_order_release);
++    }
++}
++
++template <typename T>
++class PersistentRowPool {
++public:
++    PersistentRowPool(int row_begin, int row_end, int workers, StepContext<T>* ctx) : ctx_(ctx) {
++        const int rows = row_end - row_begin;
++        if (rows <= 0) {
++            return;
++        }
++        workers = std::max(1, std::min(workers, rows));
++        const int chunk = (rows + workers - 1) / workers;
++        for (int worker = 0; worker < workers; ++worker) {
++            const int y0 = row_begin + worker * chunk;
++            const int y1 = std::min(row_end, y0 + chunk);
++            if (y0 >= y1) {
++                break;
++            }
++            ranges_.push_back(RowRange{y0, y1});
++        }
++        helper_count_ = static_cast<int>(ranges_.size());
++        if (helper_count_ <= 1) {
++            return;
++        }
++        --helper_count_;
++        threads_.reserve(static_cast<std::size_t>(helper_count_));
++        for (int index = 1; index < static_cast<int>(ranges_.size()); ++index) {
++            threads_.emplace_back(worker_main<T>, ctx_, ranges_[static_cast<std::size_t>(index)]);
++        }
++    }
++
++    ~PersistentRowPool() {
++        ctx_->stop.store(true, std::memory_order_release);
++        ctx_->step_generation.fetch_add(1, std::memory_order_release);
++        for (std::thread& thread : threads_) {
++            if (thread.joinable()) {
++                thread.join();
++            }
++        }
++    }
++
++    void run_step() {
++        if (ranges_.empty()) {
++            return;
++        }
++        if (threads_.empty()) {
++            const RowRange& only = ranges_.front();
++            jacobi_interior_rows(
++                ctx_->u, ctx_->v, ctx_->u_next, ctx_->v_next, ctx_->width, only.y_begin, only.y_end,
++                ctx_->c_du, ctx_->c_dv, ctx_->dt, ctx_->c_feed_dt, ctx_->c_kill_dt
++            );
++            return;
++        }
++        ctx_->workers_done.store(0, std::memory_order_relaxed);
++        std::atomic_thread_fence(std::memory_order_release);
++        ctx_->step_generation.fetch_add(1, std::memory_order_release);
++        const RowRange& main_range = ranges_.front();
++        jacobi_interior_rows(
++            ctx_->u, ctx_->v, ctx_->u_next, ctx_->v_next, ctx_->width, main_range.y_begin,
++            main_range.y_end, ctx_->c_du, ctx_->c_dv, ctx_->dt, ctx_->c_feed_dt, ctx_->c_kill_dt
++        );
++        while (ctx_->workers_done.load(std::memory_order_acquire) < helper_count_) {
++            std::this_thread::yield();
++        }
++    }
++
++private:
++    StepContext<T>* ctx_;
++    int helper_count_ = 0;
++    std::vector<RowRange> ranges_;
++    std::vector<std::thread> threads_;
++};
++
++}  // namespace detail
+ 
+ template <typename T>
+ inline void run(CpuGrayScottState<T>& state, CpuGrayScottParams<T> params, int steps) {
+     const int height = state.height;
+     const int width = state.width;
++    if (steps <= 0) {
++        return;
++    }
++
++    const T c_du = params.dt * params.diffusion_u;
++    const T c_dv = params.dt * params.diffusion_v;
++    const T c_feed_dt = params.dt * params.feed;
++    const T c_kill_dt = params.dt * (params.feed + params.kill);
++
++    const int row_begin = 1;
++    const int row_end = height - 1;
++    const int row_count = row_end - row_begin;
++    const unsigned hardware = std::thread::hardware_concurrency();
++    int workers = hardware == 0 ? 1 : static_cast<int>(hardware);
++    workers = std::max(1, std::min(workers, row_count));
++
++    detail::StepContext<T> ctx;
++    ctx.width = width;
++    ctx.c_du = c_du;
++    ctx.c_dv = c_dv;
++    ctx.dt = params.dt;
++    ctx.c_feed_dt = c_feed_dt;
++    ctx.c_kill_dt = c_kill_dt;
++
++    detail::PersistentRowPool<T> pool(row_begin, row_end, workers, &ctx);
++
++    const T* u_in = state.u.data();
++    const T* v_in = state.v.data();
++    T* u_out = state.u_next.data();
++    T* v_out = state.v_next.data();
++
+     for (int step = 0; step < steps; ++step) {
+-        state.u_next = state.u;
+-        state.v_next = state.v;
+-        cpu_parallel_rows(1, height - 1, [&](int y_begin, int y_end) {
+-            for (int y = y_begin; y < y_end; ++y) {
+-                for (int x = 1; x < width - 1; ++x) {
+-                    const std::size_t index = static_cast<std::size_t>(y * width + x);
+-                    const T u_center = state.u[index];
+-                    const T v_center = state.v[index];
+-                    const T lap_u = state.u[index - static_cast<std::size_t>(width)] +
+-                        state.u[index + static_cast<std::size_t>(width)] +
+-                        state.u[index - 1] + state.u[index + 1] - T(4) * u_center;
+-                    const T lap_v = state.v[index - static_cast<std::size_t>(width)] +
+-                        state.v[index + static_cast<std::size_t>(width)] +
+-                        state.v[index - 1] + state.v[index + 1] - T(4) * v_center;
+-                    const T reaction = u_center * v_center * v_center;
+-                    state.u_next[index] = u_center + params.dt * (
+-                        params.diffusion_u * lap_u - reaction + params.feed * (T(1) - u_center)
+-                    );
+-                    state.v_next[index] = v_center + params.dt * (
+-                        params.diffusion_v * lap_v + reaction -
+-                        (params.feed + params.kill) * v_center
+-                    );
+-                }
+-            }
+-        });
++        detail::copy_field_boundaries(u_in, u_out, height, width);
++        detail::copy_field_boundaries(v_in, v_out, height, width);
++
++        ctx.u = u_in;
++        ctx.v = v_in;
++        ctx.u_next = u_out;
++        ctx.v_next = v_out;
++
++        pool.run_step();
++
+         state.u.swap(state.u_next);
+         state.v.swap(state.v_next);
++        u_in = state.u.data();
++        v_in = state.v.data();
++        u_out = state.u_next.data();
++        v_out = state.v_next.data();
+     }
+ }
+ 

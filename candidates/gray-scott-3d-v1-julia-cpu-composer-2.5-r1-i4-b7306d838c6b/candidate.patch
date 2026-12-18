@@ -1,0 +1,106 @@
+diff --git a/kernels/gray_scott_3d/cpu/candidate.jl b/kernels/gray_scott_3d/cpu/candidate.jl
+index 74f8f35..7241c4d 100644
+--- a/kernels/gray_scott_3d/cpu/candidate.jl
++++ b/kernels/gray_scott_3d/cpu/candidate.jl
+@@ -1,34 +1,44 @@
+ module GrayScottCandidate
+ 
++using Polyester
++
+ # Two-pass 7-point Gray-Scott step on the CPU. The six face ghosts stay fixed.
+ # One step reads only the incoming fields, then writes U and V.
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, z, dx)
+-    @inbounds d_ax = (A[x - 1, y, z] - (2 * A[x, y, z]) + A[x + 1, y, z]) / dx
+-    @inbounds d_ay = (A[x, y - 1, z] - (2 * A[x, y, z]) + A[x, y + 1, z]) / dx
+-    @inbounds d_az = (A[x, y, z - 1] - (2 * A[x, y, z]) + A[x, y, z + 1]) / dx
+-    return (d_ax + d_ay) + d_az
+-end
+-
+-function calculate!(U, V, D_u, D_v, F, k, dt, dx)
++@inline function calculate!(U, V, DU, DV, D_u, D_v, F, k, dt, dx)
+     nx, ny, nz = size(U)
+-    DU = similar(U)
+-    DV = similar(V)
+-    Threads.@threads for z in 2:(nz - 1)
+-        for y in 2:(ny - 1), x in 2:(nx - 1)
+-            ΔU = laplacian(U, x, y, z, dx)
+-            ΔV = laplacian(V, x, y, z, dx)
+-            UVV = @inbounds U[x, y, z] * (V[x, y, z] * V[x, y, z])
+-            @inbounds DU[x, y, z] = D_u * ΔU - UVV + F * (1 - U[x, y, z])
+-            @inbounds DV[x, y, z] = D_v * ΔV + UVV - (F + k) * V[x, y, z]
++    Fk = F + k
++    invdx = inv(dx)
++    sxy = nx
++    szz = nx * ny
++    xlo, xhi = 2, nx - 1
++    @batch for z in 2:(nz - 1)
++        iz = szz * (z - 1)
++        @inbounds for y in 2:(ny - 1)
++            iy = iz + sxy * (y - 1)
++            @simd ivdep for x in xlo:xhi
++                i = x + iy
++                u = U[i]
++                v = V[i]
++                lapU = (U[i - 1] + U[i + 1] + U[i - sxy] + U[i + sxy] + U[i - szz] + U[i + szz] - 6 * u) * invdx
++                lapV = (V[i - 1] + V[i + 1] + V[i - sxy] + V[i + sxy] + V[i - szz] + V[i + szz] - 6 * v) * invdx
++                uvv = u * (v * v)
++                DU[i] = D_u * lapU - uvv + F * (1 - u)
++                DV[i] = D_v * lapV + uvv - Fk * v
++            end
+         end
+     end
+-    Threads.@threads for z in 2:(nz - 1)
+-        for y in 2:(ny - 1), x in 2:(nx - 1)
+-            @inbounds U[x, y, z] += DU[x, y, z] * dt
+-            @inbounds V[x, y, z] += DV[x, y, z] * dt
++    @batch for z in 2:(nz - 1)
++        iz = szz * (z - 1)
++        @inbounds for y in 2:(ny - 1)
++            iy = iz + sxy * (y - 1)
++            @simd ivdep for x in xlo:xhi
++                i = x + iy
++                U[i] += DU[i] * dt
++                V[i] += DV[i] * dt
++            end
+         end
+     end
+     return
+@@ -37,19 +47,30 @@ end
+ struct CandidateState{A}
+     U::A
+     V::A
++    DU::A
++    DV::A
+ end
+ 
+-prepare_candidate(U::AbstractArray{<:AbstractFloat,3}, V::AbstractArray{<:AbstractFloat,3}) =
+-    CandidateState(copy(U), copy(V))
++function prepare_candidate(U::AbstractArray{<:AbstractFloat,3}, V::AbstractArray{<:AbstractFloat,3})
++    Uc = copy(U)
++    Vc = copy(V)
++    return CandidateState(Uc, Vc, similar(Uc), similar(Vc))
++end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     T = eltype(state.U)
++    D_u = T(p.D_u)
++    D_v = T(p.D_v)
++    F = T(p.F)
++    k = T(p.k)
++    dt = T(p.dt)
++    dx = T(p.dx)
+     for _ in 1:steps
+-        calculate!(state.U, state.V, T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dt), T(p.dx))
++        calculate!(state.U, state.V, state.DU, state.DV, D_u, D_v, F, k, dt, dx)
+     end
+     return state
+ end
+ 
+ candidate_fields(state::CandidateState) = (state.U, state.V)
+ 
+-end
++end
+\ No newline at end of file

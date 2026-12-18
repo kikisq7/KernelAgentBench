@@ -1,0 +1,187 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index d04d218..21765d7 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -4,30 +4,75 @@ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# This file is the only source file coding agents may edit for the CUDA.jl backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
+-mutable struct CandidateState{A}
+-    u::A
+-    v::A
+-    u_next::A
+-    v_next::A
+-end
++# Tile size: threadIdx().x walks rows (stride-1 in column-major layout) for coalesced loads.
++const TILE = (32, 8)
+ 
+-function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<:AbstractFloat}
+-    u_gpu, v_gpu = CuArray(u), CuArray(v)
+-    return CandidateState(u_gpu, v_gpu, copy(u_gpu), copy(v_gpu))
++@inline function sh_index(ly::Int, lx::Int, tile_h::Int)
++    return (lx - 1) * tile_h + ly
+ end
+ 
+-function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
+-    y = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    x = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-    height, width = size(u)
++function candidate_kernel!(
++    u_next,
++    v_next,
++    u,
++    v,
++    height::Int,
++    width::Int,
++    diffusion_u,
++    diffusion_v,
++    feed,
++    kill,
++    dt,
++)
++    T = eltype(u)
++    by = blockDim().x
++    bx = blockDim().y
++    tile_h = by + 2
++    tile_len = tile_h * (bx + 2)
++
++    u_v_buf = CuDynamicSharedArray(T, 2 * tile_len)
++    offset_v = tile_len
++
++    n_loads = tile_len
++    tid = (threadIdx().x - 1) + (by * (threadIdx().y - 1)) + 1
++    nthreads = by * bx
++    y_off = (blockIdx().x - 1) * by
++    x_off = (blockIdx().y - 1) * bx
++
++    @inbounds for i in tid:nthreads:n_loads
++        ly = (i - 1) % tile_h + 1
++        lx = (i - 1) ÷ tile_h + 1
++        gy = y_off - 1 + ly
++        gx = x_off - 1 + lx
++        idx = sh_index(ly, lx, tile_h)
++        if 1 <= gy <= height && 1 <= gx <= width
++            u_v_buf[idx] = CUDA.ldg(u[gy, gx])
++            u_v_buf[offset_v + idx] = CUDA.ldg(v[gy, gx])
++        else
++            u_v_buf[idx] = zero(T)
++            u_v_buf[offset_v + idx] = zero(T)
++        end
++    end
++    CUDA.sync_threads()
++
++    y = y_off + threadIdx().x
++    x = x_off + threadIdx().y
++    ly = threadIdx().x + 1
++    lx = threadIdx().y + 1
++
+     if 1 < y < height && 1 < x < width
+-        u_center = u[y, x]
+-        v_center = v[y, x]
+-        lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
++        i_c = sh_index(ly, lx, tile_h)
++        u_center = u_v_buf[i_c]
++        v_center = u_v_buf[offset_v + i_c]
++        lap_u = u_v_buf[sh_index(ly - 1, lx, tile_h)] +
++                u_v_buf[sh_index(ly + 1, lx, tile_h)] +
++                u_v_buf[sh_index(ly, lx - 1, tile_h)] +
++                u_v_buf[sh_index(ly, lx + 1, tile_h)] -
+                 4 * u_center
+-        lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
++        lap_v = u_v_buf[offset_v + sh_index(ly - 1, lx, tile_h)] +
++                u_v_buf[offset_v + sh_index(ly + 1, lx, tile_h)] +
++                u_v_buf[offset_v + sh_index(ly, lx - 1, tile_h)] +
++                u_v_buf[offset_v + sh_index(ly, lx + 1, tile_h)] -
+                 4 * v_center
+         reaction = u_center * v_center * v_center
+         u_next[y, x] = u_center +
+@@ -38,21 +83,73 @@ function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed,
+     return
+ end
+ 
++mutable struct CandidateState{A}
++    u::A
++    v::A
++    u_next::A
++    v_next::A
++    height::Int
++    width::Int
++    threads::Tuple{Int,Int}
++    blocks::Tuple{Int,Int}
++    shmem::Int
++end
++
++function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<:AbstractFloat}
++    u_gpu, v_gpu = CuArray(u), CuArray(v)
++    height, width = size(u_gpu)
++    threads = TILE
++    blocks = cld.((height, width), threads)
++    tile_h, tile_w = TILE .+ 2
++    shmem = 2 * tile_h * tile_w * sizeof(T)
++    return CandidateState(
++        u_gpu,
++        v_gpu,
++        copy(u_gpu),
++        copy(v_gpu),
++        height,
++        width,
++        threads,
++        blocks,
++        shmem,
++    )
++end
++
++function cuda_step!(
++    u_dst,
++    v_dst,
++    u_src,
++    v_src,
++    state::CandidateState,
++    p,
++)
++    @cuda threads=state.threads blocks=state.blocks shmem=state.shmem candidate_kernel!(
++        u_dst,
++        v_dst,
++        u_src,
++        v_src,
++        state.height,
++        state.width,
++        p.diffusion_u,
++        p.diffusion_v,
++        p.feed,
++        p.kill,
++        p.dt,
++    )
++    return
++end
++
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    threads = (16, 16)
+-    blocks = cld.(size(state.u), threads)
+-    for _ in 1:steps
+-        @cuda threads=threads blocks=blocks candidate_kernel!(
+-            state.u_next,
+-            state.v_next,
+-            state.u,
+-            state.v,
+-            p.diffusion_u,
+-            p.diffusion_v,
+-            p.feed,
+-            p.kill,
+-            p.dt,
+-        )
++    pairs = steps ÷ 2
++    rem = steps - 2 * pairs
++    for _ in 1:pairs
++        @captured begin
++            cuda_step!(state.u_next, state.v_next, state.u, state.v, state, p)
++            cuda_step!(state.u, state.v, state.u_next, state.v_next, state, p)
++        end
++    end
++    if rem == 1
++        cuda_step!(state.u_next, state.v_next, state.u, state.v, state, p)
+         state.u, state.u_next = state.u_next, state.u
+         state.v, state.v_next = state.v_next, state.v
+     end

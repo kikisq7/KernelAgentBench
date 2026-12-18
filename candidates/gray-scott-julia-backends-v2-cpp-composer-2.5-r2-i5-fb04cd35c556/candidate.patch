@@ -1,0 +1,118 @@
+diff --git a/cpp/gray_scott/candidate_kernel.cl b/cpp/gray_scott/candidate_kernel.cl
+index a896593..80314a5 100644
+--- a/cpp/gray_scott/candidate_kernel.cl
++++ b/cpp/gray_scott/candidate_kernel.cl
+@@ -1,4 +1,11 @@
+ // Agents may edit this OpenCL kernel. Host entry points live in candidate.hpp.
++#define TILE 16
++#define PAD (TILE + 2)
++
++inline int clampi(int value, int lo, int hi) {
++    return value < lo ? lo : (value > hi ? hi : value);
++}
++
+ __kernel void step_kernel(
+     __global float* u_next,
+     __global float* v_next,
+@@ -12,19 +19,45 @@ __kernel void step_kernel(
+     const float kill,
+     const float dt
+ ) {
++    const int lx = (int)get_local_id(0);
++    const int ly = (int)get_local_id(1);
+     const int x = (int)get_global_id(0);
+     const int y = (int)get_global_id(1);
++    const int tile_x = (int)get_group_id(0) * TILE;
++    const int tile_y = (int)get_group_id(1) * TILE;
++
++    __local float u_tile[18][18];
++    __local float v_tile[18][18];
++
++    const int lane = ly * TILE + lx;
++    const int tile_cells = PAD * PAD;
++    for (int cell = lane; cell < tile_cells; cell += TILE * TILE) {
++        const int ty = cell / PAD;
++        const int tx = cell - ty * PAD;
++        const int gy = clampi(tile_y + ty - 1, 0, height - 1);
++        const int gx = clampi(tile_x + tx - 1, 0, width - 1);
++        const int gindex = gy * width + gx;
++        u_tile[ty][tx] = u[gindex];
++        v_tile[ty][tx] = v[gindex];
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++
+     if (y <= 0 || y >= height - 1 || x <= 0 || x >= width - 1) {
+         return;
+     }
+-    const int index = y * width + x;
+-    const float u_center = u[index];
+-    const float v_center = v[index];
++
++    const int ix = lx + 1;
++    const int iy = ly + 1;
++    const float u_center = u_tile[iy][ix];
++    const float v_center = v_tile[iy][ix];
+     const float lap_u =
+-        u[index - width] + u[index + width] + u[index - 1] + u[index + 1] - 4.0f * u_center;
++        u_tile[iy - 1][ix] + u_tile[iy + 1][ix] + u_tile[iy][ix - 1] + u_tile[iy][ix + 1] -
++        4.0f * u_center;
+     const float lap_v =
+-        v[index - width] + v[index + width] + v[index - 1] + v[index + 1] - 4.0f * v_center;
++        v_tile[iy - 1][ix] + v_tile[iy + 1][ix] + v_tile[iy][ix - 1] + v_tile[iy][ix + 1] -
++        4.0f * v_center;
+     const float reaction = u_center * v_center * v_center;
++    const int index = y * width + x;
+     u_next[index] = u_center + dt *
+         (diffusion_u * lap_u - reaction + feed * (1.0f - u_center));
+     v_next[index] = v_center + dt *
+@@ -46,19 +79,45 @@ __kernel void step_kernel_f64(
+     const double kill,
+     const double dt
+ ) {
++    const int lx = (int)get_local_id(0);
++    const int ly = (int)get_local_id(1);
+     const int x = (int)get_global_id(0);
+     const int y = (int)get_global_id(1);
++    const int tile_x = (int)get_group_id(0) * TILE;
++    const int tile_y = (int)get_group_id(1) * TILE;
++
++    __local double u_tile[18][18];
++    __local double v_tile[18][18];
++
++    const int lane = ly * TILE + lx;
++    const int tile_cells = PAD * PAD;
++    for (int cell = lane; cell < tile_cells; cell += TILE * TILE) {
++        const int ty = cell / PAD;
++        const int tx = cell - ty * PAD;
++        const int gy = clampi(tile_y + ty - 1, 0, height - 1);
++        const int gx = clampi(tile_x + tx - 1, 0, width - 1);
++        const int gindex = gy * width + gx;
++        u_tile[ty][tx] = u[gindex];
++        v_tile[ty][tx] = v[gindex];
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++
+     if (y <= 0 || y >= height - 1 || x <= 0 || x >= width - 1) {
+         return;
+     }
+-    const int index = y * width + x;
+-    const double u_center = u[index];
+-    const double v_center = v[index];
++
++    const int ix = lx + 1;
++    const int iy = ly + 1;
++    const double u_center = u_tile[iy][ix];
++    const double v_center = v_tile[iy][ix];
+     const double lap_u =
+-        u[index - width] + u[index + width] + u[index - 1] + u[index + 1] - 4.0 * u_center;
++        u_tile[iy - 1][ix] + u_tile[iy + 1][ix] + u_tile[iy][ix - 1] + u_tile[iy][ix + 1] -
++        4.0 * u_center;
+     const double lap_v =
+-        v[index - width] + v[index + width] + v[index - 1] + v[index + 1] - 4.0 * v_center;
++        v_tile[iy - 1][ix] + v_tile[iy + 1][ix] + v_tile[iy][ix - 1] + v_tile[iy][ix + 1] -
++        4.0 * v_center;
+     const double reaction = u_center * v_center * v_center;
++    const int index = y * width + x;
+     u_next[index] = u_center + dt *
+         (diffusion_u * lap_u - reaction + feed * (1.0 - u_center));
+     v_next[index] = v_center + dt *

@@ -1,0 +1,9 @@
+diff --git a/qr/optimized/julia/cuda/candidate.jl b/qr/optimized/julia/cuda/candidate.jl
+index 7ef1545..c9c5c6a 100644
+--- a/qr/optimized/julia/cuda/candidate.jl
++++ b/qr/optimized/julia/cuda/candidate.jl
+@@ -76,3 +76,4 @@ function candidate_factors(state::CandidateState)
+ end
+ 
+ end
++# sanity

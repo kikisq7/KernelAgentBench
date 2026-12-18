@@ -1,0 +1,59 @@
+{
+  "baseline_commit": "233d439589000ce78691d416e798db96f4aae420",
+  "candidate_id": "gray-scott-notebook-v3-cpp-cpu-composer-2.5-r3-i5-e01070d37d26",
+  "created_at": "2026-11-11T20:32:07.769462Z",
+  "evaluation": {
+    "atol": 1e-10,
+    "correctness_dtypes": [
+      "Float64"
+    ],
+    "correctness_shapes": [
+      [
+        31,
+        29
+      ],
+      [
+        64,
+        64
+      ],
+      [
+        127,
+        65
+      ]
+    ],
+    "cpu_threads": 4,
+    "dtype": "Float64",
+    "float64_atol": 1e-10,
+    "float64_rtol": 1e-08,
+    "max_regression_fraction": 0.03,
+    "min_relative_improvement": 0.05,
+    "performance_shapes": [
+      [
+        256,
+        256
+      ],
+      [
+        512,
+        512
+      ],
+      [
+        1024,
+        1024
+      ]
+    ],
+    "repetitions": 3,
+    "rtol": 1e-08,
+    "steps": 200,
+    "warmups": 1
+  },
+  "iteration": 5,
+  "language": "cpp-cpu",
+  "parent_candidate_id": "gray-scott-notebook-v3-cpp-cpu-composer-2.5-r3-i4-b1ca562bfbed",
+  "patch_file": "candidate.patch",
+  "patch_sha256": "e01070d37d269a3d967d28c64ec181450aec2fcdbe3b00d81dd7934b733b15c3",
+  "prompt_sha256": "3aa3dd61fe69ae2b27499105172fb96baf2fd7a8fb79f1f0776345c8893b866b",
+  "schema_version": "3.0",
+  "study_hash": "dcf5745058e50492ed820b5a638f086372ea85746b7e3ae11802fbeacf99c644",
+  "task_version": "gray-scott-sc25-notebook-v3",
+  "trial_id": "gray-scott-notebook-v3-cpp-cpu-composer-2.5-r3"
+}

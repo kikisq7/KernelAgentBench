@@ -1,0 +1,325 @@
+diff --git a/cpp/gray_scott/candidate.hpp b/cpp/gray_scott/candidate.hpp
+index aa6771a..ab4fc36 100644
+--- a/cpp/gray_scott/candidate.hpp
++++ b/cpp/gray_scott/candidate.hpp
+@@ -1,77 +1,90 @@
+ #pragma once
+ 
+ // Editable host side of the OpenCL candidate; its kernels are in
+-// candidate_kernel.cl. Both start identical to the baseline, which is the scored
+-// reference for speed and correctness. Keep State, prepare, run (which must
+-// return only after all device work has finished), fields, and release.
++// candidate_kernel.cl. Keep State, prepare, run (which must return only after
++// all device work has finished), fields, and release.
++//
++// Optimization: temporal blocking. One launch of gs_multistep advances the whole
++// grid by up to kHalo timesteps (tile + halo in local memory, true Jacobi steps),
++// reading U/V from one buffer pair and writing the other (ping-pong). This cuts
++// global-memory traffic per timestep ~3-4x versus the fused single-step update
++// (and ~8x versus the two-pass DU/DV baseline) and cuts launches by 2*kHalo.
+ 
+ #include "opencl_common.hpp"
+ 
++#include <utility>
++
+ namespace gray_scott_opencl_candidate {
+ 
++// Must match GS_HALO / GS_WX / GS_WY / GS_RY in candidate_kernel.cl.
++constexpr int kHalo = 4;
++constexpr int kWX = 64;
++constexpr int kWY = 4;
++constexpr int kRY = 10;
++constexpr int kOX = kWX - 2 * kHalo;
++constexpr int kOY = kWY * kRY - 2 * kHalo;
++
+ struct State {
+     int nx = 0;
+     int ny = 0;
+-    cl_mem U = nullptr;
++    cl_mem U = nullptr;   // current fields
+     cl_mem V = nullptr;
+-    cl_mem DU = nullptr;
+-    cl_mem DV = nullptr;
++    cl_mem U2 = nullptr;  // ping-pong targets
++    cl_mem V2 = nullptr;
+ };
+ 
+ struct Kernels {
+     cl_program program;
+-    cl_kernel calculate;
+-    cl_kernel update;
++    cl_kernel multistep;
+ };
+ 
+ inline Kernels& kernels() {
+     static Kernels compiled = [] {
+         cl_program program = build_program_from_file(opencl_kernel_path("candidate_kernel.cl"));
+-        return Kernels{program, create_kernel(program, "calculate_gs"), create_kernel(program, "update_gs")};
++        return Kernels{program, create_kernel(program, "gs_multistep")};
+     }();
+     return compiled;
+ }
+ 
+ inline State prepare(const GrayScottFields& fields) {
+     require_fp64_device();
+-    // Transfer to the GPU
+-    const std::size_t count = fields.U.size();
++    kernels();  // build the program outside the timed run()
++    // Both buffer pairs start as full copies, so ghost cells are valid in each.
+     return State{fields.nx, fields.ny, device_copy(fields.U), device_copy(fields.V),
+-                 device_alloc(count), device_alloc(count)};
++                 device_copy(fields.U), device_copy(fields.V)};
+ }
+ 
+ // Returns once every launch has finished.
+ inline void run(State& state, const GrayScottParams& p, int steps) {
+     Kernels& k = kernels();
+     cl_command_queue queue = OpenCLRuntime::instance().queue;
+-    const std::size_t local[2] = {16, 16};
+-    const std::size_t global[2] = {
+-        16 * ((static_cast<std::size_t>(state.nx) + 15) / 16),
+-        16 * ((static_cast<std::size_t>(state.ny) + 15) / 16),
+-    };
+-    set_arg(k.calculate, 0, state.DU);
+-    set_arg(k.calculate, 1, state.DV);
+-    set_arg(k.calculate, 2, state.U);
+-    set_arg(k.calculate, 3, state.V);
+-    set_arg(k.calculate, 4, p.D_u);
+-    set_arg(k.calculate, 5, p.D_v);
+-    set_arg(k.calculate, 6, p.F);
+-    set_arg(k.calculate, 7, p.k);
+-    set_arg(k.calculate, 8, p.dx);
+-    set_arg(k.calculate, 9, state.nx);
+-    set_arg(k.calculate, 10, state.ny);
+-    set_arg(k.update, 0, state.U);
+-    set_arg(k.update, 1, state.V);
+-    set_arg(k.update, 2, state.DU);
+-    set_arg(k.update, 3, state.DV);
+-    set_arg(k.update, 4, p.dt);
+-    set_arg(k.update, 5, state.nx);
+-    set_arg(k.update, 6, state.ny);
+-    for (int step = 0; step < steps; ++step) {
+-        cl_check(clEnqueueNDRangeKernel(queue, k.calculate, 2, nullptr, global, local, 0, nullptr, nullptr),
+-                 "enqueue calculate_gs");
+-        cl_check(clEnqueueNDRangeKernel(queue, k.update, 2, nullptr, global, local, 0, nullptr, nullptr),
+-                 "enqueue update_gs");
++    const std::size_t local[2] = {static_cast<std::size_t>(kWX), static_cast<std::size_t>(kWY)};
++    const std::size_t groups_x = (static_cast<std::size_t>(state.nx) + kOX - 1) / kOX;
++    const std::size_t groups_y = (static_cast<std::size_t>(state.ny) + kOY - 1) / kOY;
++    const std::size_t global[2] = {groups_x * kWX, groups_y * kWY};
++
++    set_arg(k.multistep, 4, p.D_u);
++    set_arg(k.multistep, 5, p.D_v);
++    set_arg(k.multistep, 6, p.F);
++    set_arg(k.multistep, 7, p.k);
++    set_arg(k.multistep, 8, p.dt);
++    set_arg(k.multistep, 9, p.dx);
++    set_arg(k.multistep, 10, state.nx);
++    set_arg(k.multistep, 11, state.ny);
++
++    int remaining = steps;
++    while (remaining > 0) {
++        const int chunk = remaining < kHalo ? remaining : kHalo;
++        set_arg(k.multistep, 0, state.U2);
++        set_arg(k.multistep, 1, state.V2);
++        set_arg(k.multistep, 2, state.U);
++        set_arg(k.multistep, 3, state.V);
++        set_arg(k.multistep, 12, chunk);
++        cl_check(clEnqueueNDRangeKernel(queue, k.multistep, 2, nullptr, global, local, 0, nullptr, nullptr),
++                 "enqueue gs_multistep");
++        std::swap(state.U, state.U2);
++        std::swap(state.V, state.V2);
++        remaining -= chunk;
+     }
+     cl_check(clFinish(queue), "clFinish");
+ }
+@@ -84,8 +97,8 @@ inline GrayScottFields fields(const State& state) {
+ inline void release(State& state) {
+     release_buffer(state.U);
+     release_buffer(state.V);
+-    release_buffer(state.DU);
+-    release_buffer(state.DV);
++    release_buffer(state.U2);
++    release_buffer(state.V2);
+ }
+ 
+ }  // namespace gray_scott_opencl_candidate
+diff --git a/cpp/gray_scott/candidate_kernel.cl b/cpp/gray_scott/candidate_kernel.cl
+index 3d0ce5c..e701bd5 100644
+--- a/cpp/gray_scott/candidate_kernel.cl
++++ b/cpp/gray_scott/candidate_kernel.cl
+@@ -1,49 +1,134 @@
+-// Editable OpenCL candidate kernels. They start identical to baseline_kernel.cl.
++// Optimized OpenCL candidate kernels: temporally blocked Gray-Scott.
++//
++// Each work-group loads an LX x LY tile of U and V (an OX x OY output block plus
++// a halo of HALO cells on every side) into local memory, then advances the tile
++// by up to HALO explicit Euler steps in place. Every step is a true Jacobi step:
++// all new values of a step are computed from the previous step's tile (held in
++// registers until a barrier) before any are written back. After s steps, tile
++// cells at distance >= s from the tile edge hold exact step-s values, so the
++// OX x OY output block is exact after nsteps <= HALO steps and is written to a
++// separate (ping-pong) output buffer. The fused update is algebraically the
++// baseline's DU/DV-then-add two-pass update; ghost cells are never modified.
+ 
+ #pragma OPENCL EXTENSION cl_khr_fp64 : enable
+ 
+-double laplacian(__global const double* A, int x, int y, double dx, int nx) {
+-    const double DAx = (A[(x - 1) + nx * y] - (2 * A[x + nx * y]) + A[(x + 1) + nx * y]) / dx;
+-    const double DAy = (A[x + nx * (y - 1)] - (2 * A[x + nx * y]) + A[x + nx * (y + 1)]) / dx;
+-    return DAx + DAy;
+-}
++#ifndef GS_HALO
++#define GS_HALO 4            // maximum timesteps fused into one launch
++#endif
++#ifndef GS_WX
++#define GS_WX 64             // work-group width (= tile width)
++#endif
++#ifndef GS_WY
++#define GS_WY 4              // work-group height
++#endif
++#ifndef GS_RY
++#define GS_RY 10             // tile rows owned by each work-item
++#endif
++
++#define GS_LX GS_WX
++#define GS_LY (GS_WY * GS_RY)
++#define GS_OX (GS_LX - 2 * GS_HALO)
++#define GS_OY (GS_LY - 2 * GS_HALO)
+ 
+-__kernel void calculate_gs(
+-    __global double* DU, __global double* DV,
+-    __global const double* U, __global const double* V,
+-    const double D_u, const double D_v, const double F, const double k, const double dx,
+-    const int nx, const int ny
++__kernel __attribute__((reqd_work_group_size(GS_WX, GS_WY, 1)))
++void gs_multistep(
++    __global double* restrict Uout, __global double* restrict Vout,
++    __global const double* restrict Uin, __global const double* restrict Vin,
++    const double D_u, const double D_v, const double F, const double k,
++    const double dt, const double dx,
++    const int nx, const int ny, const int nsteps
+ ) {
+-    const int x = (int)get_global_id(0);
+-    const int y = (int)get_global_id(1);
+-
+-    // Skip ghost cells on the boundaries
+-    if ((0 < x && x < nx - 1) && (0 < y && y < ny - 1)) {
+-        const int i = x + nx * y;
+-        // Compute diffusion
+-        const double DeltaU = laplacian(U, x, y, dx, nx);
+-        const double DeltaV = laplacian(V, x, y, dx, nx);
+-
+-        // Update concentration fields
+-        const double UVV = U[i] * (V[i] * V[i]);
+-        DU[i] = D_u * DeltaU - UVV + F * (1 - U[i]);
+-        DV[i] = D_v * DeltaV + UVV - (F + k) * V[i];
++    __local double sU[GS_LY][GS_LX];
++    __local double sV[GS_LY][GS_LX];
++
++    const int tx = (int)get_local_id(0);
++    const int ty = (int)get_local_id(1);
++    const int gx0 = (int)get_group_id(0) * GS_OX - GS_HALO;
++    const int gy0 = (int)get_group_id(1) * GS_OY - GS_HALO;
++    const int gx = gx0 + tx;
++    const int ly0 = ty * GS_RY;
++
++    const bool col_in = (gx >= 0) && (gx < nx);
++    // Columns this work-item may update: inside the tile (has both x neighbours)
++    // and an interior (non-ghost) column of the grid.
++    const bool col_upd = (tx >= 1) && (tx <= GS_LX - 2) && (gx >= 1) && (gx <= nx - 2);
++    const int xl = (tx > 0) ? tx - 1 : 0;
++    const int xr = (tx < GS_LX - 1) ? tx + 1 : GS_LX - 1;
++
++    // Load the tile (cells outside the grid are zero and never feed valid cells).
++#pragma unroll
++    for (int r = 0; r < GS_RY; ++r) {
++        const int ly = ly0 + r;
++        const int gy = gy0 + ly;
++        double u = 0.0;
++        double v = 0.0;
++        if (col_in && gy >= 0 && gy < ny) {
++            const int i = gx + nx * gy;
++            u = Uin[i];
++            v = Vin[i];
++        }
++        sU[ly][tx] = u;
++        sV[ly][tx] = v;
+     }
+-}
++    barrier(CLK_LOCAL_MEM_FENCE);
+ 
+-__kernel void update_gs(
+-    __global double* U, __global double* V,
+-    __global const double* DU, __global const double* DV,
+-    const double dt, const int nx, const int ny
+-) {
+-    const int x = (int)get_global_id(0);
+-    const int y = (int)get_global_id(1);
+-
+-    // Skip ghost cells on the boundaries
+-    if ((0 < x && x < nx - 1) && (0 < y && y < ny - 1)) {
+-        const int i = x + nx * y;
+-        // Update concentration fields
+-        U[i] += DU[i] * dt;
+-        V[i] += DV[i] * dt;
++    const double Fk = F + k;
++    double nu[GS_RY];
++    double nv[GS_RY];
++
++    for (int s = 0; s < nsteps; ++s) {
++        // Sliding window down this work-item's column.
++        const int lyu = (ly0 > 0) ? ly0 - 1 : 0;
++        double uu = sU[lyu][tx];
++        double vu = sV[lyu][tx];
++        double uc = sU[ly0][tx];
++        double vc = sV[ly0][tx];
++#pragma unroll
++        for (int r = 0; r < GS_RY; ++r) {
++            const int ly = ly0 + r;
++            const int lyd = (ly < GS_LY - 1) ? ly + 1 : GS_LY - 1;
++            const double ud = sU[lyd][tx];
++            const double vd = sV[lyd][tx];
++            const double ul = sU[ly][xl];
++            const double ur = sU[ly][xr];
++            const double vl = sV[ly][xl];
++            const double vr = sV[ly][xr];
++
++            const int gy = gy0 + ly;
++            const bool upd = col_upd && (ly >= 1) && (ly <= GS_LY - 2) && (gy >= 1) && (gy <= ny - 2);
++
++            // Five-point Laplacian, written exactly as in the baseline.
++            const double DeltaU = (ul - (2 * uc) + ur) / dx + (uu - (2 * uc) + ud) / dx;
++            const double DeltaV = (vl - (2 * vc) + vr) / dx + (vu - (2 * vc) + vd) / dx;
++            const double UVV = uc * (vc * vc);
++            const double DU = D_u * DeltaU - UVV + F * (1 - uc);
++            const double DV = D_v * DeltaV + UVV - Fk * vc;
++            nu[r] = upd ? uc + DU * dt : uc;
++            nv[r] = upd ? vc + DV * dt : vc;
++
++            uu = uc; uc = ud;
++            vu = vc; vc = vd;
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++#pragma unroll
++        for (int r = 0; r < GS_RY; ++r) {
++            sU[ly0 + r][tx] = nu[r];
++            sV[ly0 + r][tx] = nv[r];
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++
++    // Write the exact OX x OY output block (each grid cell is owned by one group).
++    if (tx >= GS_HALO && tx < GS_LX - GS_HALO && gx < nx) {
++#pragma unroll
++        for (int r = 0; r < GS_RY; ++r) {
++            const int ly = ly0 + r;
++            const int gy = gy0 + ly;
++            if (ly >= GS_HALO && ly < GS_LY - GS_HALO && gy < ny) {
++                const int i = gx + nx * gy;
++                Uout[i] = sU[ly][tx];
++                Vout[i] = sV[ly][tx];
++            }
++        }
+     }
+ }

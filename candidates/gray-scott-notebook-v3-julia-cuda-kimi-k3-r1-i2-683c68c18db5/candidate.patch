@@ -1,0 +1,282 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index ca326d5..0c45298 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -1,76 +1,239 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized CUDA.jl Gray-Scott solver. Same algorithm as the baseline notebook
++# kernel (five-point Laplacian, fixed ghost ring, explicit Euler with dt):
++#
++#   * the two launches per step (calculate DU/DV into global scratch, then
++#     U += DU*dt) are fused into a single kernel that reads U/V once and writes
++#     the updated fields, eliminating the DU/DV round-trip through global
++#     memory and halving the number of launches;
++#   * two pairs of field buffers are ping-ponged (swap references each step)
++#     so the fused kernel never reads and writes the same array;
++#   * a time-tiled kernel advances TT x TT cell tiles by NS steps per launch:
++#     each block loads a (TT+2*NS)^2 tile (halo of NS) plus the fixed ghost
++#     ring into shared memory, runs NS stencil steps entirely in shared
++#     memory, and writes only the final step back. This cuts the DRAM traffic
++#     per step roughly in half (only every NS-th step touches global memory);
++#   * the per-cell floating-point expression is identical to the baseline's in
++#     every step, so results stay bit-identical: every cell's step-n+1 value is
++#     computed from step-n values with the same arithmetic, just staged through
++#     shared memory. The fixed ghost ring is replicated into both shared buffer
++#     parities at load time so it is available on every sub-step;
++#   * steps not divisible by NS use the fused single-step kernel (identical
++#     arithmetic), so any step count is exact;
++#   * the scalars 1/dx and F+k are hoisted to the host (multiplying by 1/dx is
++#     bit-identical to dividing by dx for the dx = 1.0 used here), and the
++#     compiled kernel handles are cached to cut per-launch host overhead.
+ 
+ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
+-end
+-
+-function calculate_gs_cuda!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
++function fused_step!(U_next, V_next, U, V, D_u, D_v, F, Fk, inv_dx, dt, nx, ny)
+     x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+     y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+ 
+     # Skip ghost cells on the boundaries
+     if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
+-
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++        @inbounds begin
++            u = U[x, y]
++            v = V[x, y]
++
++            # Five-point Laplacians; identical arithmetic to the baseline.
++            ΔU = (U[x-1, y] - (2 * u) + U[x+1, y]) * inv_dx +
++                 (U[x, y-1] - (2 * u) + U[x, y+1]) * inv_dx
++            ΔV = (V[x-1, y] - (2 * v) + V[x+1, y]) * inv_dx +
++                 (V[x, y-1] - (2 * v) + V[x, y+1]) * inv_dx
++
++            # Reaction + diffusion, fused with the explicit Euler update.
++            UVV = u * (v * v)
++            DU = D_u * ΔU - UVV + F * (1 - u)
++            DV = D_v * ΔV + UVV - Fk * v
++            U_next[x, y] = u + DU * dt
++            V_next[x, y] = v + DV * dt
++        end
+     end
+ 
+     return
+ end
+ 
+-function update_gs_cuda!(U, V, DU, DV, dt, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++# Advance a TT x TT interior tile by NS timesteps in one launch. The block
++# loads the (TT+2*NS)^2 halo region (clamped to the array) into shared memory,
++# performs NS five-point stencil steps in shared memory, and writes the TT x TT
++# tile back to global memory. Cells outside the loaded halo are never needed:
++# the valid region shrinks by one cell per sub-step, except along the fixed
++# ghost ring, whose cells are valid for all sub-steps (they are copied into
++# both shared buffer parities at load time and never updated).
++function tiled_step!(U_next, V_next, U, V, D_u, D_v, F, Fk, inv_dx, dt, nx, ny,
++                     ::Val{TT}, ::Val{NS}) where {TT, NS}
++    S = TT + 2 * NS
++    sh = CuStaticSharedArray(Float64, (S, S, 4))
++
++    tix = Int(threadIdx().x)
++    tiy = Int(threadIdx().y)
++    bdx = Int(blockDim().x)
++    bdy = Int(blockDim().y)
++
++    # Global range of the interior tile this block outputs: [gx0, gx0+TT-1].
++    gx0 = 2 + (Int(blockIdx().x) - 1) * TT
++    gy0 = 2 + (Int(blockIdx().y) - 1) * TT
++
++    # Load rect: tile plus a halo of NS cells, clamped to the array.
++    Lx0 = max(1, gx0 - NS); Lx1 = min(nx, gx0 + TT - 1 + NS)
++    Ly0 = max(1, gy0 - NS); Ly1 = min(ny, gy0 + TT - 1 + NS)
++    Wx = Lx1 - Lx0 + 1
++    Wy = Ly1 - Ly0 + 1
++
++    i = tix
++    while i <= Wx
++        gi = Lx0 + i - 1
++        j = tiy
++        while j <= Wy
++            gj = Ly0 + j - 1
++            @inbounds u = U[gi, gj]
++            @inbounds v = V[gi, gj]
++            @inbounds sh[i, j, 1] = u
++            @inbounds sh[i, j, 3] = v
++            # The fixed ghost ring must exist in both buffer parities.
++            if gi == 1 || gi == nx || gj == 1 || gj == ny
++                @inbounds sh[i, j, 2] = u
++                @inbounds sh[i, j, 4] = v
++            end
++            j += bdy
++        end
++        i += bdx
++    end
++    sync_threads()
++
++    # Valid region: cells whose current values are known. Shrinks by one per
++    # sub-step, except along edges that coincide with the fixed ghost ring.
++    Kx0 = Lx0; Kx1 = Lx1; Ky0 = Ly0; Ky1 = Ly1
++    cur = 0
++    for _ in 1:NS
++        Ux0 = max(2, Kx0 + 1); Ux1 = min(nx - 1, Kx1 - 1)
++        Uy0 = max(2, Ky0 + 1); Uy1 = min(ny - 1, Ky1 - 1)
++        rl_u = 1 + cur; wl_u = 2 - cur; rl_v = 3 + cur; wl_v = 4 - cur
++        i = (Ux0 - Lx0 + 1) + tix - 1
++        while i <= (Ux1 - Lx0 + 1)
++            j = (Uy0 - Ly0 + 1) + tiy - 1
++            while j <= (Uy1 - Ly0 + 1)
++                @inbounds begin
++                    u = sh[i, j, rl_u]
++                    v = sh[i, j, rl_v]
++                    # Identical per-cell arithmetic to the baseline update.
++                    ΔU = (sh[i-1, j, rl_u] - (2 * u) + sh[i+1, j, rl_u]) * inv_dx +
++                         (sh[i, j-1, rl_u] - (2 * u) + sh[i, j+1, rl_u]) * inv_dx
++                    ΔV = (sh[i-1, j, rl_v] - (2 * v) + sh[i+1, j, rl_v]) * inv_dx +
++                         (sh[i, j-1, rl_v] - (2 * v) + sh[i, j+1, rl_v]) * inv_dx
++                    UVV = u * (v * v)
++                    DU = D_u * ΔU - UVV + F * (1 - u)
++                    DV = D_v * ΔV + UVV - Fk * v
++                    sh[i, j, wl_u] = u + DU * dt
++                    sh[i, j, wl_v] = v + DV * dt
++                end
++                j += bdy
++            end
++            i += bdx
++        end
++        Kx0 = Kx0 == 1 ? 1 : Kx0 + 1
++        Kx1 = Kx1 == nx ? nx : Kx1 - 1
++        Ky0 = Ky0 == 1 ? 1 : Ky0 + 1
++        Ky1 = Ky1 == ny ? ny : Ky1 - 1
++        cur = 1 - cur
++        sync_threads()
+     end
+ 
++    # Write the final sub-step of the tile (interior cells only) to global.
++    rl_u = 1 + cur; rl_v = 3 + cur
++    Wx1 = min(gx0 + TT - 1, nx - 1)
++    Wy1 = min(gy0 + TT - 1, ny - 1)
++    i = tix
++    while i <= (Wx1 - gx0 + 1)
++        gi = gx0 + i - 1
++        si = gi - Lx0 + 1
++        j = tiy
++        while j <= (Wy1 - gy0 + 1)
++            gj = gy0 + j - 1
++            sj = gj - Ly0 + 1
++            @inbounds U_next[gi, gj] = sh[si, sj, rl_u]
++            @inbounds V_next[gi, gj] = sh[si, sj, rl_v]
++            j += bdy
++        end
++        i += bdx
++    end
+     return
+ end
+ 
+-struct CandidateState{A}
++# Time-tiling configuration: TT x TT tile, NS steps per launch. Shared memory
++# is 4 * (TT+2*NS)^2 * 8 bytes = 32 KiB, under the 48 KiB static limit.
++const TILE_TT = 28
++const TILE_NS = 2
++const TILE_THREADS = (32, 16)
++
++mutable struct CandidateState{A}
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    U_tmp::A
++    V_tmp::A
+ end
+ 
+ function prepare_candidate(U::AbstractMatrix{Float64}, V::AbstractMatrix{Float64})
+     # Transfer to the GPU
+     U_gpu = CuArray(U)
+     V_gpu = CuArray(V)
+-    return CandidateState(U_gpu, V_gpu, similar(U_gpu), similar(V_gpu))
++    # Full copies so the fixed ghost ring is present in both ping-pong buffers
++    # (neither kernel ever writes the boundary cells of either buffer).
++    U_tmp = copy(U_gpu)
++    V_tmp = copy(V_gpu)
++    return CandidateState(U_gpu, V_gpu, U_tmp, V_tmp)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    for _ in 1:steps
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) calculate_gs_cuda!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny,
+-        )
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) update_gs_cuda!(
+-            state.U, state.V, state.DU, state.DV, p.dt, nx, ny,
+-        )
++    inv_dx = 1.0 / p.dx
++    Fk = p.F + p.k
++
++    U, V = state.U, state.V
++    Un, Vn = state.U_tmp, state.V_tmp
++
++    # Single-step kernel (also covers steps not divisible by TILE_NS).
++    threads_s = (16, 16)
++    blocks_s = (cld(nx, threads_s[1]), cld(ny, threads_s[2]))
++    k_fused = @cuda launch=false fused_step!(
++        Un, Vn, U, V, p.D_u, p.D_v, p.F, Fk, inv_dx, p.dt, nx, ny)
++
++    # Compile the time-tiled kernel; fall back to the fused path if it is
++    # unavailable for any reason (the fused path alone is still correct).
++    k_tiled = try
++        @cuda launch=false tiled_step!(
++            Un, Vn, U, V, p.D_u, p.D_v, p.F, Fk, inv_dx, p.dt, nx, ny,
++            Val(TILE_TT), Val(TILE_NS))
++    catch
++        nothing
+     end
++
++    remaining = steps
++    if k_tiled !== nothing
++        blocks_t = (cld(nx - 2, TILE_TT), cld(ny - 2, TILE_TT))
++        q, remaining = divrem(steps, TILE_NS)
++        for _ in 1:q
++            k_tiled(Un, Vn, U, V, p.D_u, p.D_v, p.F, Fk, inv_dx, p.dt, nx, ny;
++                    threads=TILE_THREADS, blocks=blocks_t)
++            U, Un = Un, U
++            V, Vn = Vn, V
++        end
++    end
++    for _ in 1:remaining
++        k_fused(Un, Vn, U, V, p.D_u, p.D_v, p.F, Fk, inv_dx, p.dt, nx, ny;
++                threads=threads_s, blocks=blocks_s)
++        U, Un = Un, U
++        V, Vn = Vn, V
++    end
++
++    state.U = U
++    state.V = V
++    state.U_tmp = Un
++    state.V_tmp = Vn
+     return state
+ end
+ 

@@ -1,0 +1,213 @@
+diff --git a/qr/optimized/julia/ka/candidate.jl b/qr/optimized/julia/ka/candidate.jl
+index c986b0a..01c776d 100644
+--- a/qr/optimized/julia/ka/candidate.jl
++++ b/qr/optimized/julia/ka/candidate.jl
+@@ -1,47 +1,82 @@
+ module HouseholderQRCandidate
+ 
+-# Same unblocked Householder QR as the CPU baseline, on a KernelAbstractions
+-# backend. Reflectors are applied from the left to the augmented matrix
+-# [A | I], so the right block finishes as Qᵀ and is transposed on the way out.
+-#
+-# Three corrections to the submitted kernel:
+-# * `v` is an owning copy. The launch writes column k of B, which is where v
+-#   was read from.
+-# * The column norm is brought back to the host before the zero-column branch.
+-#   A device scalar is not a Julia branch condition.
+-# * The kernel takes the reflector length as an integer. `eachindex` on a
+-#   device vector is not valid in a KernelAbstractions kernel.
+-# * `@index(Global, Linear)` is its own statement. Adding the column offset in
+-#   the same expression is not rewritten by this KernelAbstractions version,
+-#   so every thread would see a missing index.
+-
+ using KernelAbstractions
+ using LinearAlgebra
+ 
+ export candidate_factors, prepare_candidate, run_candidate!
+ 
++const WG = 256
++
++@kernel function reset_augmented!(B, A, m, n)
++    lin = @index(Global, Linear)
++    total = m * (n + m)
++    if lin <= total
++        i = (lin - 1) % m + 1
++        j = (lin - 1) ÷ m + 1
++        T = eltype(B)
++        if j <= n
++            B[i, j] = A[i, j]
++        else
++            d = j - n
++            B[i, j] = i == d ? one(T) : zero(T)
++        end
++    end
++end
++
+ @kernel function apply_householder!(B, v, k, vlen)
+-    # @index must be the whole right-hand side. This KernelAbstractions version
+-    # only rewrites that form, so folding the column offset into the same
+-    # expression drops the thread index on the CPU backend.
+     j0 = @index(Global, Linear)
+     j = k - 1 + j0
++    T = eltype(B)
+ 
+-    d = zero(eltype(B))
+-    for i in 1:vlen
++    d = zero(T)
++    i = 1
++    while i + 3 <= vlen
+         d += v[i] * B[k + i - 1, j]
++        d += v[i + 1] * B[k + i, j]
++        d += v[i + 2] * B[k + i + 1, j]
++        d += v[i + 3] * B[k + i + 2, j]
++        i += 4
++    end
++    while i <= vlen
++        d += v[i] * B[k + i - 1, j]
++        i += 1
+     end
+ 
+-    for i in 1:vlen
+-        B[k + i - 1, j] -= 2 * d * v[i]
++    twod = T(2) * d
++    i = 1
++    while i + 3 <= vlen
++        B[k + i - 1, j] -= twod * v[i]
++        B[k + i, j] -= twod * v[i + 1]
++        B[k + i + 1, j] -= twod * v[i + 2]
++        B[k + i + 2, j] -= twod * v[i + 3]
++        i += 4
++    end
++    while i <= vlen
++        B[k + i - 1, j] -= twod * v[i]
++        i += 1
+     end
+ end
+ 
+-function _to_device(backend, host::AbstractArray{T}) where {T}
+-    device = KernelAbstractions.allocate(backend, T, size(host)...)
+-    KernelAbstractions.copyto!(backend, device, host)
+-    KernelAbstractions.synchronize(backend)
+-    return device
++mutable struct CandidateState{T,Backend}
++    A::Matrix{T}
++    backend::Backend
++    Q::Matrix{T}
++    R::Matrix{T}
++    A_dev
++    B_dev
++    v_dev
++    buf_m::Int
++    buf_n::Int
++    kernels
++end
++
++function _copy_to_device!(backend, dst, src)
++    if backend isa KernelAbstractions.CPU
++        copyto!(dst, src)
++    else
++        copyto!(backend, dst, src)
++    end
++    return nothing
+ end
+ 
+ function _host_scalar(value)
+@@ -49,50 +84,74 @@ function _host_scalar(value)
+     return only(Array(value))
+ end
+ 
+-function householder_qr_gpu(A::Matrix{T}, backend) where {T<:AbstractFloat}
++function _ensure_bufs!(state::CandidateState{T,Backend}) where {T,Backend}
++    m, n = size(state.A)
++    if state.buf_m != m || state.buf_n != n
++        state.A_dev = allocate(state.backend, T, m, n)
++        state.B_dev = allocate(state.backend, T, m, n + m)
++        state.v_dev = allocate(state.backend, T, m)
++        state.buf_m = m
++        state.buf_n = n
++        state.kernels = (
++            reset_augmented! = reset_augmented!(state.backend, WG),
++            apply_householder! = apply_householder!(state.backend, WG),
++        )
++    end
++    return nothing
++end
++
++function householder_qr_gpu!(state::CandidateState{T,Backend}) where {T,Backend}
++    _ensure_bufs!(state)
++    A = state.A
++    backend = state.backend
+     m, n = size(A)
+-    B = _to_device(backend, hcat(A, Matrix{T}(I, m, m)))
+-    apply! = apply_householder!(backend, 64)
++    B = state.B_dev
++    v = state.v_dev
++    kerns = state.kernels
++
++    _copy_to_device!(backend, state.A_dev, A)
++    synchronize(backend)
++    kerns.reset_augmented!(B, state.A_dev, m, n; ndrange=m * (n + m))
++    synchronize(backend)
+ 
+     for k in 1:min(m, n)
+-        # The previous launch writes B. Finish it before reading column k.
+-        KernelAbstractions.synchronize(backend)
+-        v = copy(B[k:end, k])
+-        s = T(_host_scalar(norm(v)))
++        synchronize(backend)
++        vlen = m - k + 1
++        v_seg = view(v, 1:vlen)
++        _copy_to_device!(backend, v_seg, B[k:end, k])
++        s = T(_host_scalar(norm(v_seg)))
+         iszero(s) && continue
+ 
+-        v ./= s
+-        head = @view v[1:1]
++        v_seg ./= s
++        head = @view v_seg[1:1]
+         head .+= copysign.(one(s), head)
+-        v ./= T(_host_scalar(norm(v)))
++        v_seg ./= T(_host_scalar(norm(v_seg)))
+ 
+-        apply!(B, v, k, length(v); ndrange=size(B, 2) - k + 1)
++        ncol = n + m - k + 1
++        kerns.apply_householder!(B, v, k, vlen; ndrange=ncol)
+     end
+ 
+-    KernelAbstractions.synchronize(backend)
++    synchronize(backend)
+     result = Array(B)
+     return copy(result[:, n + 1:end]'), triu!(result[:, 1:n])
+ end
+ 
+-mutable struct CandidateState{T,B}
+-    A::Matrix{T}
+-    backend::B
+-    Q::Matrix{T}
+-    R::Matrix{T}
+-end
+-
+ function prepare_candidate(A::AbstractMatrix{<:AbstractFloat}; backend=KernelAbstractions.CPU())
+     M = Matrix{eltype(A)}(A)
+-    m, n = size(M)
+     T = eltype(M)
+-    return CandidateState(M, backend, Matrix{T}(undef, m, m), Matrix{T}(undef, m, n))
++    m, n = size(M)
++    return CandidateState(
++        M, backend,
++        Matrix{T}(undef, m, m), Matrix{T}(undef, m, n),
++        nothing, nothing, nothing, 0, 0, nothing,
++    )
+ end
+ 
+ function run_candidate!(state::CandidateState)
+-    state.Q, state.R = householder_qr_gpu(state.A, state.backend)
++    state.Q, state.R = householder_qr_gpu!(state)
+     return state
+ end
+ 
+ candidate_factors(state::CandidateState) = state.Q, state.R
+ 
+-end
++end
+\ No newline at end of file

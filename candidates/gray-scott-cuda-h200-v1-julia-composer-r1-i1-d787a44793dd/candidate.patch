@@ -1,0 +1,128 @@
+diff --git a/kernels/gray_scott/candidate.jl b/kernels/gray_scott/candidate.jl
+index 032bded..d7d46b4 100644
+--- a/kernels/gray_scott/candidate.jl
++++ b/kernels/gray_scott/candidate.jl
+@@ -4,54 +4,98 @@ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# This file is the only source file coding agents may edit. The initial
+-# candidate intentionally matches the trusted corrected baseline.
+-mutable struct CandidateState{A}
++const TILE_X = 32
++const TILE_Y = 8
++const SHMEM_X = TILE_X + 2
++const SHMEM_Y = TILE_Y + 2
++const SHMEM_ELEMS = SHMEM_X * SHMEM_Y
++
++mutable struct CandidateState{A,B}
+     u::A
+     v::A
+     u_next::A
+     v_next::A
++    blocks::B
+ end
+ 
+ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<:AbstractFloat}
+     u_gpu, v_gpu = CuArray(u), CuArray(v)
+-    return CandidateState(u_gpu, v_gpu, copy(u_gpu), copy(v_gpu))
++    blocks = cld.(size(u_gpu), (TILE_X, TILE_Y))
++    return CandidateState(u_gpu, v_gpu, copy(u_gpu), copy(v_gpu), blocks)
+ end
+ 
+-function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
+-    y = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    x = (blockIdx().y - 1) * blockDim().y + threadIdx().y
++function candidate_kernel!(
++    u_next,
++    v_next,
++    u,
++    v,
++    dt_diff_u,
++    dt_diff_v,
++    dt_feed,
++    dt_fk,
++    dt,
++)
++    T = eltype(u)
++    u_tile = CuStaticSharedArray(T, (SHMEM_X, SHMEM_Y))
++    v_tile = CuStaticSharedArray(T, (SHMEM_X, SHMEM_Y))
++
+     height, width = size(u)
+-    if 1 < y < height && 1 < x < width
+-        u_center = u[y, x]
+-        v_center = v[y, x]
+-        lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                4 * u_center
+-        lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                4 * v_center
++    block_y0 = (blockIdx().x - 1) * TILE_X
++    block_x0 = (blockIdx().y - 1) * TILE_Y
++
++    nthreads = TILE_X * TILE_Y
++    tid = (threadIdx().x - 1) + (threadIdx().y - 1) * TILE_X
++    linear = tid + 1
++    while linear <= SHMEM_ELEMS
++        si = (linear - 1) % SHMEM_X + 1
++        sj = (linear - 1) ÷ SHMEM_X + 1
++        gy = max(1, min(block_y0 + si - 1, height))
++        gx = max(1, min(block_x0 + sj - 1, width))
++        u_tile[si, sj] = u[gy, gx]
++        v_tile[si, sj] = v[gy, gx]
++        linear += nthreads
++    end
++    sync_threads()
++
++    y = block_y0 + threadIdx().x
++    x = block_x0 + threadIdx().y
++    if 1 < y && y < height && 1 < x && x < width
++        ty = threadIdx().x
++        tx = threadIdx().y
++        u_center = u_tile[ty + 1, tx + 1]
++        v_center = v_tile[ty + 1, tx + 1]
++        lap_u = u_tile[ty, tx + 1] + u_tile[ty + 2, tx + 1] +
++                u_tile[ty + 1, tx] + u_tile[ty + 1, tx + 2] -
++                T(4) * u_center
++        lap_v = v_tile[ty, tx + 1] + v_tile[ty + 2, tx + 1] +
++                v_tile[ty + 1, tx] + v_tile[ty + 1, tx + 2] -
++                T(4) * v_center
+         reaction = u_center * v_center * v_center
+-        u_next[y, x] = u_center +
+-                       dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
+-        v_next[y, x] = v_center +
+-                       dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++        u_next[y, x] = u_center + dt_diff_u * lap_u - dt * reaction + dt_feed * (one(T) - u_center)
++        v_next[y, x] = v_center + dt_diff_v * lap_v + dt * reaction - dt_fk * v_center
+     end
+     return
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    threads = (16, 16)
+-    blocks = cld.(size(state.u), threads)
++    threads = (TILE_X, TILE_Y)
++    blocks = state.blocks
++    dt = p.dt
++    dt_diff_u = dt * p.diffusion_u
++    dt_diff_v = dt * p.diffusion_v
++    dt_feed = dt * p.feed
++    dt_fk = dt * (p.feed + p.kill)
+     for _ in 1:steps
+         @cuda threads=threads blocks=blocks candidate_kernel!(
+             state.u_next,
+             state.v_next,
+             state.u,
+             state.v,
+-            p.diffusion_u,
+-            p.diffusion_v,
+-            p.feed,
+-            p.kill,
+-            p.dt,
++            dt_diff_u,
++            dt_diff_v,
++            dt_feed,
++            dt_fk,
++            dt,
+         )
+         state.u, state.u_next = state.u_next, state.u
+         state.v, state.v_next = state.v_next, state.v

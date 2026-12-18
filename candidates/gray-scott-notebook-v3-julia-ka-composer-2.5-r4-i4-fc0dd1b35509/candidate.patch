@@ -1,0 +1,161 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index 7ae570d..96c4404 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -9,45 +9,71 @@ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
+-end
++# x is contiguous; wide tiles along x improve coalescing on CUDA.
++const TILE_X = 64
++const TILE_Y = 8
++const WORKGROUP = (TILE_X, TILE_Y)
++const HALO_X = TILE_X + 2
++const HALO_Y = TILE_Y + 2
++
++@kernel function step_gs_ka!(U_out, V_out, U_in, V_in, D_u, D_v, F, k, dx, dt, nx, ny)
++    lx, ly = @index(Local, NTuple)
++    gi, gj = @index(Global, NTuple)
++    gxi, gxj = @index(Group, NTuple)
+ 
+-@kernel function calculate_gs_ka!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x, y = @index(Global, NTuple)
++    tile_u = @localmem Float64 (HALO_X, HALO_Y)
++    tile_v = @localmem Float64 (HALO_X, HALO_Y)
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
++    gi0 = (gxi - 1) * TILE_X + 1
++    gj0 = (gxj - 1) * TILE_Y + 1
+ 
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++    if lx == 1 && ly == 1
++        @inbounds for tly in 0:(TILE_Y + 1)
++            y = gj0 + tly
++            for tlx in 0:(TILE_X + 1)
++                x = gi0 + tlx
++                tile_u[tlx + 1, tly + 1] = U_in[x, y]
++                tile_v[tlx + 1, tly + 1] = V_in[x, y]
++            end
++        end
+     end
+-end
+ 
+-@kernel function update_gs_ka!(U, V, DU, DV, dt, nx, ny)
+-    x, y = @index(Global, NTuple)
++    @synchronize()
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++    if gi <= nx - 2 && gj <= ny - 2
++        @inbounds begin
++            u = tile_u[lx + 1, ly + 1]
++            v = tile_v[lx + 1, ly + 1]
++            u_w = tile_u[lx, ly + 1]
++            u_e = tile_u[lx + 2, ly + 1]
++            u_s = tile_u[lx + 1, ly]
++            u_n = tile_u[lx + 1, ly + 2]
++            v_w = tile_v[lx, ly + 1]
++            v_e = tile_v[lx + 2, ly + 1]
++            v_s = tile_v[lx + 1, ly]
++            v_n = tile_v[lx + 1, ly + 2]
++            ΔU = (u_w + u_e + u_s + u_n - 4 * u) / dx
++            ΔV = (v_w + v_e + v_s + v_n - 4 * v) / dx
++            vv = v * v
++            UVV = u * vv
++            du = D_u * ΔU - UVV + F * (1 - u)
++            dv = D_v * ΔV + UVV - (F + k) * v
++            x = gi + 1
++            y = gj + 1
++            U_out[x, y] = u + du * dt
++            V_out[x, y] = v + dv * dt
++        end
+     end
+ end
+ 
+-struct CandidateState{B,A}
++mutable struct CandidateState{B,A,K}
+     backend::B
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    U2::A
++    V2::A
++    result_in_secondary::Bool
++    step!::K
+ end
+ 
+ function prepare_candidate(
+@@ -55,30 +81,43 @@ function prepare_candidate(
+     V::AbstractMatrix{Float64};
+     backend=select_backend(),
+ )
+-    # Transfer to the GPU
+     U_gpu = to_device(backend, U)
+     V_gpu = to_device(backend, V)
+-    DU = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    DV = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    return CandidateState(backend, U_gpu, V_gpu, DU, DV)
++    U2 = KernelAbstractions.allocate(backend, Float64, size(U)...)
++    V2 = KernelAbstractions.allocate(backend, Float64, size(V)...)
++    KernelAbstractions.copyto!(backend, U2, U_gpu)
++    KernelAbstractions.copyto!(backend, V2, V_gpu)
++    KernelAbstractions.synchronize(backend)
++    step! = step_gs_ka!(backend, WORKGROUP)
++    return CandidateState(backend, U_gpu, V_gpu, U2, V2, false, step!)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    # Compile KA kernels
+-    calculate! = calculate_gs_ka!(state.backend, (16, 16))
+-    update! = update_gs_ka!(state.backend, (16, 16))
++    interior = (nx - 2, ny - 2)
++    if state.result_in_secondary
++        in_u, in_v = state.U2, state.V2
++        out_u, out_v = state.U, state.V
++    else
++        in_u, in_v = state.U, state.V
++        out_u, out_v = state.U2, state.V2
++    end
+     for _ in 1:steps
+-        calculate!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny;
+-            ndrange=(nx, ny),
++        state.step!(
++            out_u, out_v, in_u, in_v, p.D_u, p.D_v, p.F, p.k, p.dx, p.dt, nx, ny;
++            ndrange=interior,
++            workgroupsize=WORKGROUP,
+         )
+-        update!(state.U, state.V, state.DU, state.DV, p.dt, nx, ny; ndrange=(nx, ny))
++        in_u, in_v, out_u, out_v = out_u, out_v, in_u, in_v
+     end
++    state.result_in_secondary = in_u !== state.U
+     KernelAbstractions.synchronize(state.backend)
+     return state
+ end
+ 
+-candidate_fields(state::CandidateState) = (state.U, state.V)
+-
++function candidate_fields(state::CandidateState)
++    state.result_in_secondary && return (state.U2, state.V2)
++    return (state.U, state.V)
+ end
++
++end
+\ No newline at end of file

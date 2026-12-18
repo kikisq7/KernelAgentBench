@@ -1,0 +1,667 @@
+diff --git a/cpp/gray_scott/candidate.hpp b/cpp/gray_scott/candidate.hpp
+index aa6771a..91f3574 100644
+--- a/cpp/gray_scott/candidate.hpp
++++ b/cpp/gray_scott/candidate.hpp
+@@ -1,79 +1,325 @@
+ #pragma once
+ 
+ // Editable host side of the OpenCL candidate; its kernels are in
+-// candidate_kernel.cl. Both start identical to the baseline, which is the scored
+-// reference for speed and correctness. Keep State, prepare, run (which must
+-// return only after all device work has finished), fields, and release.
++// candidate_kernel.cl. Keep State, prepare, run (which must return only after
++// all device work has finished), fields, and release.
++//
++// Optimization summary
++// --------------------
++// * gs_step fuses the baseline's two passes (DU/DV, then U += DU*dt) into one
++//   kernel with ping-pong buffers: 4 field passes per step instead of 10, and
++//   one launch per step instead of two.
++// * gs_stream is temporally blocked: one launch advances the grid ST_T steps by
++//   streaming column strips through an on-chip pipeline of time levels, so DRAM
++//   traffic is ~(2.3 / ST_T) field-pair passes per step and launches drop ST_T x.
++// * Several compile-time shapes are built (outside the timed region) and the
++//   fastest one for a grid size is picked once by timing a few steps on scratch
++//   buffers in prepare(). The choice depends only on device timings, never on
++//   field values or hard-coded sizes. Leftover steps (steps % ST_T) use gs_step.
+ 
+ #include "opencl_common.hpp"
+ 
++#include <algorithm>
++#include <chrono>
++#include <limits>
++#include <map>
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
+ namespace gray_scott_opencl_candidate {
+ 
+ struct State {
+     int nx = 0;
+     int ny = 0;
+-    cl_mem U = nullptr;
++    cl_mem U = nullptr;   // current state
+     cl_mem V = nullptr;
+-    cl_mem DU = nullptr;
+-    cl_mem DV = nullptr;
++    cl_mem U2 = nullptr;  // next state; ghost ring kept identical to U/V
++    cl_mem V2 = nullptr;
++    int variant = 0;      // index into detail::variants()
++    int H = 0;            // rows per work-group for streaming variants
+ };
+ 
+-struct Kernels {
+-    cl_program program;
+-    cl_kernel calculate;
+-    cl_kernel update;
++namespace detail {
++
++struct Variant {
++    std::string name;
++    bool stream = false;
++    int T = 1;            // timesteps per launch
++    int W = 0;            // stream: work-group width
++    int WX = 0, WY = 0, RY = 0;  // simple: work-group shape, rows per item
++    cl_program program = nullptr;
++    cl_kernel kernel = nullptr;
+ };
+ 
+-inline Kernels& kernels() {
+-    static Kernels compiled = [] {
+-        cl_program program = build_program_from_file(opencl_kernel_path("candidate_kernel.cl"));
+-        return Kernels{program, create_kernel(program, "calculate_gs"), create_kernel(program, "update_gs")};
++inline cl_program build_with_header(const std::string& header) {
++    const std::filesystem::path path = opencl_kernel_path("candidate_kernel.cl");
++    std::ifstream input(path);
++    if (!input) {
++        throw std::runtime_error("failed to read " + path.string());
++    }
++    std::ostringstream buffer;
++    buffer << header << input.rdbuf();
++    const std::string source = buffer.str();
++    OpenCLRuntime& runtime = OpenCLRuntime::instance();
++    const char* sources[] = {source.c_str()};
++    const std::size_t lengths[] = {source.size()};
++    cl_int error = 0;
++    cl_program program = clCreateProgramWithSource(runtime.context, 1, sources, lengths, &error);
++    cl_check(error, "clCreateProgramWithSource");
++    error = clBuildProgram(program, 1, &runtime.device, "", nullptr, nullptr);
++    if (error != CL_SUCCESS) {
++        std::size_t log_size = 0;
++        clGetProgramBuildInfo(program, runtime.device, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_size);
++        std::vector<char> log(log_size + 1, '\0');
++        clGetProgramBuildInfo(program, runtime.device, CL_PROGRAM_BUILD_LOG, log_size, log.data(), nullptr);
++        clReleaseProgram(program);
++        throw std::runtime_error("OpenCL build failed for candidate kernel:\n" + std::string(log.data()));
++    }
++    return program;
++}
++
++// True if the kernel can be launched with `group` work-items on this device.
++inline bool kernel_fits(cl_kernel kernel, std::size_t group) {
++    OpenCLRuntime& runtime = OpenCLRuntime::instance();
++    std::size_t max_group = 0;
++    if (clGetKernelWorkGroupInfo(kernel, runtime.device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(max_group),
++                                 &max_group, nullptr) != CL_SUCCESS) {
++        return false;
++    }
++    cl_ulong local_used = 0, local_max = 0;
++    clGetKernelWorkGroupInfo(kernel, runtime.device, CL_KERNEL_LOCAL_MEM_SIZE, sizeof(local_used),
++                             &local_used, nullptr);
++    clGetDeviceInfo(runtime.device, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(local_max), &local_max, nullptr);
++    return group <= max_group && (local_max == 0 || local_used <= local_max);
++}
++
++inline Variant make_simple(int WX, int WY, int RY) {
++    Variant v;
++    v.name = "step_" + std::to_string(WX) + "x" + std::to_string(WY) + "_r" + std::to_string(RY);
++    v.WX = WX;
++    v.WY = WY;
++    v.RY = RY;
++    v.program = build_with_header("#define GS_SIMPLE 1\n#define SP_WX " + std::to_string(WX) +
++                                  "\n#define SP_WY " + std::to_string(WY) + "\n#define SP_RY " +
++                                  std::to_string(RY) + "\n");
++    v.kernel = create_kernel(v.program, "gs_step");
++    return v;
++}
++
++inline Variant make_stream(int T, int W) {
++    Variant v;
++    v.name = "stream_T" + std::to_string(T) + "_W" + std::to_string(W);
++    v.stream = true;
++    v.T = T;
++    v.W = W;
++    v.program = build_with_header("#define GS_STREAM 1\n#define ST_T " + std::to_string(T) +
++                                  "\n#define ST_W " + std::to_string(W) + "\n");
++    v.kernel = create_kernel(v.program, "gs_stream");
++    return v;
++}
++
++inline void release_variant(Variant& v) {
++    if (v.kernel) clReleaseKernel(v.kernel);
++    if (v.program) clReleaseProgram(v.program);
++    v.kernel = nullptr;
++    v.program = nullptr;
++}
++
++// variants()[0] is always the default single-step kernel (also used for the
++// leftover steps of the streaming variants).
++inline std::vector<Variant>& variants() {
++    static std::vector<Variant> list = [] {
++        std::vector<Variant> out;
++        out.push_back(make_simple(64, 4, 1));  // must succeed
++        auto try_add = [&out](auto make, std::size_t group) {
++            try {
++                Variant v = make();
++                if (kernel_fits(v.kernel, group)) {
++                    out.push_back(v);
++                } else {
++                    release_variant(v);
++                }
++            } catch (const std::exception&) {
++                // Shape not supported on this device: skip it.
++            }
++        };
++        try_add([] { return make_simple(32, 8, 4); }, 256);
++        try_add([] { return make_stream(4, 256); }, 256);
++        try_add([] { return make_stream(6, 256); }, 256);
++        try_add([] { return make_stream(6, 128); }, 128);
++        try_add([] { return make_stream(8, 128); }, 128);
++        try_add([] { return make_stream(10, 128); }, 128);
++        try_add([] { return make_stream(8, 96); }, 96);
++        return out;
+     }();
+-    return compiled;
++    return list;
++}
++
++// -1: autotune; otherwise force this variant index (test hook).
++inline int& forced_variant() {
++    static int value = -1;
++    return value;
++}
++inline int& forced_rows() {
++    static int value = 0;
++    return value;
++}
++
++inline void set_common_args(cl_kernel kernel, cl_mem Uin, cl_mem Vin, cl_mem Uout, cl_mem Vout,
++                            const GrayScottParams& p, int nx, int ny) {
++    // D * (lap / dx) == (D / dx) * lap up to rounding; exact for dx == 1.
++    const double Du = p.D_u / p.dx;
++    const double Dv = p.D_v / p.dx;
++    set_arg(kernel, 0, Uin);
++    set_arg(kernel, 1, Vin);
++    set_arg(kernel, 2, Uout);
++    set_arg(kernel, 3, Vout);
++    set_arg(kernel, 4, Du);
++    set_arg(kernel, 5, Dv);
++    set_arg(kernel, 6, p.F);
++    set_arg(kernel, 7, p.k);
++    set_arg(kernel, 8, p.dt);
++    set_arg(kernel, 9, nx);
++    set_arg(kernel, 10, ny);
++}
++
++inline std::size_t round_up(std::size_t a, std::size_t b) { return (a + b - 1) / b * b; }
++
++// Advances (U,V) by `steps` timesteps with ping-pong into (U2,V2). Enqueue only.
++inline void enqueue_steps(const Variant& v, int H, cl_mem& U, cl_mem& V, cl_mem& U2, cl_mem& V2,
++                          const GrayScottParams& p, int nx, int ny, int steps) {
++    cl_command_queue queue = OpenCLRuntime::instance().queue;
++    int remaining = steps;
++    if (v.stream && remaining >= v.T) {
++        const std::size_t OW = static_cast<std::size_t>(v.W - 2 * v.T);
++        const std::size_t gx = (static_cast<std::size_t>(nx) + OW - 1) / OW;
++        const std::size_t gy = (static_cast<std::size_t>(ny) + H - 1) / H;
++        const std::size_t local[2] = {static_cast<std::size_t>(v.W), 1};
++        const std::size_t global[2] = {gx * v.W, gy};
++        set_arg(v.kernel, 11, H);
++        while (remaining >= v.T) {
++            set_common_args(v.kernel, U, V, U2, V2, p, nx, ny);
++            cl_check(clEnqueueNDRangeKernel(queue, v.kernel, 2, nullptr, global, local, 0, nullptr, nullptr),
++                     "enqueue gs_stream");
++            std::swap(U, U2);
++            std::swap(V, V2);
++            remaining -= v.T;
++        }
++    }
++    if (remaining > 0) {
++        const Variant& s = v.stream ? variants()[0] : v;
++        const std::size_t local[2] = {static_cast<std::size_t>(s.WX), static_cast<std::size_t>(s.WY)};
++        const std::size_t rows = (static_cast<std::size_t>(ny) + s.RY - 1) / s.RY;
++        const std::size_t global[2] = {round_up(static_cast<std::size_t>(nx), s.WX), round_up(rows, s.WY)};
++        while (remaining > 0) {
++            set_common_args(s.kernel, U, V, U2, V2, p, nx, ny);
++            cl_check(clEnqueueNDRangeKernel(queue, s.kernel, 2, nullptr, global, local, 0, nullptr, nullptr),
++                     "enqueue gs_step");
++            std::swap(U, U2);
++            std::swap(V, V2);
++            remaining -= 1;
++        }
++    }
+ }
+ 
++struct Choice {
++    int variant = 0;
++    int H = 0;
++};
++
++// Times every (variant, rows-per-group) candidate on scratch copies of the
++// fields and returns the fastest. Runs once per grid size, outside run().
++inline Choice autotune(const GrayScottFields& fields) {
++    const int nx = fields.nx, ny = fields.ny;
++    std::vector<Variant>& list = variants();
++    cl_command_queue queue = OpenCLRuntime::instance().queue;
++    const GrayScottParams params;
++    cl_mem U = device_copy(fields.U), V = device_copy(fields.V);
++    cl_mem U2 = device_copy(fields.U), V2 = device_copy(fields.V);
++
++    std::vector<Choice> candidates;
++    for (int i = 0; i < static_cast<int>(list.size()); ++i) {
++        if (!list[i].stream) {
++            candidates.push_back({i, 0});
++            continue;
++        }
++        int last = -1;
++        for (int H : {32, 64, 128, 256, 512}) {
++            const int h = std::min(H, ny);
++            if (h == last) continue;
++            last = h;
++            candidates.push_back({i, h});
++        }
++    }
++
++    // Enough work for a stable measurement; a multiple of every T used.
++    const double cells = static_cast<double>(nx) * ny;
++    const int steps = cells >= 4.0e6 ? 120 : 240;
++    Choice best;
++    double best_time = std::numeric_limits<double>::infinity();
++    for (const Choice& c : candidates) {
++        const Variant& v = list[c.variant];
++        try {
++            enqueue_steps(v, c.H, U, V, U2, V2, params, nx, ny, v.T);  // warm-up
++            cl_check(clFinish(queue), "clFinish");
++            double t_min = std::numeric_limits<double>::infinity();
++            for (int rep = 0; rep < 3; ++rep) {
++                const auto t0 = std::chrono::steady_clock::now();
++                enqueue_steps(v, c.H, U, V, U2, V2, params, nx, ny, steps);
++                cl_check(clFinish(queue), "clFinish");
++                const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++                t_min = std::min(t_min, t);
++            }
++            if (t_min < best_time) {
++                best_time = t_min;
++                best = c;
++            }
++        } catch (const std::exception&) {
++            clFinish(queue);
++        }
++    }
++    release_buffer(U);
++    release_buffer(V);
++    release_buffer(U2);
++    release_buffer(V2);
++    return best;
++}
++
++inline Choice choose(const GrayScottFields& fields) {
++    if (forced_variant() >= 0) {
++        const int idx = std::min<int>(forced_variant(), static_cast<int>(variants().size()) - 1);
++        return {idx, forced_rows() > 0 ? forced_rows() : 64};
++    }
++    static std::map<std::pair<int, int>, Choice> cache;
++    const auto key = std::make_pair(fields.nx, fields.ny);
++    auto found = cache.find(key);
++    if (found == cache.end()) {
++        found = cache.emplace(key, autotune(fields)).first;
++    }
++    return found->second;
++}
++
++}  // namespace detail
++
+ inline State prepare(const GrayScottFields& fields) {
+     require_fp64_device();
+-    // Transfer to the GPU
+-    const std::size_t count = fields.U.size();
+-    return State{fields.nx, fields.ny, device_copy(fields.U), device_copy(fields.V),
+-                 device_alloc(count), device_alloc(count)};
++    detail::variants();  // build outside the timed region
++    const detail::Choice choice = detail::choose(fields);
++    // Both buffer pairs start from the initial fields so the fixed ghost ring is
++    // valid in whichever pair ends up current; the kernels never write it.
++    State state{fields.nx, fields.ny, device_copy(fields.U), device_copy(fields.V),
++                device_copy(fields.U), device_copy(fields.V), choice.variant, choice.H};
++    cl_check(clFinish(OpenCLRuntime::instance().queue), "clFinish");
++    return state;
+ }
+ 
+ // Returns once every launch has finished.
+ inline void run(State& state, const GrayScottParams& p, int steps) {
+-    Kernels& k = kernels();
+-    cl_command_queue queue = OpenCLRuntime::instance().queue;
+-    const std::size_t local[2] = {16, 16};
+-    const std::size_t global[2] = {
+-        16 * ((static_cast<std::size_t>(state.nx) + 15) / 16),
+-        16 * ((static_cast<std::size_t>(state.ny) + 15) / 16),
+-    };
+-    set_arg(k.calculate, 0, state.DU);
+-    set_arg(k.calculate, 1, state.DV);
+-    set_arg(k.calculate, 2, state.U);
+-    set_arg(k.calculate, 3, state.V);
+-    set_arg(k.calculate, 4, p.D_u);
+-    set_arg(k.calculate, 5, p.D_v);
+-    set_arg(k.calculate, 6, p.F);
+-    set_arg(k.calculate, 7, p.k);
+-    set_arg(k.calculate, 8, p.dx);
+-    set_arg(k.calculate, 9, state.nx);
+-    set_arg(k.calculate, 10, state.ny);
+-    set_arg(k.update, 0, state.U);
+-    set_arg(k.update, 1, state.V);
+-    set_arg(k.update, 2, state.DU);
+-    set_arg(k.update, 3, state.DV);
+-    set_arg(k.update, 4, p.dt);
+-    set_arg(k.update, 5, state.nx);
+-    set_arg(k.update, 6, state.ny);
+-    for (int step = 0; step < steps; ++step) {
+-        cl_check(clEnqueueNDRangeKernel(queue, k.calculate, 2, nullptr, global, local, 0, nullptr, nullptr),
+-                 "enqueue calculate_gs");
+-        cl_check(clEnqueueNDRangeKernel(queue, k.update, 2, nullptr, global, local, 0, nullptr, nullptr),
+-                 "enqueue update_gs");
+-    }
+-    cl_check(clFinish(queue), "clFinish");
++    const detail::Variant& v = detail::variants()[state.variant];
++    detail::enqueue_steps(v, state.H, state.U, state.V, state.U2, state.V2, p, state.nx, state.ny, steps);
++    cl_check(clFinish(OpenCLRuntime::instance().queue), "clFinish");
+ }
+ 
+ inline GrayScottFields fields(const State& state) {
+@@ -84,8 +330,8 @@ inline GrayScottFields fields(const State& state) {
+ inline void release(State& state) {
+     release_buffer(state.U);
+     release_buffer(state.V);
+-    release_buffer(state.DU);
+-    release_buffer(state.DV);
++    release_buffer(state.U2);
++    release_buffer(state.V2);
+ }
+ 
+ }  // namespace gray_scott_opencl_candidate
+diff --git a/cpp/gray_scott/candidate_kernel.cl b/cpp/gray_scott/candidate_kernel.cl
+index 3d0ce5c..024ff57 100644
+--- a/cpp/gray_scott/candidate_kernel.cl
++++ b/cpp/gray_scott/candidate_kernel.cl
+@@ -1,49 +1,237 @@
+-// Editable OpenCL candidate kernels. They start identical to baseline_kernel.cl.
++// Optimized OpenCL candidate kernels for the Gray-Scott update.
++//
++// The host (candidate.hpp) builds this file several times, each time prefixed
++// with #define lines that select one kernel family and its compile-time shape:
++//
++//   GS_SIMPLE  gs_step:   one fused timestep per launch (Laplacian + reaction +
++//                         Euler update in a single pass, ping-pong buffers).
++//   GS_STREAM  gs_stream: temporally blocked kernel that advances ST_T timesteps
++//                         per launch by streaming a column strip of the grid
++//                         through an on-chip pipeline of ST_T time levels.
++//
++// Both are exact Jacobi updates: every value at step n+1 is computed only from
++// step-n values, the fixed ghost ring is never written, and input and output
++// are different buffers (the host swaps them after each launch).
+ 
+ #pragma OPENCL EXTENSION cl_khr_fp64 : enable
+ 
+-double laplacian(__global const double* A, int x, int y, double dx, int nx) {
+-    const double DAx = (A[(x - 1) + nx * y] - (2 * A[x + nx * y]) + A[(x + 1) + nx * y]) / dx;
+-    const double DAy = (A[x + nx * (y - 1)] - (2 * A[x + nx * y]) + A[x + nx * (y + 1)]) / dx;
+-    return DAx + DAy;
+-}
++// One explicit Euler step of a cell. lap* are the five-point Laplacians times
++// dx (the host folds 1/dx into Du, Dv).
++#define GS_UPDATE(cU, cV, lapU, lapV, nU, nV)                         \
++    do {                                                              \
++        const double uvv_ = (cU) * ((cV) * (cV));                     \
++        const double dU_ = Du * (lapU) - uvv_ + F * (1.0 - (cU));     \
++        const double dV_ = Dv * (lapV) + uvv_ - Fk * (cV);            \
++        (nU) = (cU) + dU_ * dt;                                       \
++        (nV) = (cV) + dV_ * dt;                                       \
++    } while (0)
++
++// ---------------------------------------------------------------------------
++// Single fused step. Each work-item owns one column x and SP_RY consecutive
++// rows, keeping the vertical neighbours in registers (sliding window); the
++// horizontal neighbours come from the L1 cache.
++// ---------------------------------------------------------------------------
++#ifdef GS_SIMPLE
++#ifndef SP_WX
++#define SP_WX 64
++#endif
++#ifndef SP_WY
++#define SP_WY 4
++#endif
++#ifndef SP_RY
++#define SP_RY 1
++#endif
+ 
+-__kernel void calculate_gs(
+-    __global double* DU, __global double* DV,
+-    __global const double* U, __global const double* V,
+-    const double D_u, const double D_v, const double F, const double k, const double dx,
++__kernel __attribute__((reqd_work_group_size(SP_WX, SP_WY, 1)))
++void gs_step(
++    __global const double* restrict Uin, __global const double* restrict Vin,
++    __global double* restrict Uout, __global double* restrict Vout,
++    const double Du, const double Dv, const double F, const double k, const double dt,
+     const int nx, const int ny
+ ) {
+     const int x = (int)get_global_id(0);
+-    const int y = (int)get_global_id(1);
++    const int ybeg = (int)get_global_id(1) * SP_RY;
++    if (x < 1 || x > nx - 2) {
++        return;
++    }
++    const int ylo = max(ybeg, 1);
++    const int yhi = min(ybeg + SP_RY, ny - 1);  // exclusive
++    if (ylo >= yhi) {
++        return;
++    }
++    const double Fk = F + k;
+ 
+-    // Skip ghost cells on the boundaries
+-    if ((0 < x && x < nx - 1) && (0 < y && y < ny - 1)) {
+-        const int i = x + nx * y;
+-        // Compute diffusion
+-        const double DeltaU = laplacian(U, x, y, dx, nx);
+-        const double DeltaV = laplacian(V, x, y, dx, nx);
++    int i = x + nx * (ylo - 1);
++    double upU = Uin[i];
++    double upV = Vin[i];
++    i += nx;
++    double cU = Uin[i];
++    double cV = Vin[i];
++#pragma unroll
++    for (int r = 0; r < SP_RY; ++r) {
++        if (ylo + r < yhi) {
++            const int dn = i + nx;
++            const double dnU = Uin[dn];
++            const double dnV = Vin[dn];
++            const double lapU = (Uin[i - 1] + Uin[i + 1]) + (upU + dnU) - 4.0 * cU;
++            const double lapV = (Vin[i - 1] + Vin[i + 1]) + (upV + dnV) - 4.0 * cV;
++            double nU, nV;
++            GS_UPDATE(cU, cV, lapU, lapV, nU, nV);
++            Uout[i] = nU;
++            Vout[i] = nV;
++            upU = cU;
++            upV = cV;
++            cU = dnU;
++            cV = dnV;
++            i = dn;
++        }
++    }
++}
++#endif  // GS_SIMPLE
+ 
+-        // Update concentration fields
+-        const double UVV = U[i] * (V[i] * V[i]);
+-        DU[i] = D_u * DeltaU - UVV + F * (1 - U[i]);
+-        DV[i] = D_v * DeltaV + UVV - (F + k) * V[i];
++// ---------------------------------------------------------------------------
++// Temporally blocked streaming kernel.
++//
++// A work-group of ST_W work-items owns ST_W adjacent columns (its ST_OW output
++// columns plus ST_T halo columns on each side) and a chunk of H output rows. It
++// walks down the rows; at iteration `it`:
++//   level 0 (step n)   takes row  ystart + it          from global memory
++//                      (prefetched one iteration earlier),
++//   level l (step n+l) computes row ystart + it - 2*l   for l = 1..ST_T,
++// and level ST_T rows inside the output chunk are stored. Level l row r needs
++// level l-1 rows r-1, r, r+1, which were produced at iterations it-3, it-2,
++// it-1, so all inputs of an iteration come from earlier iterations and a single
++// barrier per iteration suffices. Each work-item keeps the last three values of
++// every level at its own column in registers (vertical neighbours); the values
++// of row r (produced at it-2) are exchanged through local memory for the
++// horizontal neighbours. Values in the ST_T-wide halo columns / rows lose
++// accuracy toward the strip edge but are never stored: an output cell's whole
++// dependency cone lies inside the loaded region. Ghost cells keep their input
++// value at every level, so the fixed boundary is honoured exactly.
++// ---------------------------------------------------------------------------
++#ifdef GS_STREAM
++#ifndef ST_T
++#define ST_T 8
++#endif
++#ifndef ST_W
++#define ST_W 128
++#endif
++#define ST_OW (ST_W - 2 * ST_T)
++
++// One pipeline iteration. QN / QC / QP hold, per level, the values produced at
++// iterations it-1 / it-2 / it-3 at this column. New level-l values overwrite
++// QP[l] (levels processed top-down so QP[l] is no longer needed). Inlined into
++// gs_stream with constant array indices, so all of these live in registers.
++inline void st_iter(
++    double* QNU, double* QNV, double* QCU, double* QCV, double* QPU, double* QPV,
++    double* pfU, double* pfV,
++    __local double (*shU)[ST_T][ST_W], __local double (*shV)[ST_T][ST_W],
++    __global const double* restrict Uin, __global const double* restrict Vin,
++    __global double* restrict Uout, __global double* restrict Vout,
++    const double Du, const double Dv, const double F, const double Fk, const double dt,
++    const int nx, const int ny, const int it, const int ystart, const int nload,
++    const int rlo, const int rhi, const int gx, const int lx, const int lxm, const int lxp,
++    const bool col_in, const bool col_int, const bool col_out
++) {
++    const int s = it & 1;
++#pragma unroll
++    for (int l = 0; l < ST_T; ++l) {
++        shU[s][l][lx] = QCU[l];
++        shV[s][l][lx] = QCV[l];
+     }
++    barrier(CLK_LOCAL_MEM_FENCE);
++#pragma unroll
++    for (int l = ST_T; l >= 1; --l) {
++        const int r = ystart + it - 2 * l;   // row produced by level l
++        const double cU = QCU[l - 1];
++        const double cV = QCV[l - 1];
++        double nU = cU;
++        double nV = cV;
++        if (it >= 3 * l && it <= nload - 1 + l) {  // uniform: row is in level l's valid range
++            const double lapU = (shU[s][l - 1][lxm] + shU[s][l - 1][lxp]) +
++                                (QPU[l - 1] + QNU[l - 1]) - 4.0 * cU;
++            const double lapV = (shV[s][l - 1][lxm] + shV[s][l - 1][lxp]) +
++                                (QPV[l - 1] + QNV[l - 1]) - 4.0 * cV;
++            double uU, uV;
++            GS_UPDATE(cU, cV, lapU, lapV, uU, uV);
++            const bool upd = col_int && r >= 1 && r <= ny - 2;  // ghost cells stay fixed
++            nU = upd ? uU : cU;
++            nV = upd ? uV : cV;
++        }
++        if (l == ST_T) {
++            if (col_out && r >= rlo && r < rhi) {
++                const int o = gx + nx * r;
++                Uout[o] = nU;
++                Vout[o] = nV;
++            }
++        } else {
++            QPU[l] = nU;
++            QPV[l] = nV;
++        }
++    }
++    // Level 0: row ystart+it was prefetched last iteration; prefetch the next.
++    QPU[0] = *pfU;
++    QPV[0] = *pfV;
++    const int rl = ystart + it + 1;
++    const bool ld = col_in && rl >= 0 && rl < ny && it + 1 < nload;
++    const int li = ld ? gx + nx * rl : 0;
++    *pfU = ld ? Uin[li] : 0.0;
++    *pfV = ld ? Vin[li] : 0.0;
+ }
+ 
+-__kernel void update_gs(
+-    __global double* U, __global double* V,
+-    __global const double* DU, __global const double* DV,
+-    const double dt, const int nx, const int ny
++__kernel __attribute__((reqd_work_group_size(ST_W, 1, 1)))
++void gs_stream(
++    __global const double* restrict Uin, __global const double* restrict Vin,
++    __global double* restrict Uout, __global double* restrict Vout,
++    const double Du, const double Dv, const double F, const double k, const double dt,
++    const int nx, const int ny, const int H
+ ) {
+-    const int x = (int)get_global_id(0);
+-    const int y = (int)get_global_id(1);
++    __local double shU[2][ST_T][ST_W];
++    __local double shV[2][ST_T][ST_W];
++
++    const int lx = (int)get_local_id(0);
++    const int gx = (int)get_group_id(0) * ST_OW - ST_T + lx;
++    const int y0 = (int)get_group_id(1) * H;
++    const int ystart = y0 - ST_T;
++    const int nload = H + 2 * ST_T;      // rows ystart .. ystart + nload - 1
++    const int niter = H + 3 * ST_T;      // last output row is produced at niter-1
++    const int rlo = max(y0, 1);          // output rows [rlo, rhi)
++    const int rhi = min(y0 + H, ny - 1);
++
++    const bool col_in = (gx >= 0) && (gx < nx);
++    const bool col_int = (gx >= 1) && (gx <= nx - 2);
++    const bool col_out = col_int && (lx >= ST_T) && (lx < ST_W - ST_T);
++    const int lxm = max(lx - 1, 0);
++    const int lxp = min(lx + 1, ST_W - 1);
++    const double Fk = F + k;
++
++    double aU[ST_T], aV[ST_T], bU[ST_T], bV[ST_T], cU[ST_T], cV[ST_T];
++#pragma unroll
++    for (int l = 0; l < ST_T; ++l) {
++        aU[l] = 0.0; aV[l] = 0.0;
++        bU[l] = 0.0; bV[l] = 0.0;
++        cU[l] = 0.0; cV[l] = 0.0;
++    }
++
++    // Prefetch register for the level-0 row loaded at the next iteration.
++    double pfU, pfV;
++    {
++        const bool ld = col_in && ystart >= 0 && ystart < ny;
++        const int li = ld ? gx + nx * ystart : 0;
++        pfU = ld ? Uin[li] : 0.0;
++        pfV = ld ? Vin[li] : 0.0;
++    }
+ 
+-    // Skip ghost cells on the boundaries
+-    if ((0 < x && x < nx - 1) && (0 < y && y < ny - 1)) {
+-        const int i = x + nx * y;
+-        // Update concentration fields
+-        U[i] += DU[i] * dt;
+-        V[i] += DV[i] * dt;
++#define ST_ITER(QN_U, QN_V, QC_U, QC_V, QP_U, QP_V, ITV)                              \
++    st_iter(QN_U, QN_V, QC_U, QC_V, QP_U, QP_V, &pfU, &pfV, shU, shV, Uin, Vin, Uout,   \
++            Vout, Du, Dv, F, Fk, dt, nx, ny, (ITV), ystart, nload, rlo, rhi, gx, lx,     \
++            lxm, lxp, col_in, col_int, col_out)
++    // Unrolled by three so the it-1 / it-2 / it-3 roles rotate without copies.
++    for (int it = 0; it < niter; it += 3) {
++        ST_ITER(aU, aV, bU, bV, cU, cV, it);
++        ST_ITER(cU, cV, aU, aV, bU, bV, it + 1);
++        ST_ITER(bU, bV, cU, cV, aU, aV, it + 2);
+     }
++#undef ST_ITER
+ }
++#endif  // GS_STREAM

@@ -1,0 +1,396 @@
+diff --git a/cpp/gray_scott/cpu/candidate.hpp b/cpp/gray_scott/cpu/candidate.hpp
+index 3cc6742..c160026 100644
+--- a/cpp/gray_scott/cpu/candidate.hpp
++++ b/cpp/gray_scott/cpu/candidate.hpp
+@@ -2,42 +2,366 @@
+ 
+ #include "types.hpp"
+ 
+-// Editable C++ CPU candidate. Starts identical to baseline.hpp.
+-// Keep the Gray-Scott update, five-point stencil, fixed boundaries, and one
+-// step of Jacobi semantics. Timing is host CPU only.
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#if defined(__x86_64__) || defined(__i386__)
++#include <immintrin.h>
++#endif
++
++// Optimized C++ CPU candidate. The numerics are untouched: the per-cell
++// update below is textually identical to the serial reference (five-point
++// stencil, fixed Dirichlet boundary, one Jacobi step per timestep), so every
++// output element is computed with exactly the same floating-point
++// operations and results stay bit-identical. Speed comes from mechanical
++// changes only:
++//
++//  1. No per-step full-field copies. The baseline runs `u_next = u` every
++//     step only so the fixed boundary cells exist in the output buffer; the
++//     interior is fully overwritten each step, so a single boundary copy
++//     before the loop has the same observable effect.
++//  2. One parallel dispatch per run, not per step. A dedicated persistent
++//     std::thread team executes the whole timestep loop, synchronizing with
++//     a lightweight barrier between steps instead of a condition-variable
++//     wake + join for every step. The barrier spins for a bounded time and
++//     then yields the core, so it is cheap when waits are short and never
++//     burns quanta when a thread is preempted. Workers block on a condition
++//     variable between runs and never compete with other code.
++//  3. Restrict-qualified row pointers let the compiler vectorize the inner
++//     loop without runtime alias checks.
++//  4. Adaptive row partitioning. Threads time their own compute phase and
++//     one thread periodically recomputes contiguous row bands inversely
++//     proportional to the measured per-row cost. This balances load on
++//     heterogeneous (performance/efficiency core) machines with no
++//     hardware-specific assumptions and keeps barrier waits short. The
++//     partition only chooses which thread writes which rows, so results are
++//     unaffected.
+ 
+ namespace gray_scott_cpu_candidate {
+ 
++namespace detail {
++
++inline void cpu_relax() {
++#if defined(__x86_64__) || defined(__i386__)
++    _mm_pause();
++#elif defined(__aarch64__) || defined(__arm__)
++    __asm__ volatile("yield" ::: "memory");
++#else
++    std::this_thread::yield();
++#endif
++}
++
++inline double now_us() {
++    return std::chrono::duration<double, std::micro>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++// Sense-reversing centralized barrier. Waiters spin for a bounded time and
++// then yield the core in a loop: the spin path covers the short, balanced
++// waits, while a preempted or oversubscribed worker never makes the rest of
++// the team burn their quanta spinning.
++class YieldBarrier {
++public:
++    explicit YieldBarrier(int count) : count_(count) {}
++
++    void arrive_and_wait() {
++        const unsigned sense = sense_.load(std::memory_order_relaxed);
++        if (arrived_.fetch_add(1, std::memory_order_acq_rel) == count_ - 1) {
++            arrived_.store(0, std::memory_order_relaxed);
++            sense_.store(sense ^ 1u, std::memory_order_release);
++        } else {
++            unsigned spins = 0;
++            while (sense_.load(std::memory_order_acquire) == sense) {
++                if (++spins >= kSpinLimit) {
++                    std::this_thread::yield();
++                } else {
++                    cpu_relax();
++                }
++            }
++        }
++    }
++
++private:
++    static constexpr unsigned kSpinLimit = 8192;
++
++    const int count_;
++    alignas(64) std::atomic<int> arrived_{0};
++    alignas(64) std::atomic<unsigned> sense_{0};
++};
++
++// Persistent worker team with adaptive row partitioning state.
++class Team {
++public:
++    static Team& instance() {
++        const unsigned hardware = std::thread::hardware_concurrency();
++        static Team team(hardware == 0 ? 1 : static_cast<int>(hardware));
++        return team;
++    }
++
++    ~Team() {
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            stop_.store(true, std::memory_order_relaxed);
++            ++generation_;
++        }
++        wake_.notify_all();
++        for (std::thread& thread : threads_) {
++            thread.join();
++        }
++    }
++
++    Team(const Team&) = delete;
++    Team& operator=(const Team&) = delete;
++
++    int size() const { return size_; }
++    YieldBarrier& barrier() { return barrier_; }
++
++    // Runs fn(thread_index) once on every team thread (caller is index 0)
++    // and returns after all of them finished.
++    template <typename Fn>
++    void run(Fn& fn) {
++        fn_ = &fn;
++        invoke_ = [](void* raw, int index) { (*static_cast<Fn*>(raw))(index); };
++        remaining_.store(size_ - 1, std::memory_order_relaxed);
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            ++generation_;
++        }
++        wake_.notify_all();
++        invoke_(fn_, 0);
++        unsigned spins = 0;
++        while (remaining_.load(std::memory_order_acquire) != 0) {
++            if (++spins >= 8192) {
++                std::this_thread::yield();
++            } else {
++                cpu_relax();
++            }
++        }
++    }
++
++    // Adaptive partition state, reused across runs (reset on shape change).
++    void reset_partition(int height) {
++        const int rows = height - 2;
++        const int per = (rows + size_ - 1) / size_;
++        for (int i = 0; i < size_; ++i) {
++            y_begin_[i] = 1 + i * per;
++            y_end_[i] = std::min(height - 1, y_begin_[i] + per);
++            ema_us_[i].value = 1.0;
++        }
++        partition_height_ = height;
++    }
++
++    int partition_height() const { return partition_height_; }
++    int y_begin(int i) const { return y_begin_[i]; }
++    int y_end(int i) const { return y_end_[i]; }
++
++    // Called by the owner thread right after its compute phase.
++    void record_time(int index, double start_us, double end_us) {
++        ema_us_[index].value = 0.7 * ema_us_[index].value + 0.3 * (end_us - start_us);
++    }
++
++    // Called by thread 0 only, between the two barriers of a rebalance step.
++    void rebalance(int height) {
++        const int rows = height - 2;
++        double total = 0.0;
++        for (int i = 0; i < size_; ++i) {
++            const int band = std::max(1, y_end_[i] - y_begin_[i]);
++            speed_[i] = band / std::max(1e-9, ema_us_[i].value);
++            total += speed_[i];
++        }
++        double acc = 0.0;
++        int y = 1;
++        for (int i = 0; i < size_; ++i) {
++            acc += speed_[i] / total;
++            const int target = (i == size_ - 1)
++                ? (height - 1)
++                : std::min(height - 1, std::max(y, 1 + static_cast<int>(acc * rows + 0.5)));
++            y_begin_[i] = y;
++            y_end_[i] = target;
++            y = target;
++        }
++    }
++
++private:
++    explicit Team(int size) : size_(std::max(1, size)), barrier_(size_) {
++        y_begin_.resize(size_);
++        y_end_.resize(size_);
++        ema_us_.resize(size_);
++        for (auto& slot : ema_us_) {
++            slot.value = 1.0;
++        }
++        speed_.resize(size_);
++        for (int index = 1; index < size_; ++index) {
++            threads_.emplace_back([this, index] { work(index); });
++        }
++    }
++
++    void work(int index) {
++        unsigned long seen = 0;
++        for (;;) {
++            {
++                std::unique_lock<std::mutex> lock(mutex_);
++                wake_.wait(lock, [&] {
++                    return generation_.load(std::memory_order_relaxed) != seen ||
++                        stop_.load(std::memory_order_relaxed);
++                });
++                if (stop_.load(std::memory_order_relaxed)) {
++                    return;
++                }
++                seen = generation_.load(std::memory_order_relaxed);
++            }
++            invoke_(fn_, index);
++            remaining_.fetch_sub(1, std::memory_order_acq_rel);
++        }
++    }
++
++    const int size_;
++    YieldBarrier barrier_;
++    std::mutex mutex_;
++    std::condition_variable wake_;
++    void* fn_ = nullptr;
++    void (*invoke_)(void*, int) = nullptr;
++    std::atomic<unsigned long> generation_{0};
++    std::atomic<int> remaining_{0};
++    std::atomic<bool> stop_{false};
++    std::vector<std::thread> threads_;
++    // Adaptive partition (guarded by the barrier protocol, not by mutex_).
++    std::vector<int> y_begin_;
++    std::vector<int> y_end_;
++    // Padded so concurrent per-thread writes never share a cache line.
++    struct alignas(64) PaddedDouble {
++        double value;
++    };
++    std::vector<PaddedDouble> ema_us_;
++    std::vector<double> speed_;
++    int partition_height_ = 0;
++};
++
++// Computes the Gray-Scott update for rows [y_begin, y_end). Identical
++// arithmetic to the serial reference.
++template <typename T>
++inline void kernel_rows(const T* __restrict u, const T* __restrict v,
++                        T* __restrict u_next, T* __restrict v_next,
++                        const int width, const int y_begin, const int y_end,
++                        const T diffusion_u, const T diffusion_v,
++                        const T feed, const T feed_kill, const T dt) {
++    for (int y = y_begin; y < y_end; ++y) {
++        const int base = y * width;
++        const T* __restrict u_row = u + base;
++        const T* __restrict v_row = v + base;
++        T* __restrict u_next_row = u_next + base;
++        T* __restrict v_next_row = v_next + base;
++        for (int x = 1; x < width - 1; ++x) {
++            const T u_center = u_row[x];
++            const T v_center = v_row[x];
++            const T lap_u = u_row[x - width] + u_row[x + width] +
++                u_row[x - 1] + u_row[x + 1] - T(4) * u_center;
++            const T lap_v = v_row[x - width] + v_row[x + width] +
++                v_row[x - 1] + v_row[x + 1] - T(4) * v_center;
++            const T reaction = u_center * v_center * v_center;
++            u_next_row[x] = u_center + dt * (
++                diffusion_u * lap_u - reaction + feed * (T(1) - u_center)
++            );
++            v_next_row[x] = v_center + dt * (
++                diffusion_v * lap_v + reaction - feed_kill * v_center
++            );
++        }
++    }
++}
++
++}  // namespace detail
++
+ template <typename T>
+ inline void run(CpuGrayScottState<T>& state, CpuGrayScottParams<T> params, int steps) {
++    if (steps <= 0) {
++        return;
++    }
+     const int height = state.height;
+     const int width = state.width;
+-    for (int step = 0; step < steps; ++step) {
++    if (height < 3 || width < 3) {
++        // No interior cells exist, so nothing ever changes; match the
++        // baseline's observable buffers and return.
+         state.u_next = state.u;
+         state.v_next = state.v;
+-        cpu_parallel_rows(1, height - 1, [&](int y_begin, int y_end) {
+-            for (int y = y_begin; y < y_end; ++y) {
+-                for (int x = 1; x < width - 1; ++x) {
+-                    const std::size_t index = static_cast<std::size_t>(y * width + x);
+-                    const T u_center = state.u[index];
+-                    const T v_center = state.v[index];
+-                    const T lap_u = state.u[index - static_cast<std::size_t>(width)] +
+-                        state.u[index + static_cast<std::size_t>(width)] +
+-                        state.u[index - 1] + state.u[index + 1] - T(4) * u_center;
+-                    const T lap_v = state.v[index - static_cast<std::size_t>(width)] +
+-                        state.v[index + static_cast<std::size_t>(width)] +
+-                        state.v[index - 1] + state.v[index + 1] - T(4) * v_center;
+-                    const T reaction = u_center * v_center * v_center;
+-                    state.u_next[index] = u_center + params.dt * (
+-                        params.diffusion_u * lap_u - reaction + params.feed * (T(1) - u_center)
+-                    );
+-                    state.v_next[index] = v_center + params.dt * (
+-                        params.diffusion_v * lap_v + reaction -
+-                        (params.feed + params.kill) * v_center
+-                    );
++        return;
++    }
++    const std::size_t count = static_cast<std::size_t>(height) * static_cast<std::size_t>(width);
++    if (state.u_next.size() != count) {
++        state.u_next = state.u;
++    }
++    if (state.v_next.size() != count) {
++        state.v_next = state.v;
++    }
++
++    // One-time copy of the fixed boundary into the output buffers. Both
++    // buffers then hold the correct boundary for the whole run because the
++    // kernel only ever writes interior cells.
++    std::copy_n(state.u.begin(), width, state.u_next.begin());
++    std::copy_n(state.v.begin(), width, state.v_next.begin());
++    const int last_row = (height - 1) * width;
++    std::copy_n(state.u.begin() + last_row, width, state.u_next.begin() + last_row);
++    std::copy_n(state.v.begin() + last_row, width, state.v_next.begin() + last_row);
++    for (int y = 1; y < height - 1; ++y) {
++        const int row = y * width;
++        state.u_next[static_cast<std::size_t>(row)] = state.u[static_cast<std::size_t>(row)];
++        state.v_next[static_cast<std::size_t>(row)] = state.v[static_cast<std::size_t>(row)];
++        state.u_next[static_cast<std::size_t>(row + width - 1)] =
++            state.u[static_cast<std::size_t>(row + width - 1)];
++        state.v_next[static_cast<std::size_t>(row + width - 1)] =
++            state.v[static_cast<std::size_t>(row + width - 1)];
++    }
++
++    detail::Team& team = detail::Team::instance();
++    if (team.partition_height() != height) {
++        team.reset_partition(height);
++    }
++
++    const T diffusion_u = params.diffusion_u;
++    const T diffusion_v = params.diffusion_v;
++    const T feed = params.feed;
++    const T feed_kill = params.feed + params.kill;
++    const T dt = params.dt;
++
++    auto body = [&](int index) {
++        T* u = state.u.data();
++        T* v = state.v.data();
++        T* u_next = state.u_next.data();
++        T* v_next = state.v_next.data();
++        for (int step = 0; step < steps; ++step) {
++            const int y_begin = team.y_begin(index);
++            const int y_end = team.y_end(index);
++            const double start = detail::now_us();
++            detail::kernel_rows(u, v, u_next, v_next, width, y_begin, y_end,
++                                diffusion_u, diffusion_v, feed, feed_kill, dt);
++            const double finish = detail::now_us();
++            team.record_time(index, start, finish);
++            team.barrier().arrive_and_wait();
++            // Rebalance on a doubling schedule (steps 3, 7, 15, 31, ...):
++            // fast convergence early, negligible cost later. Thread 0
++            // recomputes the bands while the other threads wait at a second
++            // barrier, so every thread reads a consistent partition.
++            if (step >= 3 && ((step + 1) & step) == 0) {
++                if (index == 0) {
++                    team.rebalance(height);
+                 }
++                team.barrier().arrive_and_wait();
+             }
+-        });
++            std::swap(u, u_next);
++            std::swap(v, v_next);
++        }
++    };
++    team.run(body);
++
++    // The per-thread pointer swaps leave the newest fields in u_next's
++    // storage after an odd number of steps; swap the vectors once so that
++    // state.u / state.v always hold the final fields.
++    if (steps % 2 == 1) {
+         state.u.swap(state.u_next);
+         state.v.swap(state.v_next);
+     }

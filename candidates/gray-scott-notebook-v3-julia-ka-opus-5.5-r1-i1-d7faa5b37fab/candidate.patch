@@ -1,0 +1,222 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index 7ae570d..b3da111 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -1,53 +1,143 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized candidate: fused, temporally blocked Gray-Scott update.
++#
++# Algorithm is unchanged (same explicit update, same five-point Laplacian with
++# the notebook's `/ dx`, same fixed ghost ring, every step-n+1 value is computed
++# only from step-n values). What changes is how the work is scheduled:
++#
++# * One fused kernel replaces the DU/DV pass + update pass (no DU/DV arrays).
++# * Global U/V are ping-ponged between two buffer pairs, so no workgroup ever
++#   reads a value that another workgroup is overwriting in the same launch.
++# * Temporal blocking: each workgroup loads a TX x TY tile (output block plus a
++#   halo of H cells) into local memory and advances it up to H timesteps on chip.
++#   After s substeps, tile cells at distance >= s from the tile edge are exact,
++#   so the inner (TX-2H) x (TY-2H) block is written back after <= H substeps.
++#   Halo cells are recomputed redundantly by neighbouring workgroups.
++# * Each work-item owns a vertical strip of R cells kept in private registers,
++#   so the centre and most vertical neighbours never touch local memory.
++#
++# Everything is plain KernelAbstractions (@localmem, @private, @synchronize at
++# uniform control flow), so it runs on CPU(), CUDABackend() and ROCBackend().
+ 
+ using KernelAbstractions
++using KernelAbstractions.Extras: @unroll
+ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
++const WX = 64            # work-items in x (contiguous dimension)
++const WY = 4             # work-items in y (256 work-items per group)
++const R = 10             # cells per work-item strip (in y)
++const TX = WX            # tile width  incl. halo
++const TY = WY * R        # tile height incl. halo
++const H = 4              # halo width == max timesteps fused per launch
++const OX = TX - 2 * H    # output block width
++const OY = TY - 2 * H    # output block height
++
++@inline function gs_cell(uC, vC, uL, uRt, uUp, uDn, vL, vRt, vUp, vDn, D_u, D_v, F, k, dt, inv_dx)
++    # Same update as the baseline; the two `/ dx` of the baseline Laplacian are
++    # applied as one multiply by the host-precomputed 1/dx (bit-identical for
++    # dx = 1, otherwise a last-ulp reordering) to avoid FP64 divisions.
++    ΔU = ((uL - (2 * uC) + uRt) + (uUp - (2 * uC) + uDn)) * inv_dx
++    ΔV = ((vL - (2 * vC) + vRt) + (vUp - (2 * vC) + vDn)) * inv_dx
++    UVV = uC * (vC^2)
++    DU = D_u * ΔU - UVV + F * (1 - uC)
++    DV = D_v * ΔV + UVV - (F + k) * vC
++    return uC + DU * dt, vC + DV * dt
+ end
+ 
+-@kernel function calculate_gs_ka!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x, y = @index(Global, NTuple)
++@kernel function gs_tiled!(
++    Uout, Vout, @Const(Uin), @Const(Vin), D_u, D_v, F, k, dt, inv_dx, nx, ny, nsub,
++)
++    gi, gj = @index(Group, NTuple)
++    tx, ty = @index(Local, NTuple)
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
++    sU = @localmem Float64 (TX, TY)
++    sV = @localmem Float64 (TX, TY)
++    uR = @private Float64 (R,)
++    vR = @private Float64 (R,)
+ 
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++    # ---- load tile (out-of-domain cells are never updated nor read by updated cells)
++    gx = (gi - 1) * OX - H + tx
++    gyb = (gj - 1) * OY - H + (ty - 1) * R
++    @unroll for r in 1:R
++        j = (ty - 1) * R + r
++        gy = gyb + r
++        u = 0.0
++        v = 0.0
++        if (1 <= gx <= nx) && (1 <= gy <= ny)
++            u = @inbounds Uin[gx, gy]
++            v = @inbounds Vin[gx, gy]
++        end
++        @inbounds uR[r] = u
++        @inbounds vR[r] = v
++        @inbounds sU[tx, j] = u
++        @inbounds sV[tx, j] = v
+     end
+-end
++    @synchronize
+ 
+-@kernel function update_gs_ka!(U, V, DU, DV, dt, nx, ny)
+-    x, y = @index(Global, NTuple)
++    # ---- advance nsub timesteps in local memory
++    for _ in 1:nsub
++        gx = (gi - 1) * OX - H + tx
++        gyb = (gj - 1) * OY - H + (ty - 1) * R
++        j0 = (ty - 1) * R
++        xupd = (1 < tx < TX) && (1 < gx < nx)
++        il = max(tx - 1, 1)
++        ir = min(tx + 1, TX)
++        uUp = @inbounds sU[tx, max(j0, 1)]
++        vUp = @inbounds sV[tx, max(j0, 1)]
++        @unroll for r in 1:R
++            j = j0 + r
++            gy = gyb + r
++            uC = @inbounds uR[r]
++            vC = @inbounds vR[r]
++            if r < R
++                uDn = @inbounds uR[r + 1]
++                vDn = @inbounds vR[r + 1]
++            else
++                uDn = @inbounds sU[tx, min(j + 1, TY)]
++                vDn = @inbounds sV[tx, min(j + 1, TY)]
++            end
++            uL = @inbounds sU[il, j]
++            uRt = @inbounds sU[ir, j]
++            vL = @inbounds sV[il, j]
++            vRt = @inbounds sV[ir, j]
++            un, vn = gs_cell(uC, vC, uL, uRt, uUp, uDn, vL, vRt, vUp, vDn, D_u, D_v, F, k, dt, inv_dx)
++            upd = xupd && (1 < j < TY) && (1 < gy < ny)
++            @inbounds uR[r] = ifelse(upd, un, uC)
++            @inbounds vR[r] = ifelse(upd, vn, vC)
++            uUp = uC
++            vUp = vC
++        end
++        @synchronize
++        @unroll for r in 1:R
++            j = (ty - 1) * R + r
++            @inbounds sU[tx, j] = uR[r]
++            @inbounds sV[tx, j] = vR[r]
++        end
++        @synchronize
++    end
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++    # ---- write back the exact inner block
++    gx = (gi - 1) * OX - H + tx
++    gyb = (gj - 1) * OY - H + (ty - 1) * R
++    @unroll for r in 1:R
++        j = (ty - 1) * R + r
++        gy = gyb + r
++        if (H < tx <= TX - H) && (H < j <= TY - H) && (gx <= nx) && (gy <= ny)
++            @inbounds Uout[gx, gy] = uR[r]
++            @inbounds Vout[gx, gy] = vR[r]
++        end
+     end
+ end
+ 
+-struct CandidateState{B,A}
++mutable struct CandidateState{B,A}
+     backend::B
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    U2::A
++    V2::A
+ end
+ 
+ function prepare_candidate(
+@@ -55,25 +145,30 @@ function prepare_candidate(
+     V::AbstractMatrix{Float64};
+     backend=select_backend(),
+ )
+-    # Transfer to the GPU
+-    U_gpu = to_device(backend, U)
+-    V_gpu = to_device(backend, V)
+-    DU = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    DV = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    return CandidateState(backend, U_gpu, V_gpu, DU, DV)
++    U_dev = to_device(backend, U)
++    V_dev = to_device(backend, V)
++    # Second buffer pair for ping-ponging; starts as a full copy (incl. ghost ring).
++    U2 = to_device(backend, U)
++    V2 = to_device(backend, V)
++    return CandidateState(backend, U_dev, V_dev, U2, V2)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    # Compile KA kernels
+-    calculate! = calculate_gs_ka!(state.backend, (16, 16))
+-    update! = update_gs_ka!(state.backend, (16, 16))
+-    for _ in 1:steps
+-        calculate!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny;
+-            ndrange=(nx, ny),
++    kernel! = gs_tiled!(state.backend, (WX, WY))
++    ndrange = (WX * cld(nx, OX), WY * cld(ny, OY))
++    inv_dx = inv(Float64(p.dx))
++    remaining = steps
++    while remaining > 0
++        nsub = min(H, remaining)
++        kernel!(
++            state.U2, state.V2, state.U, state.V,
++            p.D_u, p.D_v, p.F, p.k, p.dt, inv_dx, nx, ny, nsub;
++            ndrange=ndrange,
+         )
+-        update!(state.U, state.V, state.DU, state.DV, p.dt, nx, ny; ndrange=(nx, ny))
++        state.U, state.U2 = state.U2, state.U
++        state.V, state.V2 = state.V2, state.V
++        remaining -= nsub
+     end
+     KernelAbstractions.synchronize(state.backend)
+     return state

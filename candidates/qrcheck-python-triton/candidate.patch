@@ -1,0 +1,9 @@
+diff --git a/qr/optimized/python/gpu/candidate.py b/qr/optimized/python/gpu/candidate.py
+index 58a813b..e8f3d74 100644
+--- a/qr/optimized/python/gpu/candidate.py
++++ b/qr/optimized/python/gpu/candidate.py
+@@ -83,3 +83,4 @@ def candidate_factors(state: CandidateState) -> tuple[np.ndarray, np.ndarray]:
+     result = state.B.detach().cpu().numpy()
+     n = state.n
+     return np.ascontiguousarray(result[:, n:].T), np.triu(result[:, :n])
++# sanity

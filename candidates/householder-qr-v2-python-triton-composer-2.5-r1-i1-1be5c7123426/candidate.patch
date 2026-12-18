@@ -1,0 +1,179 @@
+diff --git a/qr/optimized/python/gpu/candidate.py b/qr/optimized/python/gpu/candidate.py
+index 58a813b..917da7d 100644
+--- a/qr/optimized/python/gpu/candidate.py
++++ b/qr/optimized/python/gpu/candidate.py
+@@ -26,30 +26,102 @@ import torch
+ import triton
+ import triton.language as tl
+ 
+-BLOCK = 64
++COL_BLOCK = 128
+ 
+ 
+ @triton.jit
+-def apply_householder(B, v, ld, ncols, k, length, BLOCK: tl.constexpr):
+-    j = k + tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)       # one lane per active column
+-    mask = j < ncols
+-    d = tl.zeros([BLOCK], dtype=B.dtype.element_ty)
+-    for i in range(0, length):
+-        d += tl.load(v + i) * tl.load(B + (k + i) * ld + j, mask=mask, other=0.0)
+-    for i in range(0, length):
+-        cell = B + (k + i) * ld + j
+-        tl.store(cell, tl.load(cell, mask=mask, other=0.0) - 2 * d * tl.load(v + i), mask=mask)
+-
+-
+-def reflector(column: torch.Tensor) -> torch.Tensor:
+-    """Unit reflector for the active column; all zeros when the column is zero."""
+-    s = torch.linalg.vector_norm(column)
+-    nonzero = s > 0
+-    one = torch.ones_like(s)
+-    v = column / torch.where(nonzero, s, one)
+-    v[0] += torch.copysign(one, v[0])               # avoid cancellation
+-    v = v / torch.linalg.vector_norm(v)
+-    return torch.where(nonzero, v, torch.zeros_like(v))
++def _write_reflector(
++    B,
++    v,
++    ld,
++    k,
++    length,
++    offs,
++    COL_BLOCK: tl.constexpr,
++):
++    """Match baseline `reflector()` for column B[k:, k]."""
++    elem_ty = B.dtype.element_ty
++    one = tl.full([], 1.0, dtype=elem_ty)
++    zero = tl.full([], 0.0, dtype=elem_ty)
++
++    ssq = zero
++    for base in range(0, length, COL_BLOCK):
++        idx = base + offs
++        mask_i = idx < length
++        x = tl.load(B + (k + idx) * ld + k, mask=mask_i, other=zero)
++        ssq += tl.sum(x * x, axis=0)
++
++    s = tl.sqrt(ssq)
++    nonzero = ssq > zero
++    x0 = tl.load(B + k * ld + k)
++    sign0 = tl.where(x0 >= zero, one, -one)
++
++    vnorm_sq = zero
++    for base in range(0, length, COL_BLOCK):
++        idx = base + offs
++        mask_i = idx < length
++        x = tl.load(B + (k + idx) * ld + k, mask=mask_i, other=zero)
++        vi = tl.where(mask_i & nonzero, x / tl.where(nonzero, s, one), zero)
++        vi = tl.where(idx == 0, vi + sign0, vi)
++        tl.store(v + idx, vi, mask=mask_i)
++        vnorm_sq += tl.sum(vi * vi, axis=0)
++
++    vnorm = tl.sqrt(vnorm_sq)
++    for base in range(0, length, COL_BLOCK):
++        idx = base + offs
++        mask_i = idx < length
++        vi = tl.load(v + idx, mask=mask_i, other=zero)
++        vi = tl.where(mask_i & nonzero, vi / tl.where(nonzero, vnorm, one), zero)
++        tl.store(v + idx, vi, mask=mask_i)
++
++
++@triton.jit
++def householder_qr(
++    B,
++    v,
++    ready,
++    ld,
++    m,
++    n,
++    stop,
++    COL_BLOCK: tl.constexpr,
++):
++    """One launch; sequential k on device; column-parallel apply each step."""
++    pid = tl.program_id(0)
++    offs = tl.arange(0, COL_BLOCK)
++    elem_ty = B.dtype.element_ty
++    one = tl.full([], 1.0, dtype=elem_ty)
++    two = one + one
++
++    for k in range(stop):
++        length = m - k
++        ncols = ld - k
++        j = k + pid * COL_BLOCK + offs
++        mask_j = j < ncols
++
++        if pid == 0:
++            _write_reflector(B, v, ld, k, length, offs, COL_BLOCK)
++            tl.store(ready, 1)
++
++        while tl.load(ready) != 1:
++            pass
++
++        d = tl.zeros([COL_BLOCK], dtype=elem_ty)
++        for i in range(0, length):
++            vi = tl.load(v + i)
++            d += vi * tl.load(B + (k + i) * ld + j, mask=mask_j, other=0.0)
++
++        for i in range(0, length):
++            vi = tl.load(v + i)
++            cell = B + (k + i) * ld + j
++            old = tl.load(cell, mask=mask_j, other=0.0)
++            tl.store(cell, old - two * d * vi, mask=mask_j)
++
++        if pid == 0:
++            tl.store(ready, 0)
++
++        while tl.load(ready) != 0:
++            pass
+ 
+ 
+ @dataclass
+@@ -57,6 +129,8 @@ class CandidateState:
+     m: int
+     n: int
+     B: torch.Tensor
++    v: torch.Tensor
++    ready: torch.Tensor
+ 
+ 
+ def prepare_candidate(A: np.ndarray) -> CandidateState:
+@@ -64,17 +138,29 @@ def prepare_candidate(A: np.ndarray) -> CandidateState:
+     m, n = A.shape
+     augmented = np.concatenate([np.ascontiguousarray(A, dtype=dtype), np.eye(m, dtype=dtype)], axis=1)
+     B = torch.from_numpy(np.ascontiguousarray(augmented)).to("cuda")
++    v = torch.empty(m, dtype=dtype, device="cuda")
++    ready = torch.zeros((), dtype=torch.int32, device="cuda")
+     torch.cuda.synchronize()
+-    return CandidateState(m, n, B)
++    return CandidateState(m, n, B, v, ready)
+ 
+ 
+ def run_candidate(state: CandidateState) -> CandidateState:
+     B = state.B
+     ld = B.shape[1]
+-    for k in range(min(state.m, state.n)):
+-        v = reflector(B[k:, k].clone())             # independent copy on the GPU
+-        grid = (triton.cdiv(ld - k, BLOCK),)
+-        apply_householder[grid](B, v, ld, ld, k, state.m - k, BLOCK=BLOCK, num_warps=2)
++    stop = min(state.m, state.n)
++    state.ready.zero_()
++    grid = (triton.cdiv(ld, COL_BLOCK),)
++    householder_qr[grid](
++        B,
++        state.v,
++        state.ready,
++        ld,
++        state.m,
++        state.n,
++        stop,
++        COL_BLOCK=COL_BLOCK,
++        num_warps=8,
++    )
+     torch.cuda.synchronize()
+     return state
+ 
+@@ -82,4 +168,4 @@ def run_candidate(state: CandidateState) -> CandidateState:
+ def candidate_factors(state: CandidateState) -> tuple[np.ndarray, np.ndarray]:
+     result = state.B.detach().cpu().numpy()
+     n = state.n
+-    return np.ascontiguousarray(result[:, n:].T), np.triu(result[:, :n])
++    return np.ascontiguousarray(result[:, n:].T), np.triu(result[:, :n])
+\ No newline at end of file

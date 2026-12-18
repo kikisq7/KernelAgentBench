@@ -1,0 +1,324 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index ca326d5..d4d6676 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -1,75 +1,277 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized CUDA.jl Gray-Scott solver: register-streaming temporal blocking.
++#
++# Same update rule, five-point Laplacian, fixed ghost ring and explicit
++# timestep semantics as baseline.jl (every step-(n+1) value is computed only
++# from step-n values; ghost cells are never written), but:
++#
++#   * One launch advances the fields TB timesteps and reads/writes global memory
++#     once (ping-pong buffers), instead of 2 launches and 4 field sweeps per step.
++#   * Work decomposition: each *warp* owns a vertical strip of W = 32*CX columns
++#     (lane l holds CX contiguous columns) and a chunk of Y output rows. It walks
++#     down the chunk one row per iteration. For every time level k = 0..TB-1 it
++#     keeps the last three rows of that level in registers; at each iteration
++#     level k+1 produces one new row from the three buffered level-k rows.
++#     Level k runs 2k rows behind the freshly loaded row, so all TB level
++#     updates of an iteration depend only on values from earlier iterations
++#     (independent instruction streams -> good ILP even at low occupancy).
++#   * Horizontal neighbours inside a lane come from registers, across lanes
++#     from warp shuffles; vertical neighbours from the register row buffers.
++#     No shared memory and no block barriers at all.
++#   * Halos: a strip's outer TB columns and a chunk's TB rows above/below are
++#     recomputed redundantly (they become invalid one cell per level); only
++#     the valid centre is written. Nothing is exchanged between warps.
++#   * Cells outside the interior (ghost ring, outside the grid) are never
++#     updated: they just carry their loaded value through the levels.
++#   * The update is algebraically regrouped into fused multiply-adds
++#     (u' = u(1-dtF) + dtF + dt*Du/dx*lap(u) - dt*u*v^2, etc.); this only
++#     reorders floating-point operations.
+ 
+ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
++const CX = 2                 # contiguous columns per lane
++const W = 32 * CX            # strip width (including halo)
++const WPB = 2                # warps per block (warps are independent)
++const TBMAX = 4              # timesteps per launch
++const SAT_WARPS = 10         # warps per SM assumed to saturate it (cost model; each warp has 2*TB*CX independent cell updates per row)
++
++# ---------------------------------------------------------------------------
++# Device primitives (kept as tiny functions so the generated body is generic)
++# ---------------------------------------------------------------------------
++@inline lane0() = Int32(threadIdx().x) - Int32(1)
++@inline warpy() = Int32(threadIdx().y)
++@inline blockx() = Int32(blockIdx().x)
++@inline ld(A, gx, gy, ok) = ok ? (@inbounds A[gx, gy]) : 0.0
++@inline function st!(A, gx, gy, val, ok)
++    if ok
++        @inbounds A[gx, gy] = val
++    end
++    return nothing
+ end
++@inline shup(x) = CUDA.shfl_up_sync(0xffffffff, x, 1)
++@inline shdn(x) = CUDA.shfl_down_sync(0xffffffff, x, 1)
++@inline sel(m, a, b) = ifelse(m, a, b)
+ 
+-function calculate_gs_cuda!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
++# One Gray-Scott update of a cell (u, v) given its four neighbours. `m` says
++# whether the cell is an interior cell (otherwise it keeps its value).
++@inline function gs_cell(u, v, ul, ur, uu, ud, vl, vr, vu, vd, m, c)
++    vv = v * v
++    uvv = u * vv
++    lapu = muladd(-4.0, u, (ul + ur) + (uu + ud))
++    lapv = muladd(-4.0, v, (vl + vr) + (vu + vd))
++    un = muladd(c.mdt, uvv, muladd(c.au, lapu, muladd(u, c.cu1, c.dtF)))
++    vn = muladd(c.dt, uvv, muladd(c.av, lapv, v * c.cv1))
++    return sel(m, un, u), sel(m, vn, v)
++end
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
++# ---------------------------------------------------------------------------
++# Kernel body generator (fully unrolled over levels and columns)
++# ---------------------------------------------------------------------------
++vs(parts...) = Symbol(join(parts, "_"))
+ 
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++function gen_body(TB::Int)
++    OW = W - 2TB
++    ex = Expr(:block)
++    a(e) = push!(ex.args, e)
++    a(quote
++        lane = lane0()
++        wid = (blockx() - Int32(1)) * Int32($WPB) + (warpy() - Int32(1))
++        if wid >= nwarps
++            return nothing
++        end
++        strip = wid % nstrips
++        chunk = wid ÷ nstrips
++        ya = Int32(2) + chunk * Y                     # first output row
++        yb = min(ya + Y - Int32(1), ny - Int32(1))    # last output row
++        ylim = min(ny, yb + Int32($TB))               # last row worth loading
++        gxb = Int32(1) + strip * Int32($OW) - Int32($TB)  # gx = gxb + local col
++    end)
++    for c in 1:CX
++        lc, gx = vs(:lc, c), vs(:gx, c)
++        a(:($lc = lane * Int32($CX) + Int32($c)))
++        a(:($gx = gxb + $lc))
++        a(:($(vs(:cl, c)) = (Int32(1) <= $gx) & ($gx <= nx)))
++        a(:($(vs(:ci, c)) = (Int32(1) < $gx) & ($gx < nx)))
++        a(:($(vs(:co, c)) = $(vs(:ci, c)) & ($lc > Int32($TB)) & ($lc <= Int32($(W - TB)))))
++    end
++    # Row buffers: level k, slot j (1 = oldest), column c.
++    for k in 0:TB-1, j in 1:3, c in 1:CX
++        a(:($(vs(:wu, k, j, c)) = 0.0))
++        a(:($(vs(:wv, k, j, c)) = 0.0))
++    end
++    a(quote
++        R0 = ya - Int32($TB)
++        rok = (R0 >= Int32(1)) & (R0 <= ylim)
++    end)
++    for c in 1:CX
++        a(:($(vs(:pu, c)) = ld(Ui, $(vs(:gx, c)), R0, rok & $(vs(:cl, c)))))
++        a(:($(vs(:pv, c)) = ld(Vi, $(vs(:gx, c)), R0, rok & $(vs(:cl, c)))))
++    end
++    loop = Expr(:block)
++    b(e) = push!(loop.args, e)
++    # Level 0 row R0 (prefetched in the previous iteration).
++    for c in 1:CX
++        b(:($(vs(:nu, 0, c)) = $(vs(:pu, c))))
++        b(:($(vs(:nv, 0, c)) = $(vs(:pv, c))))
++    end
++    # Prefetch level-0 row R0 + 1.
++    b(quote
++        gyn = R0 + Int32(1)
++        rokn = (gyn >= Int32(1)) & (gyn <= ylim)
++    end)
++    for c in 1:CX
++        b(:($(vs(:pu, c)) = ld(Ui, $(vs(:gx, c)), gyn, rokn & $(vs(:cl, c)))))
++        b(:($(vs(:pv, c)) = ld(Vi, $(vs(:gx, c)), gyn, rokn & $(vs(:cl, c)))))
++    end
++    # Level k (1..TB) computes row R0 - 2k from level k-1's buffered rows
++    # (R0-2k-1, R0-2k, R0-2k+1).
++    for k in 1:TB
++        p = k - 1
++        rowk, rink = vs(:row, k), vs(:rin, k)
++        b(:($rowk = R0 - Int32($(2k))))
++        b(:($rink = (Int32(1) < $rowk) & ($rowk < ny)))
++        lu, ru, lv, rv = vs(:lu, k), vs(:ru, k), vs(:lv, k), vs(:rv, k)
++        b(:($lu = shup($(vs(:wu, p, 2, CX)))))
++        b(:($ru = shdn($(vs(:wu, p, 2, 1)))))
++        b(:($lv = shup($(vs(:wv, p, 2, CX)))))
++        b(:($rv = shdn($(vs(:wv, p, 2, 1)))))
++        for c in 1:CX
++            ul = c == 1 ? lu : vs(:wu, p, 2, c - 1)
++            ur = c == CX ? ru : vs(:wu, p, 2, c + 1)
++            vl = c == 1 ? lv : vs(:wv, p, 2, c - 1)
++            vr = c == CX ? rv : vs(:wv, p, 2, c + 1)
++            b(:(($(vs(:nu, k, c)), $(vs(:nv, k, c))) = gs_cell(
++                $(vs(:wu, p, 2, c)), $(vs(:wv, p, 2, c)),
++                $ul, $ur, $(vs(:wu, p, 1, c)), $(vs(:wu, p, 3, c)),
++                $vl, $vr, $(vs(:wv, p, 1, c)), $(vs(:wv, p, 3, c)),
++                $rink & $(vs(:ci, c)), cst)))
++        end
++    end
++    # Level TB row is final: write it if it is one of this chunk's rows.
++    st = Expr(:block)
++    for c in 1:CX
++        push!(st.args, :(st!(Uo, $(vs(:gx, c)), orow, $(vs(:nu, TB, c)), $(vs(:co, c)))))
++        push!(st.args, :(st!(Vo, $(vs(:gx, c)), orow, $(vs(:nv, TB, c)), $(vs(:co, c)))))
+     end
++    b(quote
++        orow = R0 - Int32($(2TB))
++        if (orow >= ya) & (orow <= yb)
++            $st
++        end
++    end)
++    # Shift the row buffers.
++    for k in 0:TB-1, c in 1:CX
++        for f in (:u, :v)
++            w1, w2, w3 = vs(Symbol(:w, f), k, 1, c), vs(Symbol(:w, f), k, 2, c), vs(Symbol(:w, f), k, 3, c)
++            b(:($w1 = $w2))
++            b(:($w2 = $w3))
++            b(:($w3 = $(vs(Symbol(:n, f), k, c))))
++        end
++    end
++    b(:(R0 += Int32(1)))
++    b(:(it += Int32(1)))
++    a(quote
++        niter = (yb - ya + Int32(1)) + Int32($(3TB))
++        it = Int32(0)
++        while it < niter
++            $loop
++        end
++        return nothing
++    end)
++    return ex
++end
+ 
+-    return
++for TB in 1:TBMAX
++    @eval function gs_stream!(::Val{$TB}, Uo, Vo, Ui, Vi, cst, nx::Int32, ny::Int32,
++                              nstrips::Int32, Y::Int32, nwarps::Int32)
++        $(gen_body(TB))
++    end
+ end
+ 
+-function update_gs_cuda!(U, V, DU, DV, dt, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
++# ---------------------------------------------------------------------------
++# Host side
++# ---------------------------------------------------------------------------
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++# Choose the chunk height Y for a launch advancing TB steps: balance the
++# redundant warm-up rows (3TB per chunk) against having enough warps per SM.
++function stream_plan(nx::Int, ny::Int, TB::Int, nsm::Int)
++    OW = W - 2TB
++    nstrips = max(cld(nx - 2, OW), 1)
++    nrows = max(ny - 2, 1)
++    bestY, bestcost = nrows, typemax(Int)
++    lastY = 0
++    for C in 1:nrows
++        Y = cld(nrows, C)
++        Y == lastY && continue
++        lastY = Y
++        nch = cld(nrows, Y)
++        nb = cld(nstrips * nch, WPB)
++        per_sm = cld(nb, nsm) * WPB
++        cost = (Y + 3TB) * max(per_sm, SAT_WARPS)
++        if cost < bestcost
++            bestcost, bestY = cost, Y
++        end
+     end
+-
+-    return
++    nwarps = nstrips * cld(nrows, bestY)
++    return (nstrips=Int32(nstrips), Y=Int32(bestY), nwarps=Int32(nwarps),
++            nblocks=cld(nwarps, WPB))
+ end
+ 
+-struct CandidateState{A}
++mutable struct CandidateState{A,P}
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    U2::A
++    V2::A
++    plans::P
+ end
+ 
+ function prepare_candidate(U::AbstractMatrix{Float64}, V::AbstractMatrix{Float64})
+-    # Transfer to the GPU
+     U_gpu = CuArray(U)
+     V_gpu = CuArray(V)
+-    return CandidateState(U_gpu, V_gpu, similar(U_gpu), similar(V_gpu))
++    nx, ny = size(U)
++    nsm = Int(CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT))
++    plans = ntuple(tb -> stream_plan(nx, ny, tb, nsm), TBMAX)
++    # The second buffers start as copies so their ghost ring already holds the
++    # fixed boundary values (the kernel never writes ghost cells).
++    return CandidateState(U_gpu, V_gpu, copy(U_gpu), copy(V_gpu), plans)
++end
++
++function launch_stream!(::Val{TB}, state, cst, nx, ny) where {TB}
++    pl = state.plans[TB]
++    @cuda threads=(32, WPB) blocks=pl.nblocks gs_stream!(
++        Val(TB), state.U2, state.V2, state.U, state.V, cst, nx, ny, pl.nstrips, pl.Y, pl.nwarps,
++    )
++    state.U, state.U2 = state.U2, state.U
++    state.V, state.V2 = state.V2, state.V
++    return nothing
++end
++
++function candidate_constants(p)
++    D_u = Float64(p.D_u)
++    D_v = Float64(p.D_v)
++    F = Float64(p.F)
++    k = Float64(p.k)
++    dt = Float64(p.dt)
++    idx = 1.0 / Float64(p.dx)
++    return (cu1=1.0 - dt * F, dtF=dt * F, au=dt * D_u * idx, mdt=-dt,
++            cv1=1.0 - dt * (F + k), av=dt * D_v * idx, dt=dt)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    for _ in 1:steps
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) calculate_gs_cuda!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny,
+-        )
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) update_gs_cuda!(
+-            state.U, state.V, state.DU, state.DV, p.dt, nx, ny,
+-        )
++    (nx < 3 || ny < 3) && return state
++    cst = candidate_constants(p)
++    nx32, ny32 = Int32(nx), Int32(ny)
++    remaining = steps
++    while remaining >= TBMAX
++        launch_stream!(Val(TBMAX), state, cst, nx32, ny32)
++        remaining -= TBMAX
++    end
++    if remaining > 0
++        launch_stream!(Val(remaining), state, cst, nx32, ny32)
+     end
+     return state
+ end

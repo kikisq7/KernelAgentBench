@@ -1,0 +1,219 @@
+diff --git a/kernels/gray_scott_3d/cpu/candidate.jl b/kernels/gray_scott_3d/cpu/candidate.jl
+index 74f8f35..4a212cd 100644
+--- a/kernels/gray_scott_3d/cpu/candidate.jl
++++ b/kernels/gray_scott_3d/cpu/candidate.jl
+@@ -1,55 +1,179 @@
+ module GrayScottCandidate
+ 
+-# Two-pass 7-point Gray-Scott step on the CPU. The six face ghosts stay fixed.
+-# One step reads only the incoming fields, then writes U and V.
++# 7-point Gray-Scott on the CPU: out-of-place single step, padded layout,
++# dynamically scheduled tiles.
++#
++# Semantics are the baseline's: every step computes the new interior from the
++# fields at the start of that step only; the six face ghosts never change.
++# Instead of the DU/DV temporaries and a second sweep, each step reads the
++# read-only pair (U, V) and writes the new interior into a second pair
++# (Un, Vn), then the pairs swap. Ghosts are copied into both pairs once at
++# prepare time and never written, so they stay at their initial values.
++#
++# Layout: each field is a flat vector with plane stride nx*ny + PADP and a
++# per-array base stagger. On power-of-two grids the unpadded plane stride
++# (e.g. 128 KiB at 128^2 Float64) maps the z-1/z/z+1 planes of U, V and the
++# outputs onto the same L1 sets; padding spreads them out.
++#
++# Parallelism: the interior is cut into (z-chunk, y-chunk) tiles, full rows
++# in x. One Polyester task per thread pulls tiles off a shared atomic counter
++# until none remain, so a descheduled or slower core (the evaluation host is
++# shared and M1 has P- and E-cores) does not hold up a static partition.
++# Tiles write disjoint output; the @batch return is the step barrier.
++
++using Polyester: @batch
++using Base.Threads: Atomic, atomic_add!
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, z, dx)
+-    @inbounds d_ax = (A[x - 1, y, z] - (2 * A[x, y, z]) + A[x + 1, y, z]) / dx
+-    @inbounds d_ay = (A[x, y - 1, z] - (2 * A[x, y, z]) + A[x, y + 1, z]) / dx
+-    @inbounds d_az = (A[x, y, z - 1] - (2 * A[x, y, z]) + A[x, y, z + 1]) / dx
+-    return (d_ax + d_ay) + d_az
+-end
+-
+-function calculate!(U, V, D_u, D_v, F, k, dt, dx)
+-    nx, ny, nz = size(U)
+-    DU = similar(U)
+-    DV = similar(V)
+-    Threads.@threads for z in 2:(nz - 1)
+-        for y in 2:(ny - 1), x in 2:(nx - 1)
+-            ΔU = laplacian(U, x, y, z, dx)
+-            ΔV = laplacian(V, x, y, z, dx)
+-            UVV = @inbounds U[x, y, z] * (V[x, y, z] * V[x, y, z])
+-            @inbounds DU[x, y, z] = D_u * ΔU - UVV + F * (1 - U[x, y, z])
+-            @inbounds DV[x, y, z] = D_v * ΔV + UVV - (F + k) * V[x, y, z]
+-        end
++const PADP = 24   # extra elements per z-plane
++const STAG = 40   # base stagger between the four field buffers (elements)
++const YTILE = 32  # target rows per tile
++const ZTILE = 8   # max planes per tile
++
++struct Coeffs{T}
++    au::T    # dt*D_u/dx
++    av::T    # dt*D_v/dx
++    c1u::T   # 1 - 6*au - dt*F
++    c0u::T   # dt*F
++    c1v::T   # 1 - 6*av - dt*(F+k)
++    dt::T
++end
++
++function Coeffs{T}(p) where {T}
++    D_u, D_v, F, k, dt, dx = T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dt), T(p.dx)
++    au = dt * D_u / dx
++    av = dt * D_v / dx
++    return Coeffs{T}(au, av, one(T) - 6 * au - dt * F, dt * F, one(T) - 6 * av - dt * (F + k), dt)
++end
++
++mutable struct CandidateState{T}
++    nx::Int
++    ny::Int
++    nz::Int
++    S::Int            # plane stride (elements)
++    U::Vector{T}
++    V::Vector{T}
++    Un::Vector{T}
++    Vn::Vector{T}
++    oU::Int           # element (x, y, z) of U is U[oU + x + nx*(y-1) + S*(z-1)]
++    oV::Int
++    oUn::Int
++    oVn::Int
++    yc::Int           # rows per tile
++    zc::Int           # planes per tile
++    nyt::Int          # tiles along y
++    ntiles::Int
++    nworkers::Int
++    ctr::Atomic{Int}
++end
++
++function prepare_candidate(U0::AbstractArray{<:AbstractFloat,3}, V0::AbstractArray{<:AbstractFloat,3})
++    T = promote_type(eltype(U0), eltype(V0))
++    nx, ny, nz = size(U0)
++    S = nx * ny + PADP
++    L = S * nz + 4 * STAG
++    U, V, Un, Vn = zeros(T, L), zeros(T, L), zeros(T, L), zeros(T, L)
++    oU, oV, oUn, oVn = 0, STAG, 2 * STAG, 3 * STAG
++    @inbounds for z in 1:nz, y in 1:ny, x in 1:nx
++        j = x + nx * (y - 1) + S * (z - 1)
++        u = T(U0[x, y, z])
++        v = T(V0[x, y, z])
++        U[oU + j] = u
++        Un[oUn + j] = u
++        V[oV + j] = v
++        Vn[oVn + j] = v
+     end
+-    Threads.@threads for z in 2:(nz - 1)
+-        for y in 2:(ny - 1), x in 2:(nx - 1)
+-            @inbounds U[x, y, z] += DU[x, y, z] * dt
+-            @inbounds V[x, y, z] += DV[x, y, z] * dt
++    nyi, nzi = max(ny - 2, 0), max(nz - 2, 0)
++    nyt = max(1, cld(nyi, YTILE))
++    yc = max(1, cld(nyi, nyt))
++    zc = max(1, min(ZTILE, cld(nzi, 8)))
++    nzt = cld(nzi, zc)
++    ntiles = nyi == 0 ? 0 : nyt * nzt
++    nworkers = max(1, Threads.nthreads())
++    return CandidateState{T}(nx, ny, nz, S, U, V, Un, Vn, oU, oV, oUn, oVn,
++                             yc, zc, nyt, ntiles, nworkers, Atomic{Int}(0))
++end
++
++# New interior of planes zlo:zhi, rows ylo:yhi.
++#   U' = U + dt*(D_u*lap(U) - U V^2 + F (1 - U))
++#   V' = V + dt*(D_v*lap(V) + U V^2 - (F + k) V)
++# with lap = (sum of the 6 neighbours - 6*centre)/dx, refactored as
++#   U' = au*sumU + (c1u*U + c0u) - dt*U*V^2
++#   V' = av*sumV + c1v*V + dt*U*V^2
++@inline function tile!(Un, oUn, Vn, oVn, U, oU, V, oV, zlo, zhi, ylo, yhi, nx, S, c::Coeffs)
++    au, av, c1u, c0u, c1v, dt = c.au, c.av, c.c1u, c.c0u, c.c1v, c.dt
++    @inbounds for z in zlo:zhi, y in ylo:yhi
++        r = nx * (y - 1) + S * (z - 1)
++        ru = oU + r
++        rv = oV + r
++        rUn = oUn + r
++        rVn = oVn + r
++        @simd ivdep for x in 2:(nx - 1)
++            iu = ru + x
++            iv = rv + x
++            u = U[iu]
++            v = V[iv]
++            su = ((U[iu - 1] + U[iu + 1]) + (U[iu - nx] + U[iu + nx])) + (U[iu - S] + U[iu + S])
++            sv = ((V[iv - 1] + V[iv + 1]) + (V[iv - nx] + V[iv + nx])) + (V[iv - S] + V[iv + S])
++            uvv = (dt * u) * (v * v)
++            Un[rUn + x] = muladd(au, su, muladd(c1u, u, c0u)) - uvv
++            Vn[rVn + x] = muladd(av, sv, c1v * v) + uvv
+         end
+     end
+     return
+ end
+ 
+-struct CandidateState{A}
+-    U::A
+-    V::A
++function worker!(st::CandidateState, Un, oUn, Vn, oVn, U, oU, V, oV, c::Coeffs)
++    nx, ny, nz, S = st.nx, st.ny, st.nz, st.S
++    yc, zc, nyt, ntiles = st.yc, st.zc, st.nyt, st.ntiles
++    ctr = st.ctr
++    while true
++        it = atomic_add!(ctr, 1)
++        it >= ntiles && break
++        zt, yt = divrem(it, nyt)
++        zlo = 2 + zt * zc
++        zhi = min(nz - 1, zlo + zc - 1)
++        ylo = 2 + yt * yc
++        yhi = min(ny - 1, ylo + yc - 1)
++        tile!(Un, oUn, Vn, oVn, U, oU, V, oV, zlo, zhi, ylo, yhi, nx, S, c)
++    end
++    return
+ end
+ 
+-prepare_candidate(U::AbstractArray{<:AbstractFloat,3}, V::AbstractArray{<:AbstractFloat,3}) =
+-    CandidateState(copy(U), copy(V))
++function step!(st::CandidateState, c::Coeffs)
++    U, V, Un, Vn = st.U, st.V, st.Un, st.Vn
++    oU, oV, oUn, oVn = st.oU, st.oV, st.oUn, st.oVn
++    st.ctr[] = 0
++    @batch per=thread for w in 1:st.nworkers
++        worker!(st, Un, oUn, Vn, oVn, U, oU, V, oV, c)
++    end
++    st.U, st.Un = Un, U
++    st.V, st.Vn = Vn, V
++    st.oU, st.oUn = oUn, oU
++    st.oV, st.oVn = oVn, oV
++    return
++end
+ 
+-function run_candidate!(state::CandidateState, p, steps::Int)
+-    T = eltype(state.U)
++function run_candidate!(st::CandidateState{T}, p, steps::Int) where {T}
++    (st.nx < 3 || st.ny < 3 || st.nz < 3 || steps <= 0) && return st
++    c = Coeffs{T}(p)
+     for _ in 1:steps
+-        calculate!(state.U, state.V, T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dt), T(p.dx))
++        step!(st, c)
+     end
+-    return state
++    return st
+ end
+ 
+-candidate_fields(state::CandidateState) = (state.U, state.V)
++function candidate_fields(st::CandidateState{T}) where {T}
++    nx, ny, nz, S = st.nx, st.ny, st.nz, st.S
++    U = Array{T,3}(undef, nx, ny, nz)
++    V = Array{T,3}(undef, nx, ny, nz)
++    @inbounds for z in 1:nz, y in 1:ny, x in 1:nx
++        j = x + nx * (y - 1) + S * (z - 1)
++        U[x, y, z] = st.U[st.oU + j]
++        V[x, y, z] = st.V[st.oV + j]
++    end
++    return U, V
++end
+ 
+ end

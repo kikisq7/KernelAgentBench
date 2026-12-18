@@ -1,0 +1,219 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index af0985b..ec3c6dd 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -1,12 +1,47 @@
+ module GrayScottCandidate
+ 
+ using KernelAbstractions
++using Base.Cartesian: @nexprs
+ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# Initial candidate matches kernels/gray_scott/ka/baseline.jl (CUDA-equivalent launch).
+-const BASELINE_TILE = (16, 16)
++# -----------------------------------------------------------------------------
++# Temporally blocked Gray-Scott stencil (portable KernelAbstractions).
++#
++# Every workgroup loads a (LY × LX) tile of u and v (its output tile plus a
++# halo of width FUSED_STEPS) into workgroup-local memory, then advances that
++# tile up to FUSED_STEPS timesteps entirely in local memory. After step `s`
++# the valid region of the tile has shrunk by `s` cells on every side, so after
++# FUSED_STEPS steps the inner (BY × BX) output tile holds exactly the values
++# the step-by-step algorithm would produce. Only that inner tile is written.
++#
++# The update rule, 5-point stencil, fixed (Dirichlet) boundary rows/columns and
++# the Jacobi-style ping-pong between timesteps are unchanged: every cell value
++# at step n+1 is computed from the step-n values of itself and its four
++# neighbours with exactly the same expression as the baseline. Fusing steps
++# only removes kernel launches and global-memory round trips between steps.
++#
++# Only KernelAbstractions primitives are used (@localmem, @private,
++# @synchronize, @index), so the same kernel runs on CPU(), CUDABackend() and
++# a future ROCBackend().
++# -----------------------------------------------------------------------------
++
++const FUSED_STEPS = 4                 # timesteps fused per launch (= halo width)
++const NTY = 32                        # workitems along y (fast, contiguous dim)
++const NTX = 8                         # workitems along x
++const MY = 2                          # tile cells per workitem along y
++const MX = 5                          # tile cells per workitem along x
++const LY = NTY * MY                   # local tile height (64)
++const LX = NTX * MX                   # local tile width  (40)
++const BY = LY - 2 * FUSED_STEPS       # output tile height (56)
++const BX = LX - 2 * FUSED_STEPS       # output tile width  (32)
++const NPRIV = MY * MX
++# The per-workitem loops below are unrolled with `@nexprs 5 mx` / `@nexprs 2 my`
++# so that private-array indices are compile-time constants (registers on GPU).
++MX == 5 && MY == 2 || error("update the @nexprs unroll counts to match MX/MY")
++# Local memory: 2 fields × 64 × 40 × sizeof(T) = 20 KiB (Float32) / 40 KiB (Float64),
++# within the 48 KiB static shared-memory limit for both precisions.
+ 
+ mutable struct CandidateState{B,A}
+     backend::B
+@@ -26,37 +61,121 @@ function prepare_candidate(
+     return CandidateState(backend, u_dev, v_dev, copy(u_dev), copy(v_dev))
+ end
+ 
+-@kernel function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
+-    y, x = @index(Global, NTuple)
+-    height, width = size(u)
+-    if 1 < y < height && 1 < x < width
+-        u_center = u[y, x]
+-        v_center = v[y, x]
+-        lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                4 * u_center
+-        lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                4 * v_center
+-        reaction = u_center * v_center * v_center
+-        u_next[y, x] = u_center +
+-                       dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
+-        v_next[y, x] = v_center +
+-                       dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++@kernel inbounds=true unsafe_indices=true function candidate_kernel!(
++    u_out, v_out, u_in, v_in, diffusion_u, diffusion_v, feed, kill, dt, nsteps,
++)
++    su = @localmem eltype(u_out) (LY, LX)
++    sv = @localmem eltype(u_out) (LY, LX)
++    pu = @private eltype(u_out) (NPRIV,)
++    pv = @private eltype(u_out) (NPRIV,)
++    ty, tx = @index(Local, NTuple)
++    gby, gbx = @index(Group, NTuple)
++
++    # Load tile + halo into local memory (out-of-domain cells are never read
++    # by any cell that is eventually written).
++    begin
++        height, width = size(u_in)
++        oy = (gby - 1) * BY - FUSED_STEPS
++        ox = (gbx - 1) * BX - FUSED_STEPS
++        @nexprs 5 mx -> begin
++            lx = tx + (mx - 1) * NTX
++            gx = ox + lx
++            @nexprs 2 my -> begin
++                ly = ty + (my - 1) * NTY
++                gy = oy + ly
++                if 1 <= gy <= height && 1 <= gx <= width
++                    su[ly, lx] = u_in[gy, gx]
++                    sv[ly, lx] = v_in[gy, gx]
++                end
++            end
++        end
++    end
++    @synchronize
++
++    for s in 1:nsteps
++        # Compute step s for the still-valid region into private registers.
++        begin
++            height, width = size(u_in)
++            oy = (gby - 1) * BY - FUSED_STEPS
++            ox = (gbx - 1) * BX - FUSED_STEPS
++            @nexprs 5 mx -> begin
++                lx = tx + (mx - 1) * NTX
++                gx = ox + lx
++                @nexprs 2 my -> begin
++                    ly = ty + (my - 1) * NTY
++                    gy = oy + ly
++                    if s < ly <= LY - s && s < lx <= LX - s &&
++                       1 < gy < height && 1 < gx < width
++                        u_center = su[ly, lx]
++                        v_center = sv[ly, lx]
++                        lap_u = su[ly - 1, lx] + su[ly + 1, lx] + su[ly, lx - 1] +
++                                su[ly, lx + 1] - 4 * u_center
++                        lap_v = sv[ly - 1, lx] + sv[ly + 1, lx] + sv[ly, lx - 1] +
++                                sv[ly, lx + 1] - 4 * v_center
++                        reaction = u_center * v_center * v_center
++                        k = (mx - 1) * MY + my
++                        pu[k] = u_center +
++                                dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
++                        pv[k] = v_center +
++                                dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++                    end
++                end
++            end
++        end
++        @synchronize
++        # Publish step s values back to local memory.
++        begin
++            height, width = size(u_in)
++            oy = (gby - 1) * BY - FUSED_STEPS
++            ox = (gbx - 1) * BX - FUSED_STEPS
++            @nexprs 5 mx -> begin
++                lx = tx + (mx - 1) * NTX
++                gx = ox + lx
++                @nexprs 2 my -> begin
++                    ly = ty + (my - 1) * NTY
++                    gy = oy + ly
++                    if s < ly <= LY - s && s < lx <= LX - s &&
++                       1 < gy < height && 1 < gx < width
++                        k = (mx - 1) * MY + my
++                        su[ly, lx] = pu[k]
++                        sv[ly, lx] = pv[k]
++                    end
++                end
++            end
++        end
++        @synchronize
+     end
+-end
+ 
+-function candidate_launch_kwargs(backend, height::Int, width::Int)
+-    ndrange = (height, width)
+-    if backend isa CPU
+-        return ndrange, NamedTuple()
++    # Write the inner output tile (interior cells only; boundary stays fixed).
++    begin
++        height, width = size(u_in)
++        oy = (gby - 1) * BY - FUSED_STEPS
++        ox = (gbx - 1) * BX - FUSED_STEPS
++        @nexprs 5 mx -> begin
++            lx = tx + (mx - 1) * NTX
++            gx = ox + lx
++            @nexprs 2 my -> begin
++                ly = ty + (my - 1) * NTY
++                gy = oy + ly
++                if FUSED_STEPS < ly <= FUSED_STEPS + BY &&
++                   FUSED_STEPS < lx <= FUSED_STEPS + BX &&
++                   1 < gy < height && 1 < gx < width
++                    u_out[gy, gx] = su[ly, lx]
++                    v_out[gy, gx] = sv[ly, lx]
++                end
++            end
++        end
+     end
+-    return ndrange, (workgroupsize=BASELINE_TILE,)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    kernel! = candidate_kernel!(state.backend)
++    backend = state.backend
++    kernel! = candidate_kernel!(backend, (NTY, NTX))
+     height, width = size(state.u)
+-    ndrange, launch_kwargs = candidate_launch_kwargs(state.backend, height, width)
+-    for _ in 1:steps
++    ndrange = (NTY * cld(height, BY), NTX * cld(width, BX))
++    remaining = steps
++    while remaining > 0
++        n = min(remaining, FUSED_STEPS)
+         kernel!(
+             state.u_next,
+             state.v_next,
+@@ -66,14 +185,15 @@ function run_candidate!(state::CandidateState, p, steps::Int)
+             p.diffusion_v,
+             p.feed,
+             p.kill,
+-            p.dt;
++            p.dt,
++            n;
+             ndrange,
+-            launch_kwargs...,
+         )
+         state.u, state.u_next = state.u_next, state.u
+         state.v, state.v_next = state.v_next, state.v
++        remaining -= n
+     end
+-    KernelAbstractions.synchronize(state.backend)
++    KernelAbstractions.synchronize(backend)
+     return state
+ end
+ 

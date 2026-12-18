@@ -1,0 +1,170 @@
+diff --git a/cpp/gray_scott/candidate_kernel.cl b/cpp/gray_scott/candidate_kernel.cl
+index a896593..9a7c22f 100644
+--- a/cpp/gray_scott/candidate_kernel.cl
++++ b/cpp/gray_scott/candidate_kernel.cl
+@@ -1,9 +1,34 @@
+ // Agents may edit this OpenCL kernel. Host entry points live in candidate.hpp.
+-__kernel void step_kernel(
+-    __global float* u_next,
+-    __global float* v_next,
+-    __global const float* u,
+-    __global const float* v,
++//
++// Optimized 5-point Gray-Scott step (same update rule, stencil, fixed
++// Dirichlet-style boundary, and double-buffered timestep as the baseline).
++//
++// Float32 strategy:
++//  * Fast path (width % 4 == 0, so every row start is 16-byte aligned): each
++//    work-item updates 4 horizontally adjacent cells using aligned float4
++//    loads/stores. A warp therefore moves 512 contiguous bytes per field per
++//    row access, and every thread keeps 4x more bytes in flight, which is what
++//    an HBM3e part needs to approach peak bandwidth (one-cell-per-thread
++//    kernels are latency/memory-level-parallelism bound). The left/right halo
++//    values are two scalar loads that hit the lines the float4 loads touch.
++//    The host launches ~one work-item per cell, so work-items whose 4-cell
++//    chunk starts past the row end simply exit (whole work-groups for the
++//    large grids, which retire immediately).
++//  * Generic path (any other width): one cell per work-item, identical to the
++//    baseline mapping.
++//  * Boundary cells (first/last row and column) are never written, exactly as
++//    in the baseline. Per-cell arithmetic is the same expression as the
++//    baseline.
++
++#define TILE_X 32
++#define TILE_Y 8
++
++__kernel __attribute__((reqd_work_group_size(TILE_X, TILE_Y, 1)))
++void step_kernel(
++    __global float* restrict u_next,
++    __global float* restrict v_next,
++    __global const float* restrict u,
++    __global const float* restrict v,
+     const int height,
+     const int width,
+     const float diffusion_u,
+@@ -12,9 +37,78 @@ __kernel void step_kernel(
+     const float kill,
+     const float dt
+ ) {
+-    const int x = (int)get_global_id(0);
++    const int gx = (int)get_global_id(0);
+     const int y = (int)get_global_id(1);
+-    if (y <= 0 || y >= height - 1 || x <= 0 || x >= width - 1) {
++    if (y <= 0 || y >= height - 1) {
++        return;
++    }
++
++    if ((width & 3) == 0) {
++        // ---------------- vectorized path: 4 cells per work-item -----------
++        const int x0 = gx << 2;
++        if (x0 >= width) {
++            return;
++        }
++        const int index = y * width + x0;      // multiple of 4 -> 16B aligned
++        const int q = index >> 2;
++        const int qw = width >> 2;
++
++        __global const float4* restrict u4 = (__global const float4*)u;
++        __global const float4* restrict v4 = (__global const float4*)v;
++
++        const float4 uc = u4[q];
++        const float4 vc = v4[q];
++        const float4 uu = u4[q - qw];
++        const float4 vu = v4[q - qw];
++        const float4 ud = u4[q + qw];
++        const float4 vd = v4[q + qw];
++        // Halo neighbours: always in bounds because 1 <= y <= height-2.
++        const float ul = u[index - 1];
++        const float vl = v[index - 1];
++        const float ur = u[index + 4];
++        const float vr = v[index + 4];
++
++        const float4 u_left = (float4)(ul, uc.s0, uc.s1, uc.s2);
++        const float4 u_right = (float4)(uc.s1, uc.s2, uc.s3, ur);
++        const float4 v_left = (float4)(vl, vc.s0, vc.s1, vc.s2);
++        const float4 v_right = (float4)(vc.s1, vc.s2, vc.s3, vr);
++
++        const float4 lap_u = uu + ud + u_left + u_right - 4.0f * uc;
++        const float4 lap_v = vu + vd + v_left + v_right - 4.0f * vc;
++        const float4 reaction = uc * vc * vc;
++        const float4 un = uc + dt *
++            (diffusion_u * lap_u - reaction + feed * (1.0f - uc));
++        const float4 vn = vc + dt *
++            (diffusion_v * lap_v + reaction - (feed + kill) * vc);
++
++        if (x0 > 0 && x0 + 4 < width) {
++            ((__global float4*)u_next)[q] = un;
++            ((__global float4*)v_next)[q] = vn;
++        } else {
++            // Row-edge chunk: skip the boundary columns.
++            if (x0 > 0) {
++                u_next[index] = un.s0;
++                v_next[index] = vn.s0;
++            }
++            if (x0 + 1 < width - 1) {
++                u_next[index + 1] = un.s1;
++                v_next[index + 1] = vn.s1;
++            }
++            if (x0 + 2 < width - 1) {
++                u_next[index + 2] = un.s2;
++                v_next[index + 2] = vn.s2;
++            }
++            if (x0 + 3 < width - 1) {
++                u_next[index + 3] = un.s3;
++                v_next[index + 3] = vn.s3;
++            }
++        }
++        return;
++    }
++
++    // ---------------- generic path: 1 cell per work-item -------------------
++    const int x = gx;
++    if (x <= 0 || x >= width - 1) {
+         return;
+     }
+     const int index = y * width + x;
+@@ -33,11 +127,12 @@ __kernel void step_kernel(
+ 
+ #pragma OPENCL EXTENSION cl_khr_fp64 : enable
+ 
+-__kernel void step_kernel_f64(
+-    __global double* u_next,
+-    __global double* v_next,
+-    __global const double* u,
+-    __global const double* v,
++__kernel __attribute__((reqd_work_group_size(TILE_X, TILE_Y, 1)))
++void step_kernel_f64(
++    __global double* restrict u_next,
++    __global double* restrict v_next,
++    __global const double* restrict u,
++    __global const double* restrict v,
+     const int height,
+     const int width,
+     const double diffusion_u,
+@@ -52,12 +147,22 @@ __kernel void step_kernel_f64(
+         return;
+     }
+     const int index = y * width + x;
++    const int up = index - width;
++    const int down = index + width;
++
+     const double u_center = u[index];
+     const double v_center = v[index];
+-    const double lap_u =
+-        u[index - width] + u[index + width] + u[index - 1] + u[index + 1] - 4.0 * u_center;
+-    const double lap_v =
+-        v[index - width] + v[index + width] + v[index - 1] + v[index + 1] - 4.0 * v_center;
++    const double u_up = u[up];
++    const double v_up = v[up];
++    const double u_left = u[index - 1];
++    const double v_left = v[index - 1];
++    const double u_right = u[index + 1];
++    const double v_right = v[index + 1];
++    const double u_down = u[down];
++    const double v_down = v[down];
++
++    const double lap_u = u_up + u_down + u_left + u_right - 4.0 * u_center;
++    const double lap_v = v_up + v_down + v_left + v_right - 4.0 * v_center;
+     const double reaction = u_center * v_center * v_center;
+     u_next[index] = u_center + dt *
+         (diffusion_u * lap_u - reaction + feed * (1.0 - u_center));

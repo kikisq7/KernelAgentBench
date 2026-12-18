@@ -1,0 +1,234 @@
+diff --git a/python/gray_scott/gpu/candidate.py b/python/gray_scott/gpu/candidate.py
+index 0ca0edf..69ce0c1 100644
+--- a/python/gray_scott/gpu/candidate.py
++++ b/python/gray_scott/gpu/candidate.py
+@@ -1,100 +1,177 @@
+ """Editable candidate. It starts identical to baseline.py, which is the scored
+ reference for both speed and correctness. Keep prepare_candidate, run_candidate,
+ and candidate_fields.
++
++Optimizations relative to the two-pass notebook baseline:
++
++1. One fused kernel per timestep with ping-pong buffers. Each launch reads the
++   step-n fields (U, V) and writes the step-(n+1) fields into a second pair of
++   buffers, so no DU/DV round trip through memory: ~32 B/cell/step of DRAM
++   traffic instead of ~80 B/cell/step, and one launch per step instead of two.
++   Every step-(n+1) value still depends only on step-n values (Jacobi update,
++   same five-point Laplacian, same reaction terms). The ghost ring is copied
++   unchanged from input to output buffer on every step.
++2. Wider, coalesced tiles (BLOCK_Y x BLOCK_X = 16 x 64 float64) instead of
++   16 x 16, giving 512-byte contiguous row segments per warp.
++3. The host timestep loop replays a CUDA graph of K captured steps (captured
++   inside run_candidate, then cached on the state) instead of issuing one
++   Python-level Triton launch per step. This removes host launch overhead,
++   which dominates for grids that are L2-resident (1024x1024).
+ """
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++import math
++from dataclasses import dataclass, field
+ 
+ import numpy as np
+ import torch
+ import triton
+ import triton.language as tl
+ 
+-BLOCK = 16
+-
++BLOCK_X = 64
++BLOCK_Y = 16
++NUM_WARPS = 8
++MAX_GRAPH_STEPS = 128
+ 
+-@triton.jit
+-def laplacian(A, x, y, dx, nx, mask):
+-    center = tl.load(A + x + nx * y, mask=mask)
+-    DAx = (tl.load(A + (x - 1) + nx * y, mask=mask) - (2 * center)
+-           + tl.load(A + (x + 1) + nx * y, mask=mask)) / dx
+-    DAy = (tl.load(A + x + nx * (y - 1), mask=mask) - (2 * center)
+-           + tl.load(A + x + nx * (y + 1), mask=mask)) / dx
+-    return DAx + DAy
++_GRAPHS_ENABLED = True
+ 
+ 
+ # P holds [D_u, D_v, F, k, dt, dx] as float64: Triton passes Python floats as fp32.
+ @triton.jit
+-def calculate_gs_triton(DU, DV, U, V, P, nx, ny, BLOCK: tl.constexpr):
+-    x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[None, :]
+-    y = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[:, None]
++def gs_step_kernel(U_in, V_in, U_out, V_out, P, nx, ny,
++                   BLOCK_X: tl.constexpr, BLOCK_Y: tl.constexpr):
++    x = tl.program_id(0) * BLOCK_X + tl.arange(0, BLOCK_X)[None, :]
++    y = tl.program_id(1) * BLOCK_Y + tl.arange(0, BLOCK_Y)[:, None]
++
+     D_u = tl.load(P + 0)
+     D_v = tl.load(P + 1)
+     F = tl.load(P + 2)
+     k = tl.load(P + 3)
++    dt = tl.load(P + 4)
+     dx = tl.load(P + 5)
++    inv_dx = 1.0 / dx
+ 
+-    # Skip ghost cells on the boundaries
+-    mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1)
++    inb = (x < nx) & (y < ny)
++    # Ghost cells on the boundary are carried over unchanged.
++    interior = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1)
+     i = x + nx * y
+ 
+-    # Compute diffusion
+-    DeltaU = laplacian(U, x, y, dx, nx, mask)
+-    DeltaV = laplacian(V, x, y, dx, nx, mask)
+-
+-    # Update concentration fields
+-    u = tl.load(U + i, mask=mask)
+-    v = tl.load(V + i, mask=mask)
+-    UVV = u * (v * v)
+-    tl.store(DU + i, D_u * DeltaU - UVV + F * (1 - u), mask=mask)
+-    tl.store(DV + i, D_v * DeltaV + UVV - (F + k) * v, mask=mask)
++    u = tl.load(U_in + i, mask=inb, other=0.0)
++    v = tl.load(V_in + i, mask=inb, other=0.0)
+ 
++    u_l = tl.load(U_in + (i - 1), mask=interior, other=0.0)
++    u_r = tl.load(U_in + (i + 1), mask=interior, other=0.0)
++    u_d = tl.load(U_in + (i - nx), mask=interior, other=0.0)
++    u_u = tl.load(U_in + (i + nx), mask=interior, other=0.0)
++    v_l = tl.load(V_in + (i - 1), mask=interior, other=0.0)
++    v_r = tl.load(V_in + (i + 1), mask=interior, other=0.0)
++    v_d = tl.load(V_in + (i - nx), mask=interior, other=0.0)
++    v_u = tl.load(V_in + (i + nx), mask=interior, other=0.0)
+ 
+-@triton.jit
+-def update_gs_triton(U, V, DU, DV, P, nx, ny, BLOCK: tl.constexpr):
+-    x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[None, :]
+-    y = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[:, None]
+-    dt = tl.load(P + 4)
++    # Same five-point Laplacian as the baseline (divided by dx, as in the notebook).
++    DeltaU = ((u_l - 2 * u) + u_r) * inv_dx + ((u_d - 2 * u) + u_u) * inv_dx
++    DeltaV = ((v_l - 2 * v) + v_r) * inv_dx + ((v_d - 2 * v) + v_u) * inv_dx
+ 
+-    # Skip ghost cells on the boundaries
+-    mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1)
+-    i = x + nx * y
++    UVV = u * (v * v)
++    du = D_u * DeltaU - UVV + F * (1 - u)
++    dv = D_v * DeltaV + UVV - (F + k) * v
+ 
+-    # Update concentration fields
+-    tl.store(U + i, tl.load(U + i, mask=mask) + tl.load(DU + i, mask=mask) * dt, mask=mask)
+-    tl.store(V + i, tl.load(V + i, mask=mask) + tl.load(DV + i, mask=mask) * dt, mask=mask)
++    u_new = tl.where(interior, u + du * dt, u)
++    v_new = tl.where(interior, v + dv * dt, v)
++    tl.store(U_out + i, u_new, mask=inb)
++    tl.store(V_out + i, v_new, mask=inb)
+ 
+ 
+ @dataclass
+ class CandidateState:
+     U: torch.Tensor
+     V: torch.Tensor
+-    DU: torch.Tensor
+-    DV: torch.Tensor
++    U2: torch.Tensor
++    V2: torch.Tensor
++    P: torch.Tensor
++    cur: int = 0  # 0: current fields in (U, V); 1: in (U2, V2)
++    graphs: dict = field(default_factory=dict)
++
++    def buffers(self, parity: int):
++        if parity == 0:
++            return self.U, self.V, self.U2, self.V2
++        return self.U2, self.V2, self.U, self.V
+ 
+ 
+ def prepare_candidate(U: np.ndarray, V: np.ndarray) -> CandidateState:
+     # Transfer to the GPU
+-    U_gpu = torch.from_numpy(np.ascontiguousarray(U)).to("cuda")
+-    V_gpu = torch.from_numpy(np.ascontiguousarray(V)).to("cuda")
+-    return CandidateState(U_gpu, V_gpu, torch.empty_like(U_gpu), torch.empty_like(V_gpu))
++    U_gpu = torch.from_numpy(np.ascontiguousarray(U, dtype=np.float64)).to("cuda")
++    V_gpu = torch.from_numpy(np.ascontiguousarray(V, dtype=np.float64)).to("cuda")
++    P = torch.zeros(6, dtype=torch.float64, device="cuda")
++    return CandidateState(U_gpu, V_gpu, torch.empty_like(U_gpu), torch.empty_like(V_gpu), P)
++
++
++def _launch_step(state: CandidateState, parity: int, nx: int, ny: int, grid) -> None:
++    U_in, V_in, U_out, V_out = state.buffers(parity)
++    gs_step_kernel[grid](
++        U_in, V_in, U_out, V_out, state.P, nx, ny,
++        BLOCK_X=BLOCK_X, BLOCK_Y=BLOCK_Y, num_warps=NUM_WARPS,
++    )
++
++
++def _capture_graph(state: CandidateState, parity: int, k_steps: int, nx: int, ny: int, grid):
++    """Capture k_steps (even) ping-pong steps starting from `parity`; ends at the same parity."""
++    graph = torch.cuda.CUDAGraph()
++    main = torch.cuda.current_stream()
++    side = torch.cuda.Stream()
++    side.wait_stream(main)
++    with torch.cuda.stream(side):
++        graph.capture_begin()
++        try:
++            p = parity
++            for _ in range(k_steps):
++                _launch_step(state, p, nx, ny, grid)
++                p ^= 1
++        finally:
++            graph.capture_end()
++    main.wait_stream(side)
++    return graph
+ 
+ 
+ def run_candidate(state: CandidateState, p, steps: int) -> CandidateState:
++    global _GRAPHS_ENABLED
+     ny, nx = state.U.shape
+-    P = torch.tensor([p.D_u, p.D_v, p.F, p.k, p.dt, p.dx], dtype=torch.float64, device="cuda")
+-    grid = (triton.cdiv(nx, BLOCK), triton.cdiv(ny, BLOCK))
+-    for _ in range(steps):
+-        calculate_gs_triton[grid](
+-            state.DU, state.DV, state.U, state.V, P, nx, ny, BLOCK=BLOCK, num_warps=8
+-        )
+-        update_gs_triton[grid](
+-            state.U, state.V, state.DU, state.DV, P, nx, ny, BLOCK=BLOCK, num_warps=8
+-        )
++    params = torch.tensor([p.D_u, p.D_v, p.F, p.k, p.dt, p.dx], dtype=torch.float64)
++    state.P.copy_(params)
++    grid = (triton.cdiv(nx, BLOCK_X), triton.cdiv(ny, BLOCK_Y))
++
++    remaining = steps
++    if _GRAPHS_ENABLED and remaining >= 8:
++        # One direct launch first so the kernel is compiled/loaded before capture.
++        _launch_step(state, state.cur, nx, ny, grid)
++        state.cur ^= 1
++        remaining -= 1
++        # Graph length ~sqrt(remaining), even so a replay preserves buffer parity.
++        k_steps = max(2, 2 * round(math.sqrt(remaining) / 2))
++        k_steps = min(k_steps, MAX_GRAPH_STEPS)
++        replays = remaining // k_steps
++        if replays > 0:
++            key = (state.cur, k_steps)
++            graph = state.graphs.get(key)
++            if graph is None:
++                try:
++                    graph = _capture_graph(state, state.cur, k_steps, nx, ny, grid)
++                    state.graphs[key] = graph
++                except Exception:
++                    _GRAPHS_ENABLED = False
++                    graph = None
++            if graph is not None:
++                for _ in range(replays):
++                    graph.replay()
++                remaining -= replays * k_steps
++
++    for _ in range(remaining):
++        _launch_step(state, state.cur, nx, ny, grid)
++        state.cur ^= 1
+     return state
+ 
+ 
+ def candidate_fields(state: CandidateState) -> tuple[np.ndarray, np.ndarray]:
+-    return state.U.cpu().numpy(), state.V.cpu().numpy()
++    U, V = (state.U, state.V) if state.cur == 0 else (state.U2, state.V2)
++    return U.cpu().numpy(), V.cpu().numpy()

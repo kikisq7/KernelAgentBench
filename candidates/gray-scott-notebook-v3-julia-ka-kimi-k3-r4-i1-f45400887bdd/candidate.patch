@@ -1,0 +1,142 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index 7ae570d..df26d61 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -1,53 +1,69 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized candidate. Same Gray-Scott update rule, five-point Laplacian, fixed
++# ghost cells, and timestep semantics as the baseline; only the execution
++# strategy changes:
++#
++# 1. The two passes (calculate DU/DV, then update U/V) are fused into one
++#    kernel per step. The increments live in registers instead of global DU/DV
++#    arrays, removing two full grid round-trips per step.
++# 2. Double buffering: the kernel reads the step-n fields from (U, V) and
++#    writes step-(n+1) into (U_next, V_next); the buffer pairs are then
++#    swapped. No thread ever reads an array another thread writes, so the
++#    stencil stays race-free without a second launch or any synchronization.
++#    Both buffer pairs are seeded with the same fixed ghost ring and ghost
++#    cells are never written.
++# 3. 1/dx is folded into D_u/dx and D_v/dx and (F + k) is precomputed on the
++#    host. For the harness parameters (dx == 1.0) these are exact identities,
++#    and the kernel keeps the baseline's floating-point association order, so
++#    results stay bit-identical to the baseline.
+ 
+ using KernelAbstractions
+ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
+-end
+-
+-@kernel function calculate_gs_ka!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
++@kernel function gray_scott_step_ka!(U_next, V_next, U, V, Du_dx, Dv_dx, F, Fk, dt, nx, ny)
+     x, y = @index(Global, NTuple)
+ 
+     # Skip ghost cells on the boundaries
+     if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
++        @inbounds begin
++            # All step-n stencil values are loaded before any store.
++            uc = U[x, y]
++            ul = U[x-1, y]
++            ur = U[x+1, y]
++            ud = U[x, y-1]
++            uu = U[x, y+1]
++            vc = V[x, y]
++            vl = V[x-1, y]
++            vr = V[x+1, y]
++            vd = V[x, y-1]
++            vu = V[x, y+1]
+ 
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
+-    end
+-end
++            # Diffusion: five-point Laplacian, 1/dx folded into Du_dx/Dv_dx.
++            # Same association as the baseline's (DAx + DAy) with dx == 1.
++            ΔU = (ul - 2 * uc + ur) + (ud - 2 * uc + uu)
++            ΔV = (vl - 2 * vc + vr) + (vd - 2 * vc + vu)
+ 
+-@kernel function update_gs_ka!(U, V, DU, DV, dt, nx, ny)
+-    x, y = @index(Global, NTuple)
++            # Reaction, identical expression trees to the baseline.
++            UVV = uc * (vc * vc)
++            du = Du_dx * ΔU - UVV + F * (1 - uc)
++            dv = Dv_dx * ΔV + UVV - Fk * vc
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++            # Update (dt multiply then add, as in the baseline's second pass).
++            U_next[x, y] = uc + du * dt
++            V_next[x, y] = vc + dv * dt
++        end
+     end
+ end
+ 
+-struct CandidateState{B,A}
++mutable struct CandidateState{B,A}
+     backend::B
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    U_next::A
++    V_next::A
+ end
+ 
+ function prepare_candidate(
+@@ -58,22 +74,29 @@ function prepare_candidate(
+     # Transfer to the GPU
+     U_gpu = to_device(backend, U)
+     V_gpu = to_device(backend, V)
+-    DU = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    DV = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    return CandidateState(backend, U_gpu, V_gpu, DU, DV)
++    # Second buffer pair, seeded with the same fixed ghost ring.
++    U_next = to_device(backend, U)
++    V_next = to_device(backend, V)
++    return CandidateState(backend, U_gpu, V_gpu, U_next, V_next)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    # Compile KA kernels
+-    calculate! = calculate_gs_ka!(state.backend, (16, 16))
+-    update! = update_gs_ka!(state.backend, (16, 16))
++    # Compile KA kernel
++    step! = gray_scott_step_ka!(state.backend, (16, 16))
++    # Host-side constant folding (exact for dx == 1.0).
++    Du_dx = p.D_u / p.dx
++    Dv_dx = p.D_v / p.dx
++    Fk = p.F + p.k
+     for _ in 1:steps
+-        calculate!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny;
++        step!(
++            state.U_next, state.V_next, state.U, state.V,
++            Du_dx, Dv_dx, p.F, Fk, p.dt, nx, ny;
+             ndrange=(nx, ny),
+         )
+-        update!(state.U, state.V, state.DU, state.DV, p.dt, nx, ny; ndrange=(nx, ny))
++        # Swap source and destination buffers.
++        state.U, state.U_next = state.U_next, state.U
++        state.V, state.V_next = state.V_next, state.V
+     end
+     KernelAbstractions.synchronize(state.backend)
+     return state

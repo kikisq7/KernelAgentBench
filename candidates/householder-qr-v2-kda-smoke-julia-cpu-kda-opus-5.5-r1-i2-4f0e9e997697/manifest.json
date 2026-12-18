@@ -1,0 +1,80 @@
+{
+  "baseline_commit": "d2aaafb2fcee05a3a3b052b78582c43e33683c97",
+  "candidate_id": "householder-qr-v2-kda-smoke-julia-cpu-kda-opus-5.5-r1-i2-4f0e9e997697",
+  "created_at": "2026-12-18T02:42:38.448975Z",
+  "evaluation": {
+    "atol": 1e-10,
+    "correctness_dtypes": [
+      "Float32",
+      "Float64"
+    ],
+    "correctness_shapes": [
+      [
+        1,
+        1
+      ],
+      [
+        1,
+        4
+      ],
+      [
+        4,
+        1
+      ],
+      [
+        3,
+        5
+      ],
+      [
+        5,
+        3
+      ],
+      [
+        8,
+        8
+      ],
+      [
+        17,
+        13
+      ]
+    ],
+    "correctness_steps": [
+      1
+    ],
+    "cpu_threads": 4,
+    "dtype": "Float64",
+    "float64_atol": 1e-10,
+    "float64_rtol": 1e-08,
+    "max_regression_fraction": 0.03,
+    "min_relative_improvement": 0.05,
+    "performance_shapes": [
+      [
+        256,
+        256
+      ],
+      [
+        512,
+        512
+      ],
+      [
+        1024,
+        1024
+      ]
+    ],
+    "repetitions": 3,
+    "rtol": 1e-08,
+    "steps": 1,
+    "warmups": 1
+  },
+  "iteration": 2,
+  "kernel_family": "householder_qr",
+  "language": "julia-cpu",
+  "parent_candidate_id": "householder-qr-v2-kda-smoke-julia-cpu-kda-opus-5.5-r1-i1-66eddaa53f1f",
+  "patch_file": "candidate.patch",
+  "patch_sha256": "4f0e9e9976978573f6caec48227d091146d752c5962f08024ae313f71cab1b8a",
+  "prompt_sha256": "f36798efbd79e10e5b5f8d486cef8cc11ed7ca536c2f1f066d262e274d7ca57b",
+  "schema_version": "3.0",
+  "study_hash": "50f467246eb82dadd3f262c7496093eb9fd7e50e3a2b7016c8ab163de6db1fe5",
+  "task_version": "householder-qr-v2",
+  "trial_id": "householder-qr-v2-kda-smoke-julia-cpu-kda-opus-5.5-r1"
+}

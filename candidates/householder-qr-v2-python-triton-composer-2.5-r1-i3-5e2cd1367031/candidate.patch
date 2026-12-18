@@ -1,0 +1,192 @@
+diff --git a/qr/optimized/python/gpu/candidate.py b/qr/optimized/python/gpu/candidate.py
+index 58a813b..bb7bece 100644
+--- a/qr/optimized/python/gpu/candidate.py
++++ b/qr/optimized/python/gpu/candidate.py
+@@ -26,30 +26,119 @@ import torch
+ import triton
+ import triton.language as tl
+ 
+-BLOCK = 64
++# cuBLAS GEMV on large panels; fused Triton step elsewhere (avoids torch + launch tax on 256²).
++_CUBLAS_PANEL_ELEMS = 192 * 1024
+ 
++_AUTOTUNE_CONFIGS = [
++    triton.Config({"BLOCK_J": 64, "BLOCK_I": 16}, num_warps=4),
++    triton.Config({"BLOCK_J": 128, "BLOCK_I": 32}, num_warps=4),
++    triton.Config({"BLOCK_J": 128, "BLOCK_I": 32}, num_warps=8),
++    triton.Config({"BLOCK_J": 256, "BLOCK_I": 32}, num_warps=8),
++]
+ 
++
++def _torch_dtype(np_dtype) -> torch.dtype:
++    return torch.float32 if np_dtype == np.float32 else torch.float64
++
++
++@triton.autotune(configs=_AUTOTUNE_CONFIGS, key=["length", "width"])
+ @triton.jit
+-def apply_householder(B, v, ld, ncols, k, length, BLOCK: tl.constexpr):
+-    j = k + tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)       # one lane per active column
+-    mask = j < ncols
+-    d = tl.zeros([BLOCK], dtype=B.dtype.element_ty)
+-    for i in range(0, length):
+-        d += tl.load(v + i) * tl.load(B + (k + i) * ld + j, mask=mask, other=0.0)
+-    for i in range(0, length):
+-        cell = B + (k + i) * ld + j
+-        tl.store(cell, tl.load(cell, mask=mask, other=0.0) - 2 * d * tl.load(v + i), mask=mask)
+-
+-
+-def reflector(column: torch.Tensor) -> torch.Tensor:
+-    """Unit reflector for the active column; all zeros when the column is zero."""
+-    s = torch.linalg.vector_norm(column)
++def householder_fused(B, v, ld, ncol, k, length, width, BLOCK_J: tl.constexpr, BLOCK_I: tl.constexpr):
++    bid = tl.program_id(0)
++    elem = B.dtype.element_ty
++    one = tl.full([], 1.0, dtype=elem)
++    zero = tl.full([], 0.0, dtype=elem)
++
++    if bid == 0:
++        sumsq = zero
++        for i0 in range(0, length, BLOCK_I):
++            i = i0 + tl.arange(0, BLOCK_I)
++            mask_i = i < length
++            x = tl.load(B + (k + i) * ld + k, mask=mask_i, other=0.0)
++            tl.store(v + i, x, mask=mask_i)
++            sumsq += tl.sum(x * x, axis=0)
++        s = tl.sqrt(sumsq)
++        nonzero = s > zero
++        denom = tl.where(nonzero, s, one)
++        sumsq2 = zero
++        for i0 in range(0, length, BLOCK_I):
++            i = i0 + tl.arange(0, BLOCK_I)
++            mask_i = i < length
++            x = tl.load(v + i, mask=mask_i, other=0.0) / denom
++            is0 = i == 0
++            x = tl.where(is0, x + tl.where(x >= zero, one, -one), x)
++            tl.store(v + i, x, mask=mask_i)
++            sumsq2 += tl.sum(x * x, axis=0)
++        s2 = tl.sqrt(sumsq2)
++        denom2 = tl.where(nonzero, s2, one)
++        for i0 in range(0, length, BLOCK_I):
++            i = i0 + tl.arange(0, BLOCK_I)
++            mask_i = i < length
++            x = tl.load(v + i, mask=mask_i, other=0.0) / denom2
++            x = tl.where(nonzero, x, zero)
++            tl.store(v + i, x, mask=mask_i)
++
++    tl.debug_barrier()
++
++    j = k + bid * BLOCK_J + tl.arange(0, BLOCK_J)
++    mask_j = j < ncol
++    d = tl.zeros([BLOCK_J], dtype=elem)
++    for i0 in range(0, length, BLOCK_I):
++        i = i0 + tl.arange(0, BLOCK_I)
++        mask_i = i < length
++        vi = tl.load(v + i, mask=mask_i, other=0.0)
++        row = k + i
++        bvals = tl.load(
++            B + row[:, None] * ld + j[None, :],
++            mask=mask_i[:, None] & mask_j[None, :],
++            other=0.0,
++        )
++        d += tl.sum(vi[:, None] * bvals, axis=0)
++
++    two_d = 2.0 * d
++    for i0 in range(0, length, BLOCK_I):
++        i = i0 + tl.arange(0, BLOCK_I)
++        mask_i = i < length
++        vi = tl.load(v + i, mask=mask_i, other=0.0)
++        row = k + i
++        cell = B + row[:, None] * ld + j[None, :]
++        cur = tl.load(cell, mask=mask_i[:, None] & mask_j[None, :], other=0.0)
++        tl.store(cell, cur - two_d[None, :] * vi[:, None], mask=mask_i[:, None] & mask_j[None, :])
++
++
++def build_reflector(v: torch.Tensor, column: torch.Tensor) -> None:
++    """Match baseline ``reflector``; writes into preallocated ``v``."""
++    v.copy_(column)
++    s = torch.linalg.vector_norm(v)
+     nonzero = s > 0
+     one = torch.ones_like(s)
+-    v = column / torch.where(nonzero, s, one)
+-    v[0] += torch.copysign(one, v[0])               # avoid cancellation
+-    v = v / torch.linalg.vector_norm(v)
+-    return torch.where(nonzero, v, torch.zeros_like(v))
++    v.div_(torch.where(nonzero, s, one))
++    v[0].add_(torch.copysign(one, v[0]))
++    s2 = torch.linalg.vector_norm(v)
++    v.div_(torch.where(nonzero, s2, one))
++    v.copy_(torch.where(nonzero, v, torch.zeros_like(v)))
++
++
++def _apply_rank1_cublas(
++    B: torch.Tensor, v: torch.Tensor, work: torch.Tensor, k: int, length: int, ld: int
++) -> None:
++    if length == 0:
++        return
++    width = ld - k
++    block = B[k : k + length, k:ld]
++    vec = v[:length]
++    d = work[:width]
++    torch.addmv(d, block.T, vec, beta=0, alpha=1)
++    block.addr_(vec, d, alpha=-2)
++
++
++def _launch_fused(B: torch.Tensor, v: torch.Tensor, k: int, length: int, ld: int) -> None:
++    width = ld - k
++
++    def grid(meta: dict) -> tuple[int, ...]:
++        return (triton.cdiv(width, meta["BLOCK_J"]),)
++
++    householder_fused[grid](B, v, ld, ld, k, length, width)
+ 
+ 
+ @dataclass
+@@ -57,6 +146,8 @@ class CandidateState:
+     m: int
+     n: int
+     B: torch.Tensor
++    v: torch.Tensor
++    work: torch.Tensor
+ 
+ 
+ def prepare_candidate(A: np.ndarray) -> CandidateState:
+@@ -64,17 +155,27 @@ def prepare_candidate(A: np.ndarray) -> CandidateState:
+     m, n = A.shape
+     augmented = np.concatenate([np.ascontiguousarray(A, dtype=dtype), np.eye(m, dtype=dtype)], axis=1)
+     B = torch.from_numpy(np.ascontiguousarray(augmented)).to("cuda")
++    torch_dtype = _torch_dtype(dtype)
++    v = torch.empty(m, dtype=torch_dtype, device="cuda")
++    work = torch.empty(n + m, dtype=torch_dtype, device="cuda")
+     torch.cuda.synchronize()
+-    return CandidateState(m, n, B)
++    return CandidateState(m, n, B, v, work)
+ 
+ 
+ def run_candidate(state: CandidateState) -> CandidateState:
+     B = state.B
++    vbuf = state.v
+     ld = B.shape[1]
+-    for k in range(min(state.m, state.n)):
+-        v = reflector(B[k:, k].clone())             # independent copy on the GPU
+-        grid = (triton.cdiv(ld - k, BLOCK),)
+-        apply_householder[grid](B, v, ld, ld, k, state.m - k, BLOCK=BLOCK, num_warps=2)
++    limit = min(state.m, state.n)
++    with torch.inference_mode():
++        for k in range(limit):
++            length = state.m - k
++            width = ld - k
++            if length * width >= _CUBLAS_PANEL_ELEMS:
++                build_reflector(vbuf[:length], B[k : k + length, k])
++                _apply_rank1_cublas(B, vbuf, state.work, k, length, ld)
++            else:
++                _launch_fused(B, vbuf, k, length, ld)
+     torch.cuda.synchronize()
+     return state
+ 
+@@ -82,4 +183,4 @@ def run_candidate(state: CandidateState) -> CandidateState:
+ def candidate_factors(state: CandidateState) -> tuple[np.ndarray, np.ndarray]:
+     result = state.B.detach().cpu().numpy()
+     n = state.n
+-    return np.ascontiguousarray(result[:, n:].T), np.triu(result[:, :n])
++    return np.ascontiguousarray(result[:, n:].T), np.triu(result[:, :n])
+\ No newline at end of file

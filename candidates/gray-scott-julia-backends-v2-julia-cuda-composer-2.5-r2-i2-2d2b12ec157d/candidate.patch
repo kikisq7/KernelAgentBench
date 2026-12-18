@@ -1,0 +1,88 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index d04d218..121b4f5 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -4,8 +4,11 @@ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# This file is the only source file coding agents may edit for the CUDA.jl backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
++const TILE = 32
++const SHY = TILE + 2
++const SHX = TILE + 2
++const SH_SIZE = SHY * SHX
++
+ mutable struct CandidateState{A}
+     u::A
+     v::A
+@@ -19,19 +22,47 @@ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<
+ end
+ 
+ function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
+-    y = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    x = (blockIdx().y - 1) * blockDim().y + threadIdx().y
++    T = eltype(u)
++    sh_u = CuStaticSharedArray(T, (SHY, SHX))
++    sh_v = CuStaticSharedArray(T, (SHY, SHX))
++
++    ty = threadIdx().x
++    tx = threadIdx().y
++    by = 2 + (blockIdx().x - 1) * TILE
++    bx = 2 + (blockIdx().y - 1) * TILE
+     height, width = size(u)
+-    if 1 < y < height && 1 < x < width
+-        u_center = u[y, x]
+-        v_center = v[y, x]
+-        lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                4 * u_center
+-        lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                4 * v_center
++
++    linear_tid = (ty - 1) + (tx - 1) * TILE
++    nthreads = TILE * TILE
++    for idx in (linear_tid + 1):nthreads:SH_SIZE
++        si = (idx - 1) % SHY + 1
++        sj = (idx - 1) ÷ SHY + 1
++        gy = by + si - 2
++        gx = bx + sj - 2
++        if 1 <= gy <= height && 1 <= gx <= width
++            sh_u[si, sj] = u[gy, gx]
++            sh_v[si, sj] = v[gy, gx]
++        else
++            sh_u[si, sj] = zero(T)
++            sh_v[si, sj] = zero(T)
++        end
++    end
++    CUDA.sync_threads()
++
++    y = by + ty - 1
++    x = bx + tx - 1
++    if 2 <= y <= height - 1 && 2 <= x <= width - 1
++        u_center = sh_u[ty + 1, tx + 1]
++        v_center = sh_v[ty + 1, tx + 1]
++        lap_u = sh_u[ty, tx + 1] + sh_u[ty + 2, tx + 1] +
++                sh_u[ty + 1, tx] + sh_u[ty + 1, tx + 2] -
++                T(4) * u_center
++        lap_v = sh_v[ty, tx + 1] + sh_v[ty + 2, tx + 1] +
++                sh_v[ty + 1, tx] + sh_v[ty + 1, tx + 2] -
++                T(4) * v_center
+         reaction = u_center * v_center * v_center
+         u_next[y, x] = u_center +
+-                       dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
++                       dt * (diffusion_u * lap_u - reaction + feed * (one(T) - u_center))
+         v_next[y, x] = v_center +
+                        dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
+     end
+@@ -39,8 +70,9 @@ function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed,
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    threads = (16, 16)
+-    blocks = cld.(size(state.u), threads)
++    height, width = size(state.u)
++    threads = (TILE, TILE)
++    blocks = (cld(height - 2, TILE), cld(width - 2, TILE))
+     for _ in 1:steps
+         @cuda threads=threads blocks=blocks candidate_kernel!(
+             state.u_next,

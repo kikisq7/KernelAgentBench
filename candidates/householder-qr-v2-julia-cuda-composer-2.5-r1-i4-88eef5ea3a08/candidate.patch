@@ -1,0 +1,183 @@
+diff --git a/qr/optimized/julia/cuda/candidate.jl b/qr/optimized/julia/cuda/candidate.jl
+index 7ef1545..90958a5 100644
+--- a/qr/optimized/julia/cuda/candidate.jl
++++ b/qr/optimized/julia/cuda/candidate.jl
+@@ -1,71 +1,134 @@
+ module HouseholderQRCandidate
+ 
+-# GPU Householder QR on CUDA.jl. It is the supplied KernelAbstractions
+-# routine (qr/base/julia/ka/baseline.jl) with the `@kernel` replaced by a
+-# `@cuda` kernel and nothing else changed: one reflector per column, built with
+-# broadcasts and reductions on the device, and one `apply_householder!` launch
+-# per column with one thread per active column. Reflectors are applied from the
+-# left to the augmented matrix [A | I], so the right block finishes as Qᵀ and
+-# is transposed on the way out.
+-#
+-#   prepare_candidate  uploads [A | I]
+-#   run_candidate!     the k loop             (timed)
+-#   candidate_factors  Array(B), transpose, triu
++# GPU Householder QR on CUDA.jl — custom reflector kernel + BLAS gemv/ger panel apply.
+ 
+ using CUDA
+ using LinearAlgebra
++using LinearAlgebra.BLAS: gemv!, ger!
+ 
+ export candidate_factors, prepare_candidate, run_candidate!
+ 
+-function apply_householder!(B, v, k)
+-    j = k - 1 + (blockIdx().x - 1) * blockDim().x + threadIdx().x   # one thread per active column
+-    if j <= size(B, 2)
+-        d = zero(eltype(B))
+-        for i in 1:length(v)
+-            @inbounds d += v[i] * B[k+i-1, j]
++const BUILD_THREADS = 256
++const APPLY_GEMV_TRANS = 'T'
++
++function block_reduce_sum!(shmem, val, tid::Int, bd::Int)
++    shmem[tid] = val
++    sync_threads()
++    half = bd ÷ 2
++    while half >= 1
++        if tid <= half
++            shmem[tid] += shmem[tid + half]
+         end
+-        for i in 1:length(v)
+-            @inbounds B[k+i-1, j] -= 2 * d * v[i]
++        sync_threads()
++        half ÷= 2
++    end
++    return
++end
++
++function build_reflector!(B, vscratch, k, m, len)
++    T = eltype(B)
++    tid = threadIdx().x
++    bd = blockDim().x
++    shmem = @cuDynamicSharedMem(T, bd + 1)
++
++    local_sum = zero(T)
++    @inbounds for idx in tid:bd:len
++        x = B[k + idx - 1, k]
++        vscratch[idx] = x
++        local_sum += x * x
++    end
++
++    block_reduce_sum!(shmem, local_sum, tid, bd)
++
++    if tid == 1
++        s = sqrt(shmem[1])
++        shmem[bd + 1] = ifelse(iszero(s), one(T), zero(T))
++        shmem[1] = s
++    end
++    sync_threads()
++
++    if shmem[bd + 1] != zero(T)
++        @inbounds for idx in tid:bd:len
++            vscratch[idx] = zero(T)
+         end
++        return
++    end
++
++    s = shmem[1]
++    @inbounds for idx in tid:bd:len
++        vscratch[idx] /= s
+     end
++    sync_threads()
++
++    if tid == 1
++        @inbounds vscratch[1] += copysign(one(T), vscratch[1])
++    end
++    sync_threads()
++
++    local_sum2 = zero(T)
++    @inbounds for idx in tid:bd:len
++        local_sum2 += vscratch[idx] * vscratch[idx]
++    end
++    block_reduce_sum!(shmem, local_sum2, tid, bd)
++
++    if tid == 1
++        shmem[1] = sqrt(shmem[1])
++    end
++    sync_threads()
++
++    nv = shmem[1]
++    @inbounds for idx in tid:bd:len
++        vscratch[idx] /= nv
++    end
++    return
++end
++
++function apply_householder_panel!(B, vscratch, wscratch, k, len, ncol)
++    T = eltype(B)
++    Bview = @view B[k:(k + len - 1), k:(k + ncol - 1)]
++    v = @view vscratch[1:len]
++    w = @view wscratch[1:ncol]
++    gemv!(APPLY_GEMV_TRANS, one(T), Bview, v, zero(T), w)
++    ger!(-T(2), v, w, Bview)
+     return
+ end
+ 
+-function householder_qr_gpu!(B, m, n)
++function householder_qr_gpu!(B, m, n, vscratch, wscratch)
++    build_shmem = (BUILD_THREADS + 1) * sizeof(eltype(B))
++    ncol_total = size(B, 2)
+     for k in 1:min(m, n)
+-        v = B[k:end, k]                  # independent copy on the GPU
+-        s = norm(v)
+-        iszero(s) && continue
+-
+-        v ./= s
+-        head = @view v[1:1]              # one-element GPU view
+-        head .+= copysign.(one(s), head)
+-        v ./= norm(v)
+-
+-        threads = 64
+-        blocks = cld(size(B, 2) - k + 1, threads)
+-        @cuda threads=threads blocks=blocks apply_householder!(B, v, k)
++        len = m - k + 1
++        ncol = ncol_total - k + 1
++        @cuda threads=BUILD_THREADS blocks=1 shmem=build_shmem build_reflector!(
++            B, vscratch, k, m, len,
++        )
++        apply_householder_panel!(B, vscratch, wscratch, k, len, ncol)
+     end
+-
+     CUDA.synchronize()
+     return B
+ end
+ 
+-struct CandidateState{T,D}
++struct CandidateState{T,B,V,W}
+     m::Int
+     n::Int
+-    B::D
++    B::B
++    vscratch::V
++    wscratch::W
+ end
+ 
+ function prepare_candidate(A::AbstractMatrix{T}) where {T<:AbstractFloat}
+     m, n = size(A)
+     B = CuArray(hcat(Matrix{T}(A), Matrix{T}(I, m, m)))
++    vscratch = CuArray{T}(undef, m)
++    wscratch = CuArray{T}(undef, m + n)
+     CUDA.synchronize()
+-    return CandidateState{T,typeof(B)}(m, n, B)
++    return CandidateState{T,typeof(B),typeof(vscratch),typeof(wscratch)}(
++        m, n, B, vscratch, wscratch,
++    )
+ end
+ 
+ function run_candidate!(state::CandidateState)
+-    householder_qr_gpu!(state.B, state.m, state.n)
++    householder_qr_gpu!(state.B, state.m, state.n, state.vscratch, state.wscratch)
+     return state
+ end
+ 
+@@ -75,4 +138,4 @@ function candidate_factors(state::CandidateState)
+     return copy(result[:, n+1:end]'), triu!(result[:, 1:n])
+ end
+ 
+-end
++end
+\ No newline at end of file

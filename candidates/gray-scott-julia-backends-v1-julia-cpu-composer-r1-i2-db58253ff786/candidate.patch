@@ -1,0 +1,72 @@
+diff --git a/kernels/gray_scott/cpu/candidate.jl b/kernels/gray_scott/cpu/candidate.jl
+index 8848be3..a9c322c 100644
+--- a/kernels/gray_scott/cpu/candidate.jl
++++ b/kernels/gray_scott/cpu/candidate.jl
+@@ -4,8 +4,6 @@ using Polyester
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# This file is the only source file coding agents may edit for the CPU backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
+ mutable struct CandidateState{A}
+     u::A
+     v::A
+@@ -17,29 +15,45 @@ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<
+     return CandidateState(copy(u), copy(v), copy(u), copy(v))
+ end
+ 
+-function step!(
++@inline function copy_boundaries!(dst_u, dst_v, src_u, src_v)
++    height, width = size(src_u)
++    @inbounds begin
++        copyto!(view(dst_u, 1, :), view(src_u, 1, :))
++        copyto!(view(dst_u, height, :), view(src_u, height, :))
++        copyto!(view(dst_v, 1, :), view(src_v, 1, :))
++        copyto!(view(dst_v, height, :), view(src_v, height, :))
++        copyto!(view(dst_u, 2:height - 1, 1), view(src_u, 2:height - 1, 1))
++        copyto!(view(dst_u, 2:height - 1, width), view(src_u, 2:height - 1, width))
++        copyto!(view(dst_v, 2:height - 1, 1), view(src_v, 2:height - 1, 1))
++        copyto!(view(dst_v, 2:height - 1, width), view(src_v, 2:height - 1, width))
++    end
++    return nothing
++end
++
++@inline function step!(
+     u_next::AbstractMatrix{T},
+     v_next::AbstractMatrix{T},
+     u::AbstractMatrix{T},
+     v::AbstractMatrix{T},
+     p,
+ ) where {T<:AbstractFloat}
+-    copyto!(u_next, u)
+-    copyto!(v_next, v)
++    copy_boundaries!(u_next, v_next, u, v)
+     height, width = size(u)
+-    @batch for x in 2:width-1
+-        for y in 2:height-1
++    dt = p.dt
++    dt_du = dt * p.diffusion_u
++    dt_dv = dt * p.diffusion_v
++    dt_feed = dt * p.feed
++    dt_kill_feed = dt * (p.feed + p.kill)
++    four = T(4)
++    @batch for x in 2:width - 1
++        @inbounds @simd for y in 2:height - 1
+             u_center = u[y, x]
+             v_center = v[y, x]
+-            lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                    T(4) * u_center
+-            lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                    T(4) * v_center
++            lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] - four * u_center
++            lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] - four * v_center
+             reaction = u_center * v_center * v_center
+-            u_next[y, x] = u_center +
+-                           p.dt * (p.diffusion_u * lap_u - reaction + p.feed * (one(T) - u_center))
+-            v_next[y, x] = v_center +
+-                           p.dt * (p.diffusion_v * lap_v + reaction - (p.feed + p.kill) * v_center)
++            u_next[y, x] = u_center + dt_du * lap_u - dt * reaction + dt_feed * (one(T) - u_center)
++            v_next[y, x] = v_center + dt_dv * lap_v + dt * reaction - dt_kill_feed * v_center
+         end
+     end
+     return nothing

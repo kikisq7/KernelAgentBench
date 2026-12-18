@@ -1,0 +1,243 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index 7ae570d..3286ada 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -1,53 +1,164 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized candidate. Same Gray-Scott update rule, five-point Laplacian, fixed
++# ghost cells, and timestep semantics as the baseline; only the execution
++# strategy changes:
++#
++# 1. The two passes (calculate DU/DV, then update U/V) are fused into one
++#    kernel per step. The increments live in registers instead of global DU/DV
++#    arrays, removing two full grid round-trips per step.
++# 2. Double buffering: every kernel reads the step-n fields from (U, V) and
++#    writes into (U_next, V_next); the buffer pairs are swapped on the host.
++#    No thread ever reads an array another thread writes, so the stencil stays
++#    race-free without any in-kernel synchronization. Both buffer pairs are
++#    seeded with the same fixed ghost ring and ghost cells are never written.
++# 3. Temporal blocking by recomputation: the main kernel advances TWO steps
++#    per launch. Each thread owns one cell, recomputes the step-(n+1) values
++#    of its four stencil neighbours (which neighbouring threads also compute
++#    for their own cells), and then takes its own second step. Global traffic
++#    per launch is still read-2-fields / write-2-fields, but it now covers two
++#    timesteps, halving bytes per step. Every value is produced by exactly the
++#    same expression tree as in the sequential loop, so step-(n+2) still
++#    depends only on step-n data and results match the baseline to a few ulp
++#    (the only reordering is explicit fma contraction, allowed by the gate).
++#    Ghost neighbours use their fixed step-n value, exactly as the sequential
++#    algorithm does by never updating the ring.
++# 4. 1/dx is folded into D_u/dx and D_v/dx and (F + k) is precomputed on the
++#    host. For the harness parameters (dx == 1.0) these are exact identities.
++#    Out-of-range taps of the widened (+-2) stencil are clamped in-bounds; the
++#    clamped values only feed neighbour recomputations that are discarded for
++#    ghost cells, so they never influence the result.
+ 
+ using KernelAbstractions
+ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
++# One Gray-Scott rhs evaluation (diffusion + reaction, before the dt update)
++# for a cell with centre value (uc, vc) and neighbours l/r/d/u, keeping the
++# baseline's association order; 2*uc is exact so the fma form of the Laplacian
++# is bit-identical, and the remaining fma contractions differ by <= 1 ulp.
++@inline function gs_du_dv(uc, ul, ur, ud, uu, vc, vl, vr, vd, vu, Du_dx, Dv_dx, F, Fk)
++    ΔU = (fma(-2, uc, ul) + ur) + (fma(-2, uc, ud) + uu)
++    ΔV = (fma(-2, vc, vl) + vr) + (fma(-2, vc, vd) + vu)
++    UVV = uc * (vc * vc)
++    du = fma(Du_dx, ΔU, -UVV) + fma(-F, uc, F)
++    dv = fma(-Fk, vc, fma(Dv_dx, ΔV, UVV))
++    return du, dv
+ end
+ 
+-@kernel function calculate_gs_ka!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
++@kernel function gray_scott_step_ka!(U_next, V_next, @Const(U), @Const(V), Du_dx, Dv_dx, F, Fk, dt, nx, ny)
+     x, y = @index(Global, NTuple)
+ 
+     # Skip ghost cells on the boundaries
+     if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
+-
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++        @inbounds begin
++            # All step-n stencil values are loaded before any store.
++            uc = U[x, y]
++            ul = U[x-1, y]
++            ur = U[x+1, y]
++            ud = U[x, y-1]
++            uu = U[x, y+1]
++            vc = V[x, y]
++            vl = V[x-1, y]
++            vr = V[x+1, y]
++            vd = V[x, y-1]
++            vu = V[x, y+1]
++
++            du, dv = gs_du_dv(uc, ul, ur, ud, uu, vc, vl, vr, vd, vu, Du_dx, Dv_dx, F, Fk)
++
++            # Update (dt multiply then add, as in the baseline's second pass).
++            U_next[x, y] = fma(du, dt, uc)
++            V_next[x, y] = fma(dv, dt, vc)
++        end
+     end
+ end
+ 
+-@kernel function update_gs_ka!(U, V, DU, DV, dt, nx, ny)
++# Advance two timesteps in one launch by recomputing the neighbours' first
++# step in registers. Reads (U, V) at step n and writes (U_next, V_next) at
++# step n+2. Traffic per launch is identical to the one-step kernel, so global
++# bytes per step are halved; the redundant recomputation is absorbed by the
++# large FP64 headroom of the GPU.
++@kernel function gray_scott_step2_ka!(U_next, V_next, @Const(U), @Const(V), Du_dx, Dv_dx, F, Fk, dt, nx, ny)
+     x, y = @index(Global, NTuple)
+ 
+     # Skip ghost cells on the boundaries
+     if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++        # The +-2 taps are only needed to evolve a *neighbour* that is itself
++        # interior; when the neighbour is a ghost cell those taps are unused.
++        # Clamp them in-bounds so the loads are always legal.
++        xl2 = clamp(x - 2, 1, nx)
++        xr2 = clamp(x + 2, 1, nx)
++        yd2 = clamp(y - 2, 1, ny)
++        yu2 = clamp(y + 2, 1, ny)
++        @inbounds begin
++            # Step-n values in the 13-cell diamond around (x, y), per field.
++            u0ll = U[xl2, y]
++            u0l = U[x-1, y]
++            u0c = U[x, y]
++            u0r = U[x+1, y]
++            u0rr = U[xr2, y]
++            u0ld = U[x-1, y-1]
++            u0d = U[x, y-1]
++            u0rd = U[x+1, y-1]
++            u0dd = U[x, yd2]
++            u0lu = U[x-1, y+1]
++            u0u = U[x, y+1]
++            u0ru = U[x+1, y+1]
++            u0uu = U[x, yu2]
++
++            v0ll = V[xl2, y]
++            v0l = V[x-1, y]
++            v0c = V[x, y]
++            v0r = V[x+1, y]
++            v0rr = V[xr2, y]
++            v0ld = V[x-1, y-1]
++            v0d = V[x, y-1]
++            v0rd = V[x+1, y-1]
++            v0dd = V[x, yd2]
++            v0lu = V[x-1, y+1]
++            v0u = V[x, y+1]
++            v0ru = V[x+1, y+1]
++            v0uu = V[x, yu2]
++
++            # Step-(n+1) at the centre (always an interior cell).
++            duc, dvc = gs_du_dv(u0c, u0l, u0r, u0d, u0u, v0c, v0l, v0r, v0d, v0u, Du_dx, Dv_dx, F, Fk)
++            u1c = fma(duc, dt, u0c)
++            v1c = fma(dvc, dt, v0c)
++
++            # Step-(n+1) at the four neighbours. A neighbour on the ghost ring
++            # never evolves in the sequential algorithm, so it keeps its fixed
++            # step-n value; the recomputed value is discarded in that case.
++            dul, dvl = gs_du_dv(u0l, u0ll, u0c, u0ld, u0lu, v0l, v0ll, v0c, v0ld, v0lu, Du_dx, Dv_dx, F, Fk)
++            u1l = x > 2 ? fma(dul, dt, u0l) : u0l
++            v1l = x > 2 ? fma(dvl, dt, v0l) : v0l
++
++            dur, dvr = gs_du_dv(u0r, u0c, u0rr, u0rd, u0ru, v0r, v0c, v0rr, v0rd, v0ru, Du_dx, Dv_dx, F, Fk)
++            u1r = x < nx - 1 ? fma(dur, dt, u0r) : u0r
++            v1r = x < nx - 1 ? fma(dvr, dt, v0r) : v0r
++
++            dud, dvd = gs_du_dv(u0d, u0ld, u0rd, u0dd, u0c, v0d, v0ld, v0rd, v0dd, v0c, Du_dx, Dv_dx, F, Fk)
++            u1d = y > 2 ? fma(dud, dt, u0d) : u0d
++            v1d = y > 2 ? fma(dvd, dt, v0d) : v0d
++
++            duu, dvu = gs_du_dv(u0u, u0lu, u0ru, u0c, u0uu, v0u, v0lu, v0ru, v0c, v0uu, Du_dx, Dv_dx, F, Fk)
++            u1u = y < ny - 1 ? fma(duu, dt, u0u) : u0u
++            v1u = y < ny - 1 ? fma(dvu, dt, v0u) : v0u
++
++            # Step-(n+2) at the centre, using only step-(n+1) values.
++            du2, dv2 = gs_du_dv(u1c, u1l, u1r, u1d, u1u, v1c, v1l, v1r, v1d, v1u, Du_dx, Dv_dx, F, Fk)
++            U_next[x, y] = fma(du2, dt, u1c)
++            V_next[x, y] = fma(dv2, dt, v1c)
++        end
+     end
+ end
+ 
+-struct CandidateState{B,A}
++mutable struct CandidateState{B,A}
+     backend::B
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    U_next::A
++    V_next::A
+ end
+ 
+ function prepare_candidate(
+@@ -58,22 +169,41 @@ function prepare_candidate(
+     # Transfer to the GPU
+     U_gpu = to_device(backend, U)
+     V_gpu = to_device(backend, V)
+-    DU = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    DV = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    return CandidateState(backend, U_gpu, V_gpu, DU, DV)
++    # Second buffer pair, seeded with the same fixed ghost ring.
++    U_next = to_device(backend, U)
++    V_next = to_device(backend, V)
++    return CandidateState(backend, U_gpu, V_gpu, U_next, V_next)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+     # Compile KA kernels
+-    calculate! = calculate_gs_ka!(state.backend, (16, 16))
+-    update! = update_gs_ka!(state.backend, (16, 16))
+-    for _ in 1:steps
+-        calculate!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny;
++    step! = gray_scott_step_ka!(state.backend, (16, 16))
++    step2! = gray_scott_step2_ka!(state.backend, (16, 16))
++    # Host-side constant folding (exact for dx == 1.0).
++    Du_dx = p.D_u / p.dx
++    Dv_dx = p.D_v / p.dx
++    Fk = p.F + p.k
++    # Two steps per launch for the bulk of the run.
++    for _ in 1:(steps ÷ 2)
++        step2!(
++            state.U_next, state.V_next, state.U, state.V,
++            Du_dx, Dv_dx, p.F, Fk, p.dt, nx, ny;
++            ndrange=(nx, ny),
++        )
++        # Swap source and destination buffers.
++        state.U, state.U_next = state.U_next, state.U
++        state.V, state.V_next = state.V_next, state.V
++    end
++    # Odd remainder uses the fused one-step kernel.
++    for _ in 1:(steps % 2)
++        step!(
++            state.U_next, state.V_next, state.U, state.V,
++            Du_dx, Dv_dx, p.F, Fk, p.dt, nx, ny;
+             ndrange=(nx, ny),
+         )
+-        update!(state.U, state.V, state.DU, state.DV, p.dt, nx, ny; ndrange=(nx, ny))
++        state.U, state.U_next = state.U_next, state.U
++        state.V, state.V_next = state.V_next, state.V
+     end
+     KernelAbstractions.synchronize(state.backend)
+     return state

@@ -1,0 +1,173 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index d04d218..e40a64f 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -4,8 +4,10 @@ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# This file is the only source file coding agents may edit for the CUDA.jl backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
++const TILE = 16
++const SHMEM_SIDE = TILE + 2
++const STEPS_PER_LAUNCH = 4
++
+ mutable struct CandidateState{A}
+     u::A
+     v::A
+@@ -18,43 +20,123 @@ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<
+     return CandidateState(u_gpu, v_gpu, copy(u_gpu), copy(v_gpu))
+ end
+ 
+-function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
+-    y = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    x = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-    height, width = size(u)
+-    if 1 < y < height && 1 < x < width
+-        u_center = u[y, x]
+-        v_center = v[y, x]
+-        lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                4 * u_center
+-        lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                4 * v_center
+-        reaction = u_center * v_center * v_center
+-        u_next[y, x] = u_center +
+-                       dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
+-        v_next[y, x] = v_center +
+-                       dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++function candidate_kernel!(
++    u_next,
++    v_next,
++    u,
++    v,
++    du,
++    dv,
++    feed_dt,
++    fk_dt,
++    dt,
++    height,
++    width,
++    steps::Int,
++)
++    tile_u = CuStaticSharedArray(eltype(u), (SHMEM_SIDE, SHMEM_SIDE))
++    tile_v = CuStaticSharedArray(eltype(v), (SHMEM_SIDE, SHMEM_SIDE))
++
++    tx = threadIdx().x
++    ty = threadIdx().y
++    nthreads = TILE * TILE
++    linear = (ty - 1) * TILE + tx
++
++    @inbounds for step_idx in 1:steps
++        read_u = step_idx % 2 == 1 ? u : u_next
++        read_v = step_idx % 2 == 1 ? v : v_next
++        write_u = step_idx % 2 == 1 ? u_next : u
++        write_v = step_idx % 2 == 1 ? v_next : v
++
++        tile_elems = SHMEM_SIDE * SHMEM_SIDE
++        idx = linear
++        while idx <= tile_elems
++            load_y = (idx - 1) ÷ SHMEM_SIDE + 1
++            load_x = (idx - 1) % SHMEM_SIDE + 1
++            gy = (blockIdx().x - 1) * TILE + load_y
++            gx = (blockIdx().y - 1) * TILE + load_x
++            if 1 <= gy <= height && 1 <= gx <= width
++                tile_u[load_y, load_x] = read_u[gy, gx]
++                tile_v[load_y, load_x] = read_v[gy, gx]
++            else
++                tile_u[load_y, load_x] = zero(eltype(u))
++                tile_v[load_y, load_x] = zero(eltype(v))
++            end
++            idx += nthreads
++        end
++        sync_threads()
++
++        gy = (blockIdx().x - 1) * TILE + tx + 1
++        gx = (blockIdx().y - 1) * TILE + ty + 1
++        if 2 <= gy <= height - 1 && 2 <= gx <= width - 1
++            sy = tx + 1
++            sx = ty + 1
++            u_center = tile_u[sy, sx]
++            v_center = tile_v[sy, sx]
++            lap_u = tile_u[sy - 1, sx] + tile_u[sy + 1, sx] +
++                    tile_u[sy, sx - 1] + tile_u[sy, sx + 1] -
++                    eltype(u)(4) * u_center
++            lap_v = tile_v[sy - 1, sx] + tile_v[sy + 1, sx] +
++                    tile_v[sy, sx - 1] + tile_v[sy, sx + 1] -
++                    eltype(v)(4) * v_center
++            reaction = u_center * v_center * v_center
++            write_u[gy, gx] = u_center +
++                              du * lap_u - dt * reaction + feed_dt * (one(eltype(u)) - u_center)
++            write_v[gy, gx] = v_center +
++                              dv * lap_v + dt * reaction - fk_dt * v_center
++        end
++        sync_threads()
+     end
+     return
+ end
+ 
++function launch_candidate!(state, du, dv, feed_dt, fk_dt, dt, steps_per_launch)
++    height, width = size(state.u)
++    interior_y = max(height - 2, 0)
++    interior_x = max(width - 2, 0)
++    interior_y == 0 && interior_x == 0 && return
++    threads = (TILE, TILE)
++    blocks = (cld(interior_y, TILE), cld(interior_x, TILE))
++    @cuda threads = threads blocks = blocks candidate_kernel!(
++        state.u_next,
++        state.v_next,
++        state.u,
++        state.v,
++        du,
++        dv,
++        feed_dt,
++        fk_dt,
++        dt,
++        height,
++        width,
++        steps_per_launch,
++    )
++    return
++end
++
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    threads = (16, 16)
+-    blocks = cld.(size(state.u), threads)
+-    for _ in 1:steps
+-        @cuda threads=threads blocks=blocks candidate_kernel!(
+-            state.u_next,
+-            state.v_next,
+-            state.u,
+-            state.v,
+-            p.diffusion_u,
+-            p.diffusion_v,
+-            p.feed,
+-            p.kill,
+-            p.dt,
+-        )
+-        state.u, state.u_next = state.u_next, state.u
+-        state.v, state.v_next = state.v_next, state.v
++    du = p.diffusion_u * p.dt
++    dv = p.diffusion_v * p.dt
++    feed_dt = p.feed * p.dt
++    fk_dt = (p.feed + p.kill) * p.dt
++    dt = p.dt
++
++    full_launches = steps ÷ STEPS_PER_LAUNCH
++    remainder = steps % STEPS_PER_LAUNCH
++
++    for _ in 1:full_launches
++        launch_candidate!(state, du, dv, feed_dt, fk_dt, dt, STEPS_PER_LAUNCH)
++        if isodd(STEPS_PER_LAUNCH)
++            state.u, state.u_next = state.u_next, state.u
++            state.v, state.v_next = state.v_next, state.v
++        end
++    end
++    if remainder > 0
++        launch_candidate!(state, du, dv, feed_dt, fk_dt, dt, remainder)
++        if isodd(remainder)
++            state.u, state.u_next = state.u_next, state.u
++            state.v, state.v_next = state.v_next, state.v
++        end
+     end
+     return state
+ end

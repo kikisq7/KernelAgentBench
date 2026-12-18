@@ -1,0 +1,333 @@
+diff --git a/kernels/gray_scott_3d/cpu/candidate.jl b/kernels/gray_scott_3d/cpu/candidate.jl
+index 74f8f35..bdf1b40 100644
+--- a/kernels/gray_scott_3d/cpu/candidate.jl
++++ b/kernels/gray_scott_3d/cpu/candidate.jl
+@@ -1,51 +1,295 @@
+ module GrayScottCandidate
+ 
+-# Two-pass 7-point Gray-Scott step on the CPU. The six face ghosts stay fixed.
+-# One step reads only the incoming fields, then writes U and V.
++# 7-point Gray-Scott on the CPU: out-of-place, temporally blocked, with one
++# dynamically scheduled z-plane pipeline per call (no barrier between steps).
++#
++# Semantics are the baseline's: every step computes the new interior from the
++# fields at the start of that step only; the six face ghosts never change.
++# No step is ever written in place: level j is always computed from a
++# separate copy of level j-1, and a buffer slot is only overwritten after
++# every reader of its previous contents has finished (tracked explicitly).
++#
++# Steps are grouped into sweeps of K levels. A sweep reads its level 0 from
++# one full-size pair of arrays and writes its level K into the other pair
++# (they alternate). Levels 1..K-1 live in small rings of R z-planes per
++# level, so they stay in the shared L2 and DRAM sees the full fields once per
++# K steps instead of once per step.
++#
++# Work unit = (sweep s, level j, interior plane q). Inside a sweep, tasks are
++# enumerated in wavefront order (level j plane q sits on front q + D*(j-1));
++# sweeps follow each other. All tasks of the call are handed out through one
++# atomic counter, so a thread that gets descheduled or lands on a slow core
++# only delays its own plane, and the next sweep starts while the previous
++# one drains. Dependencies (every one points to a task with a smaller index,
++# so in-order claiming cannot deadlock):
++#   * level j plane q needs level j-1 planes q-1, q, q+1 (for j = 1 that is
++#     the previous sweep's level K, in the input arrays);
++#   * ring reuse: writing ring slot q mod R waits for the readers (level j+1)
++#     of the slot's previous occupant, in this sweep or the previous one;
++#   * output reuse: sweep s writes the arrays sweep s-1 read its level 0
++#     from, so it waits for sweep s-1's level 1 on planes q-1..q+1.
++# done[(j-1)*m + q] holds the epoch (global sweep number) at which level j of
++# plane q was last completed; epochs only grow, so waits are `>=` tests.
++#
++# Ghosts: ghost z-planes and the x/y ghost borders are identical in both full
++# pairs (never written), so ghost z-planes are read from the input pair and
++# the x/y border of a ring plane is copied from it before the plane is
++# computed.
++
++using Polyester: @batch
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, z, dx)
+-    @inbounds d_ax = (A[x - 1, y, z] - (2 * A[x, y, z]) + A[x + 1, y, z]) / dx
+-    @inbounds d_ay = (A[x, y - 1, z] - (2 * A[x, y, z]) + A[x, y + 1, z]) / dx
+-    @inbounds d_az = (A[x, y, z - 1] - (2 * A[x, y, z]) + A[x, y, z + 1]) / dx
+-    return (d_ax + d_ay) + d_az
+-end
+-
+-function calculate!(U, V, D_u, D_v, F, k, dt, dx)
+-    nx, ny, nz = size(U)
+-    DU = similar(U)
+-    DV = similar(V)
+-    Threads.@threads for z in 2:(nz - 1)
+-        for y in 2:(ny - 1), x in 2:(nx - 1)
+-            ΔU = laplacian(U, x, y, z, dx)
+-            ΔV = laplacian(V, x, y, z, dx)
+-            UVV = @inbounds U[x, y, z] * (V[x, y, z] * V[x, y, z])
+-            @inbounds DU[x, y, z] = D_u * ΔU - UVV + F * (1 - U[x, y, z])
+-            @inbounds DV[x, y, z] = D_v * ΔV + UVV - (F + k) * V[x, y, z]
++const KMAX = 16
++const KFUSE = Ref(4)   # steps fused per sweep
++const DFRONT = Ref(2)  # front offset between consecutive levels
++const RSLACK = Ref(4)  # ring planes beyond the minimum D+1
++
++mutable struct CandidateState{T}
++    U::Array{T,3}
++    V::Array{T,3}
++    Un::Array{T,3}
++    Vn::Array{T,3}
++    RU::Vector{Array{T,3}}             # ring per intermediate level
++    RV::Vector{Array{T,3}}
++    D::Int                             # front offset between levels
++    R::Int                             # ring planes (> D + 1)
++    done::Vector{Threads.Atomic{Int}}  # (level-1)*m + q -> epoch when done
++    next::Threads.Atomic{Int}
++    epoch::Int
++    lists::Dict{Int,Vector{NTuple{2,Int32}}}  # K -> one sweep's tasks
++end
++
++function prepare_candidate(U::AbstractArray{<:AbstractFloat,3}, V::AbstractArray{<:AbstractFloat,3})
++    T = promote_type(eltype(U), eltype(V))
++    U0 = Array{T,3}(U)
++    V0 = Array{T,3}(V)
++    nx, ny, nz = size(U0)
++    m = max(nz - 2, 1)
++    D = max(1, DFRONT[])
++    R = D + 1 + max(1, RSLACK[])
++    RU = [zeros(T, nx, ny, R) for _ in 1:(KMAX - 1)]
++    RV = [zeros(T, nx, ny, R) for _ in 1:(KMAX - 1)]
++    done = [Threads.Atomic{Int}(0) for _ in 1:(KMAX * m)]
++    return CandidateState{T}(copy(U0), copy(V0), copy(U0), copy(V0), RU, RV, D, R, done,
++                             Threads.Atomic{Int}(0), 0, Dict{Int,Vector{NTuple{2,Int32}}}())
++end
++
++struct Coeffs{T}
++    au::T    # dt*D_u/dx
++    av::T    # dt*D_v/dx
++    c1u::T   # 1 - 6*au - dt*F
++    c0u::T   # dt*F
++    c1v::T   # 1 - 6*av - dt*(F+k)
++    dt::T
++end
++
++function Coeffs{T}(p) where {T}
++    D_u, D_v, F, k, dt, dx = T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dt), T(p.dx)
++    au = dt * D_u / dx
++    av = dt * D_v / dx
++    return Coeffs{T}(au, av, one(T) - 6 * au - dt * F, dt * F, one(T) - 6 * av - dt * (F + k), dt)
++end
++
++# New interior of one z-plane.
++# Source planes: below (Um,Vm at offset om), centre (Uc,Vc at oc), above
++# (Up,Vp at op); destination (DU,DV at od). Offsets are 0-based linear
++# offsets of the plane's first element.
++#   U' = U + dt*(D_u*lap(U) - U V^2 + F (1 - U))
++#   V' = V + dt*(D_v*lap(V) + U V^2 - (F + k) V)
++# with lap = (sum of the 6 neighbours - 6*centre)/dx, refactored as
++#   U' = au*sumU + (c1u*U + c0u) - dt*U*V^2
++#   V' = av*sumV + c1v*V + dt*U*V^2
++@inline function plane!(DU, DV, od, Um, Vm, om, Uc, Vc, oc, Up, Vp, op, nx, ny, c::Coeffs)
++    au, av, c1u, c0u, c1v, dt = c.au, c.av, c.c1u, c.c0u, c.c1v, c.dt
++    @inbounds for y in 2:(ny - 1)
++        r = (y - 1) * nx
++        @simd ivdep for x in 2:(nx - 1)
++            i = r + x
++            u = Uc[oc + i]
++            v = Vc[oc + i]
++            su = ((Uc[oc + i - 1] + Uc[oc + i + 1]) + (Uc[oc + i - nx] + Uc[oc + i + nx])) +
++                 (Um[om + i] + Up[op + i])
++            sv = ((Vc[oc + i - 1] + Vc[oc + i + 1]) + (Vc[oc + i - nx] + Vc[oc + i + nx])) +
++                 (Vm[om + i] + Vp[op + i])
++            uvv = (dt * u) * (v * v)
++            DU[od + i] = muladd(au, su, muladd(c1u, u, c0u)) - uvv
++            DV[od + i] = muladd(av, sv, c1v * v) + uvv
+         end
+     end
+-    Threads.@threads for z in 2:(nz - 1)
+-        for y in 2:(ny - 1), x in 2:(nx - 1)
+-            @inbounds U[x, y, z] += DU[x, y, z] * dt
+-            @inbounds V[x, y, z] += DV[x, y, z] * dt
++    return
++end
++
++# Copy the x/y ghost border of the plane at offset os of (U, V) into offset od.
++@inline function border!(RU, RV, od, U, V, os, nx, ny)
++    @inbounds begin
++        for x in 1:nx
++            RU[od + x] = U[os + x]
++            RV[od + x] = V[os + x]
++            j = (ny - 1) * nx + x
++            RU[od + j] = U[os + j]
++            RV[od + j] = V[os + j]
++        end
++        for y in 2:(ny - 1)
++            a = (y - 1) * nx + 1
++            b = y * nx
++            RU[od + a] = U[os + a]
++            RV[od + a] = V[os + a]
++            RU[od + b] = U[os + b]
++            RV[od + b] = V[os + b]
+         end
+     end
+     return
+ end
+ 
+-struct CandidateState{A}
+-    U::A
+-    V::A
++# Wait until done[i] >= e. Spin briefly, then give the core away: on a loaded
++# machine the thread we wait for may be descheduled.
++@inline function waitfor(done, i::Int, e::Int)
++    a = @inbounds done[i]
++    n = 0
++    while a[] < e
++        if n < 128
++            ccall(:jl_cpu_pause, Cvoid, ())
++            n += 1
++        else
++            ccall(:sched_yield, Cint, ())
++        end
++    end
++    return
+ end
+ 
+-prepare_candidate(U::AbstractArray{<:AbstractFloat,3}, V::AbstractArray{<:AbstractFloat,3}) =
+-    CandidateState(copy(U), copy(V))
++function sweep_tasks!(st::CandidateState, m, K)
++    get!(st.lists, K) do
++        D = st.D
++        tasks = NTuple{2,Int32}[]
++        for f in 1:(m + D * (K - 1)), j in 1:K
++            q = f - D * (j - 1)
++            1 <= q <= m && push!(tasks, (Int32(j), Int32(q)))
++        end
++        tasks
++    end
++end
++
++# Claim and run tasks until the call's task list is exhausted.
++# Sweep s (1-based) has epoch e0 + s, reads level 0 from pair A if s is odd
++# (B if even) and writes its last level into the other pair.
++function worker!(A_U, A_V, B_U, B_V, RU, RV, R, done, next, fulltasks, lasttasks,
++                 nfull, K, klast, e0, c::Coeffs)
++    nx, ny, nz = size(A_U)
++    m = nz - 2
++    sz = nx * ny
++    nF = length(fulltasks)
++    ntask = nfull * nF + length(lasttasks)
++    while true
++        t = Threads.atomic_add!(next, 1) + 1
++        t > ntask && break
++        if t <= nfull * nF
++            s = div(t - 1, nF) + 1
++            jj, qq = @inbounds fulltasks[t - (s - 1) * nF]
++            k = K
++        else
++            s = nfull + 1
++            jj, qq = @inbounds lasttasks[t - nfull * nF]
++            k = klast
++        end
++        j = Int(jj)
++        q = Int(qq)
++        e = e0 + s
++        first = s == 1
++        if isodd(s)
++            IU, IV, OU, OV = A_U, A_V, B_U, B_V
++        else
++            IU, IV, OU, OV = B_U, B_V, A_U, A_V
++        end
++        z = q + 1                                   # array plane index
++        # sources: level j-1 planes q-1, q, q+1
++        if j == 1
++            if !first   # previous sweep's last level, in IU/IV
++                bK = (K - 1) * m
++                q > 1 && waitfor(done, bK + q - 1, e - 1)
++                waitfor(done, bK + q, e - 1)
++                q < m && waitfor(done, bK + q + 1, e - 1)
++            end
++            Um, Vm, om = IU, IV, (z - 2) * sz
++            Uc, Vc, oc = IU, IV, (z - 1) * sz
++            Up, Vp, op = IU, IV, z * sz
++        else
++            SU = @inbounds RU[j - 1]
++            SV = @inbounds RV[j - 1]
++            b = (j - 2) * m
++            q > 1 && waitfor(done, b + q - 1, e)
++            waitfor(done, b + q, e)
++            q < m && waitfor(done, b + q + 1, e)
++            Uc, Vc, oc = SU, SV, mod(q, R) * sz
++            if q == 1
++                Um, Vm, om = IU, IV, 0
++            else
++                Um, Vm, om = SU, SV, mod(q - 1, R) * sz
++            end
++            if q == m
++                Up, Vp, op = IU, IV, (nz - 1) * sz
++            else
++                Up, Vp, op = SU, SV, mod(q + 1, R) * sz
++            end
++        end
++        if j == k
++            # OU/OV held the previous sweep's level 0: its readers are the
++            # previous sweep's level 1, planes q-1..q+1.
++            if !first
++                q > 1 && waitfor(done, q - 1, e - 1)
++                waitfor(done, q, e - 1)
++                q < m && waitfor(done, q + 1, e - 1)
++            end
++            plane!(OU, OV, (z - 1) * sz, Um, Vm, om, Uc, Vc, oc, Up, Vp, op, nx, ny, c)
++        else
++            # ring slot reuse: wait for the readers (level j+1) of the slot's
++            # previous occupant
++            b = j * m
++            o = q - R
++            if o >= 1          # occupant from this sweep
++                o >= 2 && waitfor(done, b + o - 1, e)
++                waitfor(done, b + o, e)
++                waitfor(done, b + o + 1, e)
++            elseif !first      # occupant from the previous sweep (full K)
++                for qq2 in max(1, m - R - 1):m
++                    waitfor(done, b + qq2, e - 1)
++                end
++            end
++            DU = @inbounds RU[j]
++            DV = @inbounds RV[j]
++            od = mod(q, R) * sz
++            border!(DU, DV, od, IU, IV, (z - 1) * sz, nx, ny)
++            plane!(DU, DV, od, Um, Vm, om, Uc, Vc, oc, Up, Vp, op, nx, ny, c)
++        end
++        @inbounds done[(j - 1) * m + q][] = e
++    end
++    return
++end
+ 
+-function run_candidate!(state::CandidateState, p, steps::Int)
+-    T = eltype(state.U)
+-    for _ in 1:steps
+-        calculate!(state.U, state.V, T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dt), T(p.dx))
++function run_candidate!(state::CandidateState{T}, p, steps::Int) where {T}
++    nx, ny, nz = size(state.U)
++    (nx < 3 || ny < 3 || nz < 3 || steps <= 0) && return state
++    m = nz - 2
++    c = Coeffs{T}(p)
++    K = clamp(KFUSE[], 1, KMAX)
++    nsweeps = cld(steps, K)
++    nfull = nsweeps - 1
++    klast = steps - K * nfull
++    fulltasks = sweep_tasks!(state, m, K)
++    lasttasks = sweep_tasks!(state, m, klast)
++    e0 = state.epoch
++    state.epoch += nsweeps
++    next = state.next
++    next[] = 0
++    A_U, A_V, B_U, B_V = state.U, state.V, state.Un, state.Vn
++    RU, RV, R, done = state.RU, state.RV, state.R, state.done
++    nt = max(1, Threads.nthreads())
++    @batch per=core for _ in 1:nt
++        worker!(A_U, A_V, B_U, B_V, RU, RV, R, done, next, fulltasks, lasttasks,
++                nfull, K, klast, e0, c)
++    end
++    if isodd(nsweeps)
++        state.U, state.V, state.Un, state.Vn = B_U, B_V, A_U, A_V
+     end
+     return state
+ end

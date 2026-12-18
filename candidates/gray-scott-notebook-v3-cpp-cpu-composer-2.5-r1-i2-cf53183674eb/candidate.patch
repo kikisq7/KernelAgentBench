@@ -1,0 +1,158 @@
+diff --git a/cpp/gray_scott/cpu/candidate.hpp b/cpp/gray_scott/cpu/candidate.hpp
+index 7e4073a..fb08cdc 100644
+--- a/cpp/gray_scott/cpu/candidate.hpp
++++ b/cpp/gray_scott/cpu/candidate.hpp
+@@ -2,8 +2,10 @@
+ 
+ #include "types.hpp"
+ 
++#include <cmath>
+ #include <cstddef>
+-#include <memory>
++#include <utility>
++#include <vector>
+ 
+ // Editable C++ CPU candidate. It starts identical to baseline.hpp, which is the
+ // scored reference for both speed and correctness. Keep
+@@ -11,53 +13,106 @@
+ 
+ namespace gray_scott_cpu_candidate {
+ 
+-inline double laplacian(const double* A, int x, int y, double dx, int nx) {
+-    const auto at = [A, nx](int i, int j) { return A[i + static_cast<std::size_t>(nx) * j]; };
+-    const double DAx = (at(x - 1, y) - (2 * at(x, y)) + at(x + 1, y)) / dx;
+-    const double DAy = (at(x, y - 1) - (2 * at(x, y)) + at(x, y + 1)) / dx;
+-    return DAx + DAy;
+-}
+-
+-inline void calculate_gs_cpu_mt(
+-    double* U, double* V, double D_u, double D_v, double F, double k, double dt, double dx,
+-    int nx, int ny
++inline void step_gs_fused(
++    const double* __restrict__ u_in,
++    const double* __restrict__ v_in,
++    double* __restrict__ u_out,
++    double* __restrict__ v_out,
++    double D_u,
++    double D_v,
++    double F,
++    double k,
++    double dt,
++    double dx,
++    int nx,
++    int ny
+ ) {
+-    const std::size_t count = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+-    // Allocate U and V temporaries for updates
+-    std::unique_ptr<double[]> DU(new double[count]);
+-    std::unique_ptr<double[]> DV(new double[count]);
++    const double inv_dx = 1.0 / dx;
++    const double f_plus_k = F + k;
+ 
+-    // Compute diffusion and concentration fields changes
+-    threads_for(1, ny - 1, [&](int y) {
+-        for (int x = 1; x < nx - 1; ++x) {
+-            const std::size_t i = x + static_cast<std::size_t>(nx) * y;
+-            // Compute diffusion
+-            const double DeltaU = laplacian(U, x, y, dx, nx);
+-            const double DeltaV = laplacian(V, x, y, dx, nx);
+-
+-            // Compute concentration fields changes
+-            const double UVV = U[i] * (V[i] * V[i]);
+-            DU[i] = D_u * DeltaU - UVV + F * (1 - U[i]);
+-            DV[i] = D_v * DeltaV + UVV - (F + k) * V[i];
++    const auto copy_row = [&](int y) {
++        const int row = y * nx;
++        int x = 0;
++        const int x_end = nx;
++#if defined(__clang__)
++#pragma clang loop vectorize(enable) interleave(enable) unroll_count(8)
++#endif
++        for (; x < x_end; ++x) {
++            const int i = row + x;
++            u_out[i] = u_in[i];
++            v_out[i] = v_in[i];
+         }
+-    });
++    };
++    copy_row(0);
++    if (ny > 1) {
++        copy_row(ny - 1);
++    }
+ 
+-    // Update concentration fields
+     threads_for(1, ny - 1, [&](int y) {
+-        for (int x = 1; x < nx - 1; ++x) {
+-            const std::size_t i = x + static_cast<std::size_t>(nx) * y;
+-            U[i] += DU[i] * dt;
+-            V[i] += DV[i] * dt;
++        const int row = y * nx;
++
++        u_out[row] = u_in[row];
++        v_out[row] = v_in[row];
++        u_out[row + nx - 1] = u_in[row + nx - 1];
++        v_out[row + nx - 1] = v_in[row + nx - 1];
++
++        const int row_below = row + nx;
++        const int row_above = row - nx;
++
++        int x = 1;
++        const int x_end = nx - 1;
++#if defined(__clang__)
++#pragma clang loop vectorize(enable) interleave(enable) unroll_count(4)
++#endif
++        for (; x < x_end; ++x) {
++            const int i = row + x;
++
++            const double u_c = u_in[i];
++            const double v_c = v_in[i];
++
++            const double delta_u =
++                (u_in[i - 1] + u_in[i + 1] + u_in[row_above + x] + u_in[row_below + x] - 4.0 * u_c) *
++                inv_dx;
++            const double delta_v =
++                (v_in[i - 1] + v_in[i + 1] + v_in[row_above + x] + v_in[row_below + x] - 4.0 * v_c) *
++                inv_dx;
++
++            const double v_sq = v_c * v_c;
++            const double uvv = u_c * v_sq;
++            const double du = std::fma(D_u, delta_u, -uvv + F * (1.0 - u_c));
++            const double dv = std::fma(D_v, delta_v, uvv - f_plus_k * v_c);
++
++            u_out[i] = std::fma(du, dt, u_c);
++            v_out[i] = std::fma(dv, dt, v_c);
+         }
+     });
+ }
+ 
+ inline void run(CpuGrayScottState& state, const GrayScottParams& p, int steps) {
++    const int nx = state.nx;
++    const int ny = state.ny;
++    const std::size_t count =
++        static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
++
++    std::vector<double> U_buf(count);
++    std::vector<double> V_buf(count);
++
++    double* u_cur = state.U.data();
++    double* v_cur = state.V.data();
++    double* u_alt = U_buf.data();
++    double* v_alt = V_buf.data();
++
+     for (int step = 0; step < steps; ++step) {
+-        calculate_gs_cpu_mt(
+-            state.U.data(), state.V.data(), p.D_u, p.D_v, p.F, p.k, p.dt, p.dx,
+-            state.nx, state.ny
++        step_gs_fused(
++            u_cur, v_cur, u_alt, v_alt, p.D_u, p.D_v, p.F, p.k, p.dt, p.dx, nx, ny
+         );
++        std::swap(u_cur, u_alt);
++        std::swap(v_cur, v_alt);
++    }
++
++    if (steps > 0 && (steps % 2) == 1) {
++        state.U.swap(U_buf);
++        state.V.swap(V_buf);
+     }
+ }
+ 

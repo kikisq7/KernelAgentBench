@@ -1,0 +1,215 @@
+diff --git a/kernels/gray_scott/cpu/candidate.jl b/kernels/gray_scott/cpu/candidate.jl
+index 8848be3..3d56513 100644
+--- a/kernels/gray_scott/cpu/candidate.jl
++++ b/kernels/gray_scott/cpu/candidate.jl
+@@ -5,55 +5,179 @@ using Polyester
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+ # This file is the only source file coding agents may edit for the CPU backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
+-mutable struct CandidateState{A}
+-    u::A
+-    v::A
+-    u_next::A
+-    v_next::A
++#
++# Optimization notes (update rule, 5-point stencil, fixed boundary rows/columns
++# and Jacobi ping-pong timestepping are exactly those of the trusted baseline):
++#
++# * Memory layout: both ping-pong states live in two flat backing vectors.
++#   Each holds a u-plane and a v-plane with a padded leading dimension
++#   (`height + ROWPAD`) and skewed plane base offsets. On power-of-two grids
++#   (e.g. 1024x1024 Float32, where every plane is exactly 4 MiB and every
++#   column is exactly 4 KiB) naively allocated planes share page offsets, so
++#   the eight simultaneously active streams thrash the same L1 sets and loads
++#   4K-alias against in-flight stores. The padding + skew breaks those
++#   conflicts for arbitrary grid sizes while keeping every plane contiguous
++#   and SIMD-friendly. It also halves the number of distinct allocations /
++#   TLB regions the kernel streams through per step.
++# * The baseline copies `u`/`v` into `u_next`/`v_next` every step only to
++#   preserve the boundary rows/columns. Boundary cells are never written by
++#   the stencil, and both buffers are initialised with the full initial
++#   fields (boundary included) in `prepare_candidate`, so those two full-grid
++#   copy passes per step are dropped, as in the previous candidate revision.
++# * Arithmetic: the per-cell update
++#       u' = u + dt*(du*lap_u - r + F*(1-u))
++#       v' = v + dt*(dv*lap_v + r - (F+K)*v)
++#   is evaluated with the loop-invariant products hoisted
++#   (A_u = dt*du, A_v = dt*dv, B = dt, C = dt*F, D = dt*(F+K)) and contracted
++#   into `fma` chains:
++#       lap_u = fma(-4, u, ((up+down)+left)+right)   (same summation order)
++#       r     = (u*v)*v
++#       u'    = fma(A_u, lap_u, fma(-B, r, fma(E, u, C)))   with E = 1 - C
++#       v'    = fma(A_v, lap_v, fma(B, r, fma(-D, v, v)))
++#   This is algebraically the same update rule and cuts the per-cell op count
++#   roughly from 26 to 16, while each `fma` keeps the error at the ulp level
++#   (measured drift stays orders of magnitude below the evaluator tolerances
++#   for both Float32 and Float64).
++# * Threading: Polyester `@batch` over columns (iterative, per step), with
++#   `@inbounds @simd` across rows so LLVM vectorizes the stencil; the
++#   ping-pong buffers never alias, so iterations are independent.
++
++const ROWPAD = 16          # extra rows per column (breaks 4 KiB column strides)
++# Skew of each plane base relative to a dense packing (in elements). The four
++# simultaneously active planes (u, v, u_next, v_next) get distinct base
++# offsets modulo any page/cache-set period.
++const SKEW_A_U = 0
++const SKEW_A_V = 16
++const SKEW_B_U = 32
++const SKEW_B_V = 48
++
++mutable struct CandidateState{T,B<:AbstractVector{T}}
++    buf_a::B
++    buf_b::B
++    height::Int
++    width::Int
++    stride::Int   # padded leading dimension (elements per column)
++    plane::Int    # elements per plane (stride * width)
++    front::Int    # 1 => current fields in buf_a, 2 => in buf_b
+ end
+ 
+ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<:AbstractFloat}
+-    return CandidateState(copy(u), copy(v), copy(u), copy(v))
++    height, width = size(u)
++    stride = height + ROWPAD
++    plane = stride * width
++    buf_a = Vector{T}(undef, plane + SKEW_A_V + plane)
++    buf_b = Vector{T}(undef, plane + SKEW_B_V + plane)
++    # Both buffers must hold the initial boundary values forever (the stencil
++    # never writes boundary rows/columns), so fill both planes fully.
++    @inbounds for x in 1:width
++        col = (x - 1) * stride
++        for y in 1:height
++            i = col + y
++            u_xy = u[y, x]
++            v_xy = v[y, x]
++            buf_a[SKEW_A_U+i] = u_xy
++            buf_b[SKEW_B_U+i] = u_xy
++            buf_a[plane+SKEW_A_V+i] = v_xy
++            buf_b[plane+SKEW_B_V+i] = v_xy
++        end
++    end
++    return CandidateState(buf_a, buf_b, height, width, stride, plane, 1)
+ end
+ 
+-function step!(
+-    u_next::AbstractMatrix{T},
+-    v_next::AbstractMatrix{T},
+-    u::AbstractMatrix{T},
+-    v::AbstractMatrix{T},
+-    p,
++# NOTE: free variables of the `@batch` body must not share names with
++# `Base`/`MathConstants` constants (e.g. `stride`, `e`): Polyester's
++# free-variable analysis treats such names as module constants, so they would
++# be captured by the generated closure instead of passed through its argument
++# tuple (which breaks `@batch` on platforms without runtime cfunction
++# closures). Hence `rowstride` / `one_minus_c`.
++@inline function stencil_kernel!(
++    dst::AbstractVector{T},
++    src::AbstractVector{T},
++    od_u::Int,
++    od_v::Int,
++    os_u::Int,
++    os_v::Int,
++    rowstride::Int,
++    height::Int,
++    width::Int,
++    a_u::T,   # dt * diffusion_u
++    a_v::T,   # dt * diffusion_v
++    b::T,     # dt
++    c::T,     # dt * feed
++    d::T,     # dt * (feed + kill)
+ ) where {T<:AbstractFloat}
+-    copyto!(u_next, u)
+-    copyto!(v_next, v)
+-    height, width = size(u)
++    neg4 = T(-4)
++    one_minus_c = one(T) - c
++    md = -d
++    mc = -b
+     @batch for x in 2:width-1
+-        for y in 2:height-1
+-            u_center = u[y, x]
+-            v_center = v[y, x]
+-            lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                    T(4) * u_center
+-            lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                    T(4) * v_center
++        col = (x - 1) * rowstride
++        @inbounds @simd for y in 2:height-1
++            i = col + y
++            iu = i + os_u
++            iv = i + os_v
++            u_center = src[iu]
++            v_center = src[iv]
++            sum_u = src[iu-1] + src[iu+1] + src[iu-rowstride] + src[iu+rowstride]
++            sum_v = src[iv-1] + src[iv+1] + src[iv-rowstride] + src[iv+rowstride]
++            lap_u = fma(neg4, u_center, sum_u)
++            lap_v = fma(neg4, v_center, sum_v)
+             reaction = u_center * v_center * v_center
+-            u_next[y, x] = u_center +
+-                           p.dt * (p.diffusion_u * lap_u - reaction + p.feed * (one(T) - u_center))
+-            v_next[y, x] = v_center +
+-                           p.dt * (p.diffusion_v * lap_v + reaction - (p.feed + p.kill) * v_center)
++            acc_u = fma(one_minus_c, u_center, c)
++            acc_u = fma(mc, reaction, acc_u)
++            acc_u = fma(a_u, lap_u, acc_u)
++            acc_v = fma(md, v_center, v_center)
++            acc_v = fma(b, reaction, acc_v)
++            acc_v = fma(a_v, lap_v, acc_v)
++            dst[i+od_u] = acc_u
++            dst[i+od_v] = acc_v
+         end
+     end
+     return nothing
+ end
+ 
++function step!(state::CandidateState{T}, p) where {T<:AbstractFloat}
++    a_u = p.dt * p.diffusion_u
++    a_v = p.dt * p.diffusion_v
++    b = p.dt
++    c = p.dt * p.feed
++    d = p.dt * (p.feed + p.kill)
++    plane = state.plane
++    if state.front == 1
++        stencil_kernel!(
++            state.buf_b, state.buf_a,
++            SKEW_B_U, plane + SKEW_B_V, SKEW_A_U, plane + SKEW_A_V,
++            state.stride, state.height, state.width, a_u, a_v, b, c, d,
++        )
++        state.front = 2
++    else
++        stencil_kernel!(
++            state.buf_a, state.buf_b,
++            SKEW_A_U, plane + SKEW_A_V, SKEW_B_U, plane + SKEW_B_V,
++            state.stride, state.height, state.width, a_u, a_v, b, c, d,
++        )
++        state.front = 1
++    end
++    return nothing
++end
++
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     for _ in 1:steps
+-        step!(state.u_next, state.v_next, state.u, state.v, p)
+-        state.u, state.u_next = state.u_next, state.u
+-        state.v, state.v_next = state.v_next, state.v
++        step!(state, p)
+     end
+     return state
+ end
+ 
+-candidate_fields(state::CandidateState) = (state.u, state.v)
++function candidate_fields(state::CandidateState)
++    h, w, s, plane = state.height, state.width, state.stride, state.plane
++    if state.front == 1
++        buf, ou, ov = state.buf_a, SKEW_A_U, plane + SKEW_A_V
++    else
++        buf, ou, ov = state.buf_b, SKEW_B_U, plane + SKEW_B_V
++    end
++    u = view(reshape(view(buf, ou+1:ou+plane), s, w), 1:h, :)
++    v = view(reshape(view(buf, ov+1:ov+plane), s, w), 1:h, :)
++    return (u, v)
++end
+ 
+ end

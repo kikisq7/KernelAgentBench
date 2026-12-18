@@ -1,0 +1,276 @@
+diff --git a/cpp/gray_scott_3d/candidate_kernel.cl b/cpp/gray_scott_3d/candidate_kernel.cl
+index d9169b9..5ef3475 100644
+--- a/cpp/gray_scott_3d/candidate_kernel.cl
++++ b/cpp/gray_scott_3d/candidate_kernel.cl
+@@ -9,38 +9,110 @@ typedef float gs_real;
+ typedef double gs_real;
+ #endif
+ 
+-gs_real laplacian(__global const gs_real* a, int x, int y, int z, gs_real dx, int nx, int ny) {
+-    const int base = x + nx * y + nx * ny * z;
+-    const gs_real center = a[base];
++#define WG_X 16
++#define WG_Y 8
++#define WG_Z 8
++#define LS_X (WG_X + 2)
++#define LS_Y (WG_Y + 2)
++#define LS_Z (WG_Z + 2)
++#define LS_SLICE (LS_X * LS_Y)
++
++typedef struct {
++    gs_real u;
++    gs_real v;
++} gs_uv;
++
++inline int sh_idx(int lx, int ly, int lz) {
++    return lx + LS_X * (ly + LS_Y * lz);
++}
++
++inline gs_uv sh_at(__local const gs_uv* s, int lx, int ly, int lz) {
++    return s[sh_idx(lx, ly, lz)];
++}
++
++inline gs_real lap_axis(gs_real left, gs_real center, gs_real right, gs_real inv_dx) {
+     const gs_real two = (gs_real)2;
+-    const gs_real d_ax = (a[base - 1] - (two * center) + a[base + 1]) / dx;
+-    const gs_real d_ay = (a[base - nx] - (two * center) + a[base + nx]) / dx;
+-    const int stride_z = nx * ny;
+-    const gs_real d_az = (a[base - stride_z] - (two * center) + a[base + stride_z]) / dx;
+-    return (d_ax + d_ay) + d_az;
++    return (left - (two * center) + right) * inv_dx;
+ }
+ 
+-__kernel void calculate_gs(
++inline void lap_uv(
++    __local const gs_uv* s, int lx, int ly, int lz, gs_real inv_dx, gs_real* lap_u, gs_real* lap_v
++) {
++    const gs_uv c = sh_at(s, lx, ly, lz);
++    const gs_uv xm = sh_at(s, lx - 1, ly, lz);
++    const gs_uv xp = sh_at(s, lx + 1, ly, lz);
++    const gs_uv ym = sh_at(s, lx, ly - 1, lz);
++    const gs_uv yp = sh_at(s, lx, ly + 1, lz);
++    const gs_uv zm = sh_at(s, lx, ly, lz - 1);
++    const gs_uv zp = sh_at(s, lx, ly, lz + 1);
++    const gs_real d_ax = lap_axis(xm.u, c.u, xp.u, inv_dx);
++    const gs_real d_ay = lap_axis(ym.u, c.u, yp.u, inv_dx);
++    const gs_real d_az = lap_axis(zm.u, c.u, zp.u, inv_dx);
++    const gs_real d_bx = lap_axis(xm.v, c.v, xp.v, inv_dx);
++    const gs_real d_by = lap_axis(ym.v, c.v, yp.v, inv_dx);
++    const gs_real d_bz = lap_axis(zm.v, c.v, zp.v, inv_dx);
++    *lap_u = (d_ax + d_ay) + d_az;
++    *lap_v = (d_bx + d_by) + d_bz;
++}
++
++__kernel __attribute__((reqd_work_group_size(WG_X, WG_Y, WG_Z))) void calculate_gs(
+     __global gs_real* du, __global gs_real* dv,
+     __global const gs_real* u, __global const gs_real* v,
+-    const gs_real d_u, const gs_real d_v, const gs_real feed, const gs_real kill, const gs_real dx,
++    const gs_real d_u, const gs_real d_v, const gs_real feed, const gs_real kill, const gs_real inv_dx,
+     const int nx, const int ny, const int nz
+ ) {
++    const int lx = (int)get_local_id(0);
++    const int ly = (int)get_local_id(1);
++    const int lz = (int)get_local_id(2);
++    const int ox = (int)get_group_id(0) * WG_X - 1;
++    const int oy = (int)get_group_id(1) * WG_Y - 1;
++    const int oz = (int)get_group_id(2) * WG_Z - 1;
++
++    __local gs_uv luv[LS_X * LS_Y * LS_Z];
++
++    for (int tz = lz; tz < LS_Z; tz += WG_Z) {
++        for (int ty = ly; ty < LS_Y; ty += WG_Y) {
++            for (int tx = lx; tx < LS_X; tx += WG_X) {
++                const int gx = ox + tx;
++                const int gy = oy + ty;
++                const int gz = oz + tz;
++                gs_uv cell;
++                cell.u = (gs_real)0;
++                cell.v = (gs_real)0;
++                if ((0 <= gx && gx < nx) && (0 <= gy && gy < ny) && (0 <= gz && gz < nz)) {
++                    const int gi = gx + nx * (gy + ny * gz);
++                    cell.u = u[gi];
++                    cell.v = v[gi];
++                }
++                luv[sh_idx(tx, ty, tz)] = cell;
++            }
++        }
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++
+     const int x = (int)get_global_id(0);
+     const int y = (int)get_global_id(1);
+     const int z = (int)get_global_id(2);
+     if ((0 < x && x < nx - 1) && (0 < y && y < ny - 1) && (0 < z && z < nz - 1)) {
+-        const int i = x + nx * y + nx * ny * z;
+-        const gs_real lap_u = laplacian(u, x, y, z, dx, nx, ny);
+-        const gs_real lap_v = laplacian(v, x, y, z, dx, nx, ny);
+-        const gs_real uvv = u[i] * (v[i] * v[i]);
++        const int i = x + nx * (y + ny * z);
++        const int sx = lx + 1;
++        const int sy = ly + 1;
++        const int sz = lz + 1;
++        gs_real lap_u;
++        gs_real lap_v;
++        lap_uv(luv, sx, sy, sz, inv_dx, &lap_u, &lap_v);
++        const gs_uv center = sh_at(luv, sx, sy, sz);
++        const gs_real ui = center.u;
++        const gs_real vi = center.v;
++        const gs_real uvv = ui * (vi * vi);
+         const gs_real one = (gs_real)1;
+-        du[i] = d_u * lap_u - uvv + feed * (one - u[i]);
+-        dv[i] = d_v * lap_v + uvv - (feed + kill) * v[i];
++        const gs_real fk = feed + kill;
++        du[i] = (d_u * lap_u - uvv) + feed * (one - ui);
++        dv[i] = (d_v * lap_v + uvv) - fk * vi;
+     }
+ }
+ 
+-__kernel void update_gs(
++__kernel __attribute__((reqd_work_group_size(WG_X, WG_Y, WG_Z))) void update_gs(
+     __global gs_real* u, __global gs_real* v,
+     __global const gs_real* du, __global const gs_real* dv,
+     const gs_real dt, const int nx, const int ny, const int nz
+@@ -48,9 +120,21 @@ __kernel void update_gs(
+     const int x = (int)get_global_id(0);
+     const int y = (int)get_global_id(1);
+     const int z = (int)get_global_id(2);
+-    if ((0 < x && x < nx - 1) && (0 < y && y < ny - 1) && (0 < z && z < nz - 1)) {
+-        const int i = x + nx * y + nx * ny * z;
+-        u[i] += du[i] * dt;
+-        v[i] += dv[i] * dt;
++    if ((0 < y && y < ny - 1) && (0 < z && z < nz - 1) && (0 < x && x < nx - 1)) {
++        const int stride = nx * (y + ny * z);
++        const int i = x + stride;
++        if (((x - 1) & 1) == 0 && (x + 1) < (nx - 1)) {
++            const gs_real dt0 = du[i] * dt;
++            const gs_real dt1 = du[i + 1] * dt;
++            u[i] += dt0;
++            u[i + 1] += dt1;
++            v[i] += dv[i] * dt;
++            v[i + 1] += dv[i + 1] * dt;
++        } else if (((x - 1) & 1) == 1) {
++            return;
++        } else {
++            u[i] += du[i] * dt;
++            v[i] += dv[i] * dt;
++        }
+     }
+-}
++}
+\ No newline at end of file
+diff --git a/cpp/gray_scott_3d/candidate_opencl.hpp b/cpp/gray_scott_3d/candidate_opencl.hpp
+index 1d0d8b9..cbe39c2 100644
+--- a/cpp/gray_scott_3d/candidate_opencl.hpp
++++ b/cpp/gray_scott_3d/candidate_opencl.hpp
+@@ -2,19 +2,104 @@
+ 
+ #include "opencl_run.hpp"
+ 
++#include <string>
++
+ namespace gray_scott_opencl_candidate {
+ 
++namespace detail {
++
++inline cl_program build_candidate_program(const char* build_options) {
++    const std::string opts = std::string(build_options ? build_options : "") + " -cl-mad-enable";
++    return build_program(opencl_kernel_path("candidate_kernel.cl"), opts.c_str());
++}
++
++template <typename Real>
++inline void run_typed(
++    Real* u_host, Real* v_host, std::size_t count, int nx, int ny, int nz,
++    const GrayScottParams& params, int steps, const char* build_options
++) {
++    OpenCLState& state = OpenCLState::instance();
++    cl_program program = build_candidate_program(build_options);
++    cl_int error = 0;
++    cl_kernel calculate = clCreateKernel(program, "calculate_gs", &error);
++    cl_check(error, "calculate_gs");
++    cl_kernel update = clCreateKernel(program, "update_gs", &error);
++    cl_check(error, "update_gs");
++    cl_mem u = upload_typed(u_host, count);
++    cl_mem v = upload_typed(v_host, count);
++    cl_mem du = clCreateBuffer(state.context, CL_MEM_READ_WRITE, count * sizeof(Real), nullptr, &error);
++    cl_check(error, "du");
++    cl_mem dv = clCreateBuffer(state.context, CL_MEM_READ_WRITE, count * sizeof(Real), nullptr, &error);
++    cl_check(error, "dv");
++    const Real d_u = static_cast<Real>(params.D_u);
++    const Real d_v = static_cast<Real>(params.D_v);
++    const Real feed = static_cast<Real>(params.F);
++    const Real kill = static_cast<Real>(params.k);
++    const Real dt = static_cast<Real>(params.dt);
++    const Real inv_dx = static_cast<Real>(1) / static_cast<Real>(params.dx);
++    auto round_up = [](int n, int block) {
++        return static_cast<std::size_t>(((n + block - 1) / block) * block);
++    };
++    const int bx = 16;
++    const int by = 8;
++    const int bz = 8;
++    const std::size_t global[3] = {round_up(nx, bx), round_up(ny, by), round_up(nz, bz)};
++    const std::size_t local[3] = {static_cast<std::size_t>(bx), static_cast<std::size_t>(by), static_cast<std::size_t>(bz)};
++    for (int step = 0; step < steps; ++step) {
++        cl_uint arg = 0;
++        cl_check(clSetKernelArg(calculate, arg++, sizeof(cl_mem), &du), "arg");
++        cl_check(clSetKernelArg(calculate, arg++, sizeof(cl_mem), &dv), "arg");
++        cl_check(clSetKernelArg(calculate, arg++, sizeof(cl_mem), &u), "arg");
++        cl_check(clSetKernelArg(calculate, arg++, sizeof(cl_mem), &v), "arg");
++        cl_check(clSetKernelArg(calculate, arg++, sizeof(Real), &d_u), "arg");
++        cl_check(clSetKernelArg(calculate, arg++, sizeof(Real), &d_v), "arg");
++        cl_check(clSetKernelArg(calculate, arg++, sizeof(Real), &feed), "arg");
++        cl_check(clSetKernelArg(calculate, arg++, sizeof(Real), &kill), "arg");
++        cl_check(clSetKernelArg(calculate, arg++, sizeof(Real), &inv_dx), "arg");
++        cl_check(clSetKernelArg(calculate, arg++, sizeof(int), &nx), "arg");
++        cl_check(clSetKernelArg(calculate, arg++, sizeof(int), &ny), "arg");
++        cl_check(clSetKernelArg(calculate, arg++, sizeof(int), &nz), "arg");
++        cl_check(
++            clEnqueueNDRangeKernel(state.queue, calculate, 3, nullptr, global, local, 0, nullptr, nullptr),
++            "calculate launch"
++        );
++        arg = 0;
++        cl_check(clSetKernelArg(update, arg++, sizeof(cl_mem), &u), "arg");
++        cl_check(clSetKernelArg(update, arg++, sizeof(cl_mem), &v), "arg");
++        cl_check(clSetKernelArg(update, arg++, sizeof(cl_mem), &du), "arg");
++        cl_check(clSetKernelArg(update, arg++, sizeof(cl_mem), &dv), "arg");
++        cl_check(clSetKernelArg(update, arg++, sizeof(Real), &dt), "arg");
++        cl_check(clSetKernelArg(update, arg++, sizeof(int), &nx), "arg");
++        cl_check(clSetKernelArg(update, arg++, sizeof(int), &ny), "arg");
++        cl_check(clSetKernelArg(update, arg++, sizeof(int), &nz), "arg");
++        cl_check(
++            clEnqueueNDRangeKernel(state.queue, update, 3, nullptr, global, local, 0, nullptr, nullptr),
++            "update launch"
++        );
++    }
++    download_typed(u, u_host, count);
++    download_typed(v, v_host, count);
++    clReleaseMemObject(u);
++    clReleaseMemObject(v);
++    clReleaseMemObject(du);
++    clReleaseMemObject(dv);
++    clReleaseKernel(calculate);
++    clReleaseKernel(update);
++    clReleaseProgram(program);
++}
++
++}  // namespace detail
++
+ inline void run(GrayScottFields& fields, const GrayScottParams& params, int steps) {
+-    run_opencl(opencl_kernel_path("candidate_kernel.cl"), fields, params, steps, 8);
++    detail::run_typed<double>(
++        fields.U.data(), fields.V.data(), fields.U.size(), fields.nx, fields.ny, fields.nz, params, steps, ""
++    );
+ }
+ 
+ inline void run_float(
+     std::vector<float>& u, std::vector<float>& v, int nx, int ny, int nz, const GrayScottParams& params, int steps
+ ) {
+-    run_opencl_typed<float>(
+-        opencl_kernel_path("candidate_kernel.cl"), u.data(), v.data(), u.size(), nx, ny, nz, params, steps, 8,
+-        "-DGS_FLOAT"
+-    );
++    detail::run_typed<float>(u.data(), v.data(), u.size(), nx, ny, nz, params, steps, "-DGS_FLOAT");
+ }
+ 
+-}  // namespace gray_scott_opencl_candidate
++}  // namespace gray_scott_opencl_candidate
+\ No newline at end of file

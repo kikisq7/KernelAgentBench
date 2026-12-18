@@ -1,0 +1,251 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index 7ae570d..5b74aef 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -1,53 +1,152 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized KernelAbstractions Gray-Scott solver. Same algorithm, five-point
++# Laplacian, fixed ghost cells, and Jacobi timestep semantics as the baseline
++# (every step-(n+1) cell depends only on step-n values), reorganised to cut
++# global-memory traffic and kernel launches:
++#
++# 1. `gray_scott_step_kernel!` fuses the baseline's calculate+update passes.
++#    DU/DV live only in registers and the updated fields are written to a
++#    second buffer pair (ping-pong), so a launch moves 2 reads + 2 writes per
++#    cell instead of ~6 reads + 4 writes across the baseline's two launches.
++#
++# 2. `gray_scott_two_step_kernel!` advances two timesteps per launch with
++#    overlapped temporal blocking in workgroup-local memory: a TILE_X x TILE_Y
++#    workgroup loads the (TILE+4)^2 halo region of step n, evaluates step n+1
++#    on the (TILE+2)^2 ring in local memory, then evaluates step n+2 on the
++#    tile and writes it to global memory. This is arithmetically identical to
++#    two fused steps (same expressions per cell, deterministic per-cell
++#    results) but streams each field from global memory roughly once per two
++#    steps. A trailing odd step, if any, uses kernel 1.
++#
++# Neither kernel ever writes the outer ring of cells, and both buffer pairs
++# are initialised with the initial fields, so ghost cells stay fixed exactly
++# as in the baseline. Only KernelAbstractions constructs are used
++# (@localmem/@synchronize at top level), so the code stays portable across
++# CPU, CUDABackend and a future ROCBackend.
+ 
+ using KernelAbstractions
+ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
++# Workgroup/tile geometry. The two-step kernel assumes the launch workgroup
++# size equals (TILE_X, TILE_Y); run_candidate! always launches it that way.
++const TILE_X = 16
++const TILE_Y = 16
++
++@inline function laplacian(A, x, y, dx)
+     @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+     @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+     return DAx + DAy
+ end
+ 
+-@kernel function calculate_gs_ka!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
++# One fused Gray-Scott step over the interior cells (x, y) = (i-1, j-1) with
++# i, j in 2..nx-1, 2..ny-1. Lanes outside the ndrange are masked by
++# KernelAbstractions itself.
++@kernel function gray_scott_step_kernel!(U_out, V_out, U_in, V_in, D_u, D_v, F, k, dt, dx)
+     x, y = @index(Global, NTuple)
++    i = x + 1
++    j = y + 1
++    @inbounds begin
++        u = U_in[i, j]
++        v = V_in[i, j]
++        ΔU = laplacian(U_in, i, j, dx)
++        ΔV = laplacian(V_in, i, j, dx)
++        UVV = u * (v ^ 2)
++        U_out[i, j] = u + (D_u * ΔU - UVV + F * (1 - u)) * dt
++        V_out[i, j] = v + (D_v * ΔV + UVV - (F + k) * v) * dt
++    end
++end
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
++# Two fused Gray-Scott steps via an overlapped tile in local memory.
++# Local-memory index (sx, sy) corresponds to global cell
++# (gi0 + sx - 3, gj0 + sy - 3), i.e. a halo of 2 around the tile.
++@kernel function gray_scott_two_step_kernel!(U_out, V_out, U_in, V_in, D_u, D_v, F, k, dt, dx, nx, ny)
++    u0 = @localmem Float64 (TILE_X + 4, TILE_Y + 4)
++    v0 = @localmem Float64 (TILE_X + 4, TILE_Y + 4)
++    u1 = @localmem Float64 (TILE_X + 4, TILE_Y + 4)
++    v1 = @localmem Float64 (TILE_X + 4, TILE_Y + 4)
+ 
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++    gx, gy = @index(Group, NTuple)
++    lx, ly = @index(Local, NTuple)
++
++    # NOTE: on CPU each @synchronize-separated segment becomes its own loop,
++    # so values derived from indices are recomputed inside every segment.
++
++    # Load the step-n halo region (TILE+4)^2. Loads are clipped to the global
++    # array; slots outside it stay uninitialised and are only ever consumed by
++    # lanes whose final stores are masked out.
++    gi0 = (gx - 1) * TILE_X + 2   # global i of this tile's first cell
++    gj0 = (gy - 1) * TILE_Y + 2   # global j of this tile's first cell
++    for dj in 0:1, di in 0:1
++        sx = lx + TILE_X * di
++        sy = ly + TILE_Y * dj
++        if (sx <= TILE_X + 4) && (sy <= TILE_Y + 4)
++            i = gi0 + sx - 3
++            j = gj0 + sy - 3
++            if (1 <= i <= nx) && (1 <= j <= ny)
++                @inbounds u0[sx, sy] = U_in[i, j]
++                @inbounds v0[sx, sy] = V_in[i, j]
++            end
++        end
+     end
+-end
++    @synchronize()
+ 
+-@kernel function update_gs_ka!(U, V, DU, DV, dt, nx, ny)
+-    x, y = @index(Global, NTuple)
++    # Step n+1 on the (TILE+2)^2 ring (local indices 2..TILE+3). Global ghost
++    # cells keep their (fixed) value, exactly like the baseline's skip.
++    gi0 = (gx - 1) * TILE_X + 2
++    gj0 = (gy - 1) * TILE_Y + 2
++    for dj in 0:1, di in 0:1
++        sx = lx + 1 + TILE_X * di
++        sy = ly + 1 + TILE_Y * dj
++        if (sx <= TILE_X + 3) && (sy <= TILE_Y + 3)
++            i = gi0 + sx - 3
++            j = gj0 + sy - 3
++            if (i == 1) || (i == nx) || (j == 1) || (j == ny)
++                @inbounds u1[sx, sy] = u0[sx, sy]
++                @inbounds v1[sx, sy] = v0[sx, sy]
++            else
++                @inbounds begin
++                    u = u0[sx, sy]
++                    v = v0[sx, sy]
++                    ΔU = laplacian(u0, sx, sy, dx)
++                    ΔV = laplacian(v0, sx, sy, dx)
++                    UVV = u * (v ^ 2)
++                    u1[sx, sy] = u + (D_u * ΔU - UVV + F * (1 - u)) * dt
++                    v1[sx, sy] = v + (D_v * ΔV + UVV - (F + k) * v) * dt
++                end
++            end
++        end
++    end
++    @synchronize()
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++    # Step n+2 for this lane's tile cell, written straight to global memory.
++    x = (gx - 1) * TILE_X + lx
++    y = (gy - 1) * TILE_Y + ly
++    i = x + 1
++    j = y + 1
++    if (i < nx) && (j < ny)
++        sx = lx + 2
++        sy = ly + 2
++        @inbounds begin
++            u = u1[sx, sy]
++            v = v1[sx, sy]
++            ΔU = laplacian(u1, sx, sy, dx)
++            ΔV = laplacian(v1, sx, sy, dx)
++            UVV = u * (v ^ 2)
++            U_out[i, j] = u + (D_u * ΔU - UVV + F * (1 - u)) * dt
++            V_out[i, j] = v + (D_v * ΔV + UVV - (F + k) * v) * dt
++        end
+     end
+ end
+ 
+-struct CandidateState{B,A}
++mutable struct CandidateState{B,A}
+     backend::B
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    Ut::A
++    Vt::A
+ end
+ 
+ function prepare_candidate(
+@@ -55,27 +154,53 @@ function prepare_candidate(
+     V::AbstractMatrix{Float64};
+     backend=select_backend(),
+ )
+-    # Transfer to the GPU
+-    U_gpu = to_device(backend, U)
+-    V_gpu = to_device(backend, V)
+-    DU = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    DV = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    return CandidateState(backend, U_gpu, V_gpu, DU, DV)
++    # Both buffer pairs must hold the initial fields so that the ghost ring
++    # (never written by the kernels) stays fixed in whichever buffer is read.
++    U_a = to_device(backend, U)
++    V_a = to_device(backend, V)
++    U_b = to_device(backend, U)
++    V_b = to_device(backend, V)
++    return CandidateState(backend, U_a, V_a, U_b, V_b)
++end
++
++@inline function swap_buffers!(state::CandidateState)
++    u = state.U
++    v = state.V
++    state.U = state.Ut
++    state.V = state.Vt
++    state.Ut = u
++    state.Vt = v
++    return state
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    # Compile KA kernels
+-    calculate! = calculate_gs_ka!(state.backend, (16, 16))
+-    update! = update_gs_ka!(state.backend, (16, 16))
+-    for _ in 1:steps
+-        calculate!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny;
+-            ndrange=(nx, ny),
++    backend = state.backend
++    pairs = steps >> 1
++    if pairs > 0
++        two_step! = gray_scott_two_step_kernel!(backend, (TILE_X, TILE_Y))
++        # Pad the ndrange to whole tiles so every lane takes part in the
++        # local-memory loads and barriers; out-of-grid lanes mask their stores.
++        ndrange2 = (TILE_X * cld(nx - 2, TILE_X), TILE_Y * cld(ny - 2, TILE_Y))
++        for _ in 1:pairs
++            two_step!(
++                state.Ut, state.Vt, state.U, state.V,
++                p.D_u, p.D_v, p.F, p.k, p.dt, p.dx, nx, ny;
++                ndrange=ndrange2,
++            )
++            swap_buffers!(state)
++        end
++    end
++    if isodd(steps)
++        step! = gray_scott_step_kernel!(backend, (TILE_X, TILE_Y))
++        step!(
++            state.Ut, state.Vt, state.U, state.V,
++            p.D_u, p.D_v, p.F, p.k, p.dt, p.dx;
++            ndrange=(nx - 2, ny - 2),
+         )
+-        update!(state.U, state.V, state.DU, state.DV, p.dt, nx, ny; ndrange=(nx, ny))
++        swap_buffers!(state)
+     end
+-    KernelAbstractions.synchronize(state.backend)
++    KernelAbstractions.synchronize(backend)
+     return state
+ end
+ 

@@ -1,0 +1,354 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index 7ae570d..f519bfb 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -1,53 +1,246 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized candidate: streaming ("2.5D") temporal blocking of the Gray-Scott
++# update. Each launch advances up to HMAX timesteps.
++#
++# * A workgroup of TX work-items owns a strip of TX grid columns: the OX = TX-2h
++#   output columns plus an h-column halo on each side. It walks down a segment of
++#   SY output rows one row at a time. Each work-item owns one column.
++# * h time levels are pipelined behind the walk. On iteration j the work-item
++#   loads level-0 (input) row j, and computes level-l row j-2l for l = 1..h. Level
++#   l row i needs level l-1 rows i-1, i, i+1. Those rows were produced on the three
++#   previous iterations, so all h levels advance together with one barrier per
++#   iteration. Level h is written to the output buffer. Every new value is formed
++#   only from the previous level, so this is exactly h explicit steps.
++# * Vertical neighbours stay in registers: per level, a 3-slot ring of rows. The
++#   main loop is unrolled 3x, so every ring index is a compile-time constant.
++#   Horizontal neighbours go through local memory: each level's centre row is
++#   published into a double-buffered (TX, h) array per field, which needs only one
++#   @synchronize per row.
++# * Input rows are prefetched three iterations ahead, with fully coalesced loads.
++#   Output stores are coalesced too.
++# * Redundant work is only the h-column x halo and an h-row y halo per segment.
++#   This is much less than with square tiles. Pipeline fill and drain levels are
++#   skipped with workgroup-uniform branches. The steady state runs a branch-free,
++#   select-free fast path when every row touched is interior.
++# * Ghost cells and cells outside the grid are restored with ifelse on the slow
++#   path, so the fixed ring never changes. Neighbours past the strip edge are
++#   clamped. That only corrupts halo columns already outside the valid region.
++# * The update is algebraically refactored (dt, D and 1/dx folded into constants,
++#   FMA-friendly). That is the same Gray-Scott step up to floating-point
++#   reassociation.
++# * Global fields ping-pong between two buffers. Both buffers start with the
++#   initial ghost ring, and the kernel never writes ghost cells.
++#
++# Only portable KernelAbstractions features are used (@localmem, @private,
++# @synchronize at the top level of the loop body), so the code runs on CPU(),
++# CUDABackend() and ROCBackend(). The kernels are generated, one per fused-step
++# count h = 1..HMAX, so the unrolled code has constant register indices.
+ 
+ using KernelAbstractions
+ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
++const TX = 128            # work-items (= strip columns) per workgroup
++const HMAX = 6            # timesteps fused per launch
++const SY_MIN = 16         # output rows per workgroup segment, lower bound
++const SY_MAX = 256
++const TARGET_GROUPS = 1024
++
++# Ring index of level m (0-based), slot s (0..2).
++ri(m, s) = 3 * m + s + 1
++
++# Common per-section definitions. KernelAbstractions' CPU backend runs each
++# section between barriers as its own loop over work-items, so plain locals are
++# recomputed in every section.
++function gen_prelude(h, k)
++    quote
++        X = (gx - 1) * $(TX - 2h) + (2 - $h) + (t - 1)
++        y0 = 2 + (gy - 1) * SY
++        js = y0 - $h
++        n = 3 * (it - 1) + $k
++        j = js + n
++        b = (n & 1) + 1
++    end
+ end
+ 
+-@kernel function calculate_gs_ka!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x, y = @index(Global, NTuple)
++# Publish each level's centre row for iteration n = 3(it-1)+k. That is the row
++# computed two iterations ago, slot (k+1) % 3.
++function gen_publish(h, k)
++    s = (k + 1) % 3
++    stmts = Any[gen_prelude(h, k)]
++    for m in 0:(h - 1)
++        push!(stmts, :(sU[t, $(m + 1), b] = ru[$(ri(m, s))]))
++        push!(stmts, :(sV[t, $(m + 1), b] = rv[$(ri(m, s))]))
++    end
++    return Expr(:block, stmts...)
++end
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
++# One level-l cell update on iteration n (slot k). Reads level l-1, writes level l
++# (or the output for l == h).
++function gen_level(h, l, k, fast::Bool)
++    up = ri(l - 1, k % 3)
++    ce = ri(l - 1, (k + 1) % 3)
++    dn = ri(l - 1, (k + 2) % 3)
++    cu, cv, su, sv = Symbol(:cu_, l), Symbol(:cv_, l), Symbol(:su_, l), Symbol(:sv_, l)
++    m1, m2, un, vn = Symbol(:m1_, l), Symbol(:m2_, l), Symbol(:un_, l), Symbol(:vn_, l)
++    i = Symbol(:i_, l)
++    body = quote
++        $i = j - $(2l)
++        $cu = ru[$ce]
++        $cv = rv[$ce]
++        # Five-point Laplacian neighbour sums (times 1/dx, folded into au/av).
++        $su = (sU[tl, $l, b] + sU[tr, $l, b]) + (ru[$up] + ru[$dn])
++        $sv = (sV[tl, $l, b] + sV[tr, $l, b]) + (rv[$up] + rv[$dn])
++        # u + dt*(D_u*(S_u - 4u) - u*v^2 + F*(1-u))
++        # v + dt*(D_v*(S_v - 4v) + u*v^2 - (F+k)*v)
++        $m1 = $cu * $cv
++        $m2 = $m1 * $cv
++        $un = muladd(-dt, $m2, muladd(au, $su, muladd(cAu, $cu, dtF)))
++        $vn = muladd(dt, $m2, muladd(av, $sv, cBv * $cv))
++    end
++    stmts = Any[body]
++    if !fast
++        push!(stmts, quote
++            interior = xint & (1 < $i) & ($i < ny)
++            $un = ifelse(interior, $un, $cu)
++            $vn = ifelse(interior, $vn, $cv)
++        end)
++    end
++    if l < h
++        push!(stmts, :(ru[$(ri(l, k))] = $un))
++        push!(stmts, :(rv[$(ri(l, k))] = $vn))
++    else
++        cond = fast ? :(outx) :
++            :(outx & xint & (y0 <= $i) & ($i <= y0 + SY - 1) & (1 < $i) & ($i < ny))
++        push!(stmts, quote
++            if $cond
++                Uo[X, $i] = $un
++                Vo[X, $i] = $vn
++            end
++        end)
++    end
++    code = Expr(:block, stmts...)
++    if fast
++        return code
++    end
++    # Level l row j-2l is valid (and needed) only for 3l <= n <= SY-1+2h+l.
++    return quote
++        if ($(3l) <= n) & (n <= SY + $(2h - 1 + l))
++            $code
++        end
++    end
++end
+ 
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++function gen_compute(h, k)
++    fast = Expr(:block, (gen_level(h, l, k, true) for l in h:-1:1)...)
++    slow = Expr(:block, (gen_level(h, l, k, false) for l in h:-1:1)...)
++    quote
++        $(gen_prelude(h, k))
++        tl = max(t - 1, 1)
++        tr = min(t + 1, $TX)
++        xint = (1 < X) & (X < nx)
++        outx = ($h < t) & (t <= $(TX - h))
++        allvalid = ($(3h) <= n) & (n <= SY + $(2h))
++        rowsint = (j - $(2h) > 1) & (j - 2 < ny)
++        if allvalid & rowsint & xint
++            $fast
++        else
++            $slow
++        end
++        # Level 0: row j (prefetched) replaces row j-3, then prefetch row j+3.
++        ru[$(ri(0, k))] = qu[$(k + 1)]
++        rv[$(ri(0, k))] = qv[$(k + 1)]
++        rn = j + 3
++        if (1 <= X) & (X <= nx) & (1 <= rn) & (rn <= ny) & (n + 3 <= SY + $(2h - 1))
++            qu[$(k + 1)] = Ui[X, rn]
++            qv[$(k + 1)] = Vi[X, rn]
++        else
++            qu[$(k + 1)] = zero(eltype(Uo))
++            qv[$(k + 1)] = zero(eltype(Uo))
++        end
+     end
+ end
+ 
+-@kernel function update_gs_ka!(U, V, DU, DV, dt, nx, ny)
+-    x, y = @index(Global, NTuple)
++function gen_kernel_body(h)
++    loop = Any[]
++    for k in 0:2
++        push!(loop, gen_publish(h, k))
++        push!(loop, :(@synchronize()))
++        push!(loop, gen_compute(h, k))
++    end
++    init = Any[]
++    for s in 1:(3h)
++        push!(init, :(ru[$s] = zero(eltype(Uo))))
++        push!(init, :(rv[$s] = zero(eltype(Uo))))
++    end
++    for k in 0:2
++        push!(init, quote
++            row = js + $k
++            if (1 <= X) & (X <= nx) & (1 <= row) & (row <= ny)
++                qu[$(k + 1)] = Ui[X, row]
++                qv[$(k + 1)] = Vi[X, row]
++            else
++                qu[$(k + 1)] = zero(eltype(Uo))
++                qv[$(k + 1)] = zero(eltype(Uo))
++            end
++        end)
++    end
++    quote
++        gx, gy = @index(Group, NTuple)
++        t, _ = @index(Local, NTuple)
++        sU = @localmem eltype(Uo) ($TX, $h, 2)
++        sV = @localmem eltype(Uo) ($TX, $h, 2)
++        ru = @private eltype(Uo) ($(3h),)
++        rv = @private eltype(Uo) ($(3h),)
++        qu = @private eltype(Uo) (3,)
++        qv = @private eltype(Uo) (3,)
++        X = (gx - 1) * $(TX - 2h) + (2 - $h) + (t - 1)
++        y0 = 2 + (gy - 1) * SY
++        js = y0 - $h
++        $(init...)
++        for it in 1:ngrp
++            $(loop...)
++        end
++    end
++end
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++# Splice nested `begin ... end` blocks into their parent block, so every
++# @synchronize sits at the top level of the loop body. Bodies of `if` and `for`
++# keep their own blocks.
++function flatten_blocks(ex)
++    ex isa Expr || return ex
++    args = Any[]
++    for a in ex.args
++        a = flatten_blocks(a)
++        if ex.head === :block && a isa Expr && a.head === :block
++            append!(args, a.args)
++        else
++            push!(args, a)
++        end
+     end
++    return Expr(ex.head, args...)
+ end
+ 
+-struct CandidateState{B,A}
++const KERNELS = Any[]
++for h in 1:HMAX
++    name = Symbol(:gs_stream_h, h, :!)
++    body = flatten_blocks(gen_kernel_body(h))
++    @eval @kernel inbounds = true function $name(
++        Uo, Vo, @Const(Ui), @Const(Vi), au, av, cAu, cBv, dtF, dt, nx, ny, SY, ngrp,
++    )
++        $(body.args...)
++    end
++    push!(KERNELS, getfield(@__MODULE__, name))
++end
++
++mutable struct CandidateState{B,A}
+     backend::B
+-    U::A
++    U::A   # current fields
+     V::A
+-    DU::A
+-    DV::A
++    U2::A  # scratch (next) fields; ghost ring identical to U/V
++    V2::A
+ end
+ 
+ function prepare_candidate(
+@@ -55,25 +248,60 @@ function prepare_candidate(
+     V::AbstractMatrix{Float64};
+     backend=select_backend(),
+ )
+-    # Transfer to the GPU
++    # Transfer to the device. Both ping-pong buffers carry the fixed ghost ring.
+     U_gpu = to_device(backend, U)
+     V_gpu = to_device(backend, V)
+-    DU = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    DV = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    return CandidateState(backend, U_gpu, V_gpu, DU, DV)
++    U2 = to_device(backend, U)
++    V2 = to_device(backend, V)
++    return CandidateState(backend, U_gpu, V_gpu, U2, V2)
++end
++
++# Output rows per segment: enough workgroups to fill the device, but long
++# segments where the grid allows, so the h-row y halo stays small.
++function segment_rows(nx, ny, h)
++    nstrips = cld(max(nx - 2, 1), TX - 2h)
++    nseg = cld(TARGET_GROUPS, nstrips)
++    return clamp(cld(max(ny - 2, 1), nseg), SY_MIN, SY_MAX)
++end
++
++# Launch `nlaunch` kernels that each fuse h timesteps. `kernel!` has a concrete
++# type here (function barrier), so the launch loop is type-stable.
++function launch_levels!(state::CandidateState, kernel!, h, nlaunch, coeffs, nx, ny)
++    au, av, cAu, cBv, dtF, dt = coeffs
++    SY = segment_rows(nx, ny, h)
++    nstrips = cld(max(nx - 2, 1), TX - 2h)
++    nseg = cld(max(ny - 2, 1), SY)
++    ngrp = cld(SY + 3h, 3)
++    ndrange = (nstrips * TX, nseg)
++    for _ in 1:nlaunch
++        kernel!(
++            state.U2, state.V2, state.U, state.V,
++            au, av, cAu, cBv, dtF, dt, nx, ny, SY, ngrp;
++            ndrange=ndrange,
++        )
++        state.U, state.U2 = state.U2, state.U
++        state.V, state.V2 = state.V2, state.V
++    end
++    return nothing
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    # Compile KA kernels
+-    calculate! = calculate_gs_ka!(state.backend, (16, 16))
+-    update! = update_gs_ka!(state.backend, (16, 16))
+-    for _ in 1:steps
+-        calculate!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny;
+-            ndrange=(nx, ny),
+-        )
+-        update!(state.U, state.V, state.DU, state.DV, p.dt, nx, ny; ndrange=(nx, ny))
++    T = eltype(state.U)
++    dt = T(p.dt)
++    inv_dx = one(T) / T(p.dx)
++    au = dt * T(p.D_u) * inv_dx
++    av = dt * T(p.D_v) * inv_dx
++    dtF = dt * T(p.F)
++    cAu = one(T) - 4 * au - dtF
++    cBv = one(T) - 4 * av - dt * (T(p.F) + T(p.k))
++    coeffs = (au, av, cAu, cBv, dtF, dt)
++    nfull, rest = divrem(steps, HMAX)
++    if nfull > 0
++        launch_levels!(state, KERNELS[HMAX](state.backend, (TX, 1)), HMAX, nfull, coeffs, nx, ny)
++    end
++    if rest > 0
++        launch_levels!(state, KERNELS[rest](state.backend, (TX, 1)), rest, 1, coeffs, nx, ny)
+     end
+     KernelAbstractions.synchronize(state.backend)
+     return state

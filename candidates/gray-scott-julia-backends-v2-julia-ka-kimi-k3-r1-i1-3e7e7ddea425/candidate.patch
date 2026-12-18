@@ -1,0 +1,226 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index af0985b..6a41472 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -5,8 +5,10 @@ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# Initial candidate matches kernels/gray_scott/ka/baseline.jl (CUDA-equivalent launch).
+-const BASELINE_TILE = (16, 16)
++# GPU launch tile. KernelAbstractions walks the first ndrange dimension with
++# consecutive threads, and Julia matrices are column-major, so a (32, 8) tile
++# gives every warp one contiguous 128B segment per field load.
++const GPU_WORKGROUP = (32, 8)
+ 
+ mutable struct CandidateState{B,A}
+     backend::B
+@@ -23,57 +25,170 @@ function prepare_candidate(
+ ) where {T<:AbstractFloat}
+     u_dev = to_device(backend, u)
+     v_dev = to_device(backend, v)
++    # Both buffer pairs start as exact copies of the initial fields: the
++    # kernels below never write boundary rows/columns, so the fixed Dirichlet
++    # boundary is preserved bitwise through every buffer swap.
+     return CandidateState(backend, u_dev, v_dev, copy(u_dev), copy(v_dev))
+ end
+ 
+-@kernel function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
++# One explicit-Euler Gray-Scott update with host-folded coefficients:
++#   u_new = a_u*su + c_u*u_c + df - dt*r
++#   v_new = a_v*sv + c_v*v_c + dt*r
++# with su/sv the 4-neighbor sums, r = u_c*v_c^2, a_u = dt*Du,
++# c_u = 1 - dt*F - 4*dt*Du, df = dt*F (and likewise for v). This is the same
++# update rule as the reference, only reassociated, and muladd lets every
++# backend (CPU, CUDA, ROCm) emit a single rounding-fused FMA.
++@inline function gs_update(u_c, v_c, su, sv, a_u, c_u, a_v, c_v, df, dt)
++    r = u_c * v_c * v_c
++    dtr = dt * r
++    u_new = muladd(a_u, su, muladd(c_u, u_c, df - dtr))
++    v_new = muladd(a_v, sv, muladd(c_v, v_c, dtr))
++    return u_new, v_new
++end
++
++# Single explicit-Euler step over the interior (launched on an (h-2, w-2)
++# grid, indices offset by one). Used for odd remainder steps.
++@kernel function candidate_step!(u_next, v_next, u, v, a_u, c_u, a_v, c_v, df, dt)
+     y, x = @index(Global, NTuple)
+-    height, width = size(u)
+-    if 1 < y < height && 1 < x < width
+-        u_center = u[y, x]
+-        v_center = v[y, x]
+-        lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                4 * u_center
+-        lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                4 * v_center
+-        reaction = u_center * v_center * v_center
+-        u_next[y, x] = u_center +
+-                       dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
+-        v_next[y, x] = v_center +
+-                       dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++    yy = y + 1
++    xx = x + 1
++    @inbounds begin
++        su = (u[yy - 1, xx] + u[yy + 1, xx]) + (u[yy, xx - 1] + u[yy, xx + 1])
++        sv = (v[yy - 1, xx] + v[yy + 1, xx]) + (v[yy, xx - 1] + v[yy, xx + 1])
++        u_new, v_new = gs_update(u[yy, xx], v[yy, xx], su, sv, a_u, c_u, a_v, c_v, df, dt)
++        u_next[yy, xx] = u_new
++        v_next[yy, xx] = v_new
+     end
+ end
+ 
+-function candidate_launch_kwargs(backend, height::Int, width::Int)
+-    ndrange = (height, width)
+-    if backend isa CPU
+-        return ndrange, NamedTuple()
++# Two fused explicit-Euler steps (temporal blocking). Each thread reads the
++# 13-point diamond of (u, v) at time t, reconstructs the time-(t+1) values of
++# its 5-point cross in registers, and writes time-(t+2). This halves global
++# memory traffic and kernel launches per step; the update rule, 5-point
++# stencil, fixed boundary conditions, and dt semantics are unchanged.
++#
++# Boundary handling: neighbors that lie on the fixed boundary rows/columns
++# keep their time-t value (they are never updated by any step). The outermost
++# diamond reads are clamped into the array so every load stays in bounds; the
++# values computed from clamped reads are discarded by the select.
++@kernel function candidate_pair!(u_next, v_next, u, v, a_u, c_u, a_v, c_v, df, dt)
++    y, x = @index(Global, NTuple)
++    yy = y + 1
++    xx = x + 1
++    height, width = size(u)
++    ynn = max(yy - 2, 1)
++    yss = min(yy + 2, height)
++    xww = max(xx - 2, 1)
++    xee = min(xx + 2, width)
++    interior_n = yy > 2
++    interior_s = yy < height - 1
++    interior_w = xx > 2
++    interior_e = xx < width - 1
++    @inbounds begin
++        # 13-point diamond at time t (a..m, row by row).
++        ua = u[ynn, xx]
++        va = v[ynn, xx]
++        ub = u[yy - 1, xx - 1]
++        vb = v[yy - 1, xx - 1]
++        uc = u[yy - 1, xx]
++        vc = v[yy - 1, xx]
++        ud = u[yy - 1, xx + 1]
++        vd = v[yy - 1, xx + 1]
++        ue = u[yy, xww]
++        ve = v[yy, xww]
++        uf = u[yy, xx - 1]
++        vf = v[yy, xx - 1]
++        ug = u[yy, xx]
++        vg = v[yy, xx]
++        uh = u[yy, xx + 1]
++        vh = v[yy, xx + 1]
++        ui = u[yy, xee]
++        vi = v[yy, xee]
++        uj = u[yy + 1, xx - 1]
++        vj = v[yy + 1, xx - 1]
++        uk = u[yy + 1, xx]
++        vk = v[yy + 1, xx]
++        ul = u[yy + 1, xx + 1]
++        vl = v[yy + 1, xx + 1]
++        um = u[yss, xx]
++        vm = v[yss, xx]
++
++        # Neighbor sums for the time-(t+1) cross updates.
++        su_c = (uc + uk) + (uf + uh)
++        sv_c = (vc + vk) + (vf + vh)
++        su_n = (ua + ug) + (ub + ud)
++        sv_n = (va + vg) + (vb + vd)
++        su_s = (um + ug) + (uj + ul)
++        sv_s = (vm + vg) + (vj + vl)
++        su_w = (ub + uj) + (ue + ug)
++        sv_w = (vb + vj) + (ve + vg)
++        su_e = (ud + ul) + (ui + ug)
++        sv_e = (vd + vl) + (vi + vg)
++
++        # Time-(t+1) values of the 5-point cross centered at (yy, xx).
++        u1_c, v1_c = gs_update(ug, vg, su_c, sv_c, a_u, c_u, a_v, c_v, df, dt)
++        u1_n, v1_n = gs_update(uc, vc, su_n, sv_n, a_u, c_u, a_v, c_v, df, dt)
++        u1_s, v1_s = gs_update(uk, vk, su_s, sv_s, a_u, c_u, a_v, c_v, df, dt)
++        u1_w, v1_w = gs_update(uf, vf, su_w, sv_w, a_u, c_u, a_v, c_v, df, dt)
++        u1_e, v1_e = gs_update(uh, vh, su_e, sv_e, a_u, c_u, a_v, c_v, df, dt)
++
++        # Fixed boundary neighbors keep their time-t value.
++        u1_n = interior_n ? u1_n : uc
++        v1_n = interior_n ? v1_n : vc
++        u1_s = interior_s ? u1_s : uk
++        v1_s = interior_s ? v1_s : vk
++        u1_w = interior_w ? u1_w : uf
++        v1_w = interior_w ? v1_w : vf
++        u1_e = interior_e ? u1_e : uh
++        v1_e = interior_e ? v1_e : vh
++
++        # Time-(t+2) update at the center.
++        su2 = (u1_n + u1_s) + (u1_w + u1_e)
++        sv2 = (v1_n + v1_s) + (v1_w + v1_e)
++        u_new, v_new = gs_update(u1_c, v1_c, su2, sv2, a_u, c_u, a_v, c_v, df, dt)
++        u_next[yy, xx] = u_new
++        v_next[yy, xx] = v_new
+     end
+-    return ndrange, (workgroupsize=BASELINE_TILE,)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    kernel! = candidate_kernel!(state.backend)
++    backend = state.backend
+     height, width = size(state.u)
+-    ndrange, launch_kwargs = candidate_launch_kwargs(state.backend, height, width)
+-    for _ in 1:steps
+-        kernel!(
+-            state.u_next,
+-            state.v_next,
+-            state.u,
+-            state.v,
+-            p.diffusion_u,
+-            p.diffusion_v,
+-            p.feed,
+-            p.kill,
+-            p.dt;
+-            ndrange,
+-            launch_kwargs...,
+-        )
+-        state.u, state.u_next = state.u_next, state.u
+-        state.v, state.v_next = state.v_next, state.v
++    height >= 3 && width >= 3 || return state
++    # Fold every per-step scalar into a handful of coefficients (computed once
++    # per run, in the working precision).
++    dt = p.dt
++    a_u = dt * p.diffusion_u
++    a_v = dt * p.diffusion_v
++    c_u = one(dt) - dt * p.feed - 4 * a_u
++    c_v = one(dt) - dt * (p.feed + p.kill) - 4 * a_v
++    df = dt * p.feed
++    ndrange = (height - 2, width - 2)
++    if backend isa CPU
++        step! = candidate_step!(backend)
++        pair! = candidate_pair!(backend)
++    else
++        step! = candidate_step!(backend, GPU_WORKGROUP)
++        pair! = candidate_pair!(backend, GPU_WORKGROUP)
++    end
++    u, v = state.u, state.v
++    u_next, v_next = state.u_next, state.v_next
++    # Fused double steps first, then a single step when `steps` is odd.
++    for _ in 1:(steps >> 1)
++        pair!(u_next, v_next, u, v, a_u, c_u, a_v, c_v, df, dt; ndrange)
++        u, u_next = u_next, u
++        v, v_next = v_next, v
++    end
++    if isodd(steps)
++        step!(u_next, v_next, u, v, a_u, c_u, a_v, c_v, df, dt; ndrange)
++        u, u_next = u_next, u
++        v, v_next = v_next, v
+     end
+-    KernelAbstractions.synchronize(state.backend)
++    state.u = u
++    state.v = v
++    state.u_next = u_next
++    state.v_next = v_next
++    KernelAbstractions.synchronize(backend)
+     return state
+ end
+ 

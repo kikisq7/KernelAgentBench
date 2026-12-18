@@ -1,0 +1,445 @@
+diff --git a/python/gray_scott/gpu/candidate.py b/python/gray_scott/gpu/candidate.py
+index 0ca0edf..b92bd64 100644
+--- a/python/gray_scott/gpu/candidate.py
++++ b/python/gray_scott/gpu/candidate.py
+@@ -1,98 +1,393 @@
+ """Editable candidate. It starts identical to baseline.py, which is the scored
+ reference for both speed and correctness. Keep prepare_candidate, run_candidate,
+ and candidate_fields.
++
++Optimizations relative to the two-pass notebook baseline:
++
++1. Fused, out-of-place (Jacobi / ping-pong) update: no DU/DV round trip through
++   memory, one kernel launch instead of two.
++2. Two timesteps per launch by local recomputation (temporal blocking without
++   any shared state between programs). For every output cell the kernel loads
++   the 13-point step-n diamond (radius 2), computes the step-(n+1) values at the
++   cell and its four neighbours (each from step-n values only, ghost cells kept
++   fixed), then the step-(n+2) value at the cell from those step-(n+1) values.
++   This is exactly two Jacobi steps of the same update rule and five-point
++   Laplacian; it only recomputes a few step-(n+1) values redundantly instead of
++   round-tripping them through DRAM. DRAM/L2 traffic drops from ~32 to ~16
++   bytes per cell per step, and the launch count is halved.
++3. Fields live in padded work buffers (2 rows above, 16 columns to the left and
++   generous slack to the right/bottom), so all stencil loads are unmasked and
++   x = 0 is 128-byte aligned. The ghost ring is copied unchanged every step;
++   cells outside the grid are never stored.
++4. The step loop replays cached CUDA graphs (built once per grid shape on the
++   persistent work buffers) instead of issuing Python launches per step; each
++   run copies its fields in and out of the work buffers with Triton kernels.
++5. Tile shape / num_warps of the two-step kernel are autotuned per grid shape.
+ """
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ 
+ import numpy as np
+ import torch
+ import triton
+ import triton.language as tl
+ 
+-BLOCK = 16
++# Padding of the work buffers (in cells).
++ROW0 = 2  # rows above y = 0 (stencil radius 2)
++COL0 = 16  # columns left of x = 0 (>= 2; 16 doubles keeps x = 0 128-byte aligned)
++MAX_BLOCK_X = 256  # upper bound on any tile width used below
++MAX_BLOCK_Y = 64  # upper bound on any tile height used below
++
++# Single-step kernel (only used for odd remainders) and copy kernels.
++ONE_BLOCK_X = 64
++ONE_BLOCK_Y = 16
++ONE_NUM_WARPS = 8
++COPY_BLOCK_X = 128
++COPY_BLOCK_Y = 8
++
++# CUDA graphs: each "unit" is two two-step launches (A -> B -> A) = 4 timesteps.
++GRAPH_UNIT_SIZES = (1, 2, 4, 8, 16, 32)
++
++_GRAPHS_ENABLED = True
+ 
+ 
+ @triton.jit
+-def laplacian(A, x, y, dx, nx, mask):
+-    center = tl.load(A + x + nx * y, mask=mask)
+-    DAx = (tl.load(A + (x - 1) + nx * y, mask=mask) - (2 * center)
+-           + tl.load(A + (x + 1) + nx * y, mask=mask)) / dx
+-    DAy = (tl.load(A + x + nx * (y - 1), mask=mask) - (2 * center)
+-           + tl.load(A + x + nx * (y + 1), mask=mask)) / dx
+-    return DAx + DAy
++def _gs_update(u_c, u_l, u_r, u_d, u_t, v_c, v_l, v_r, v_d, v_t,
++               D_u, D_v, F, Fk, dt, inv_dx):
++    # Same five-point Laplacian (divided by dx, as in the notebook) and update rule.
++    DeltaU = ((u_l - 2 * u_c) + u_r) * inv_dx + ((u_d - 2 * u_c) + u_t) * inv_dx
++    DeltaV = ((v_l - 2 * v_c) + v_r) * inv_dx + ((v_d - 2 * v_c) + v_t) * inv_dx
++    UVV = u_c * (v_c * v_c)
++    du = D_u * DeltaU - UVV + F * (1 - u_c)
++    dv = D_v * DeltaV + UVV - Fk * v_c
++    return u_c + du * dt, v_c + dv * dt
+ 
+ 
+ # P holds [D_u, D_v, F, k, dt, dx] as float64: Triton passes Python floats as fp32.
++@triton.autotune(
++    configs=[
++        triton.Config({"BLOCK_X": 64, "BLOCK_Y": 8}, num_warps=4),
++        triton.Config({"BLOCK_X": 64, "BLOCK_Y": 8}, num_warps=8),
++        triton.Config({"BLOCK_X": 128, "BLOCK_Y": 4}, num_warps=8),
++        triton.Config({"BLOCK_X": 64, "BLOCK_Y": 16}, num_warps=8),
++        triton.Config({"BLOCK_X": 128, "BLOCK_Y": 8}, num_warps=8),
++        triton.Config({"BLOCK_X": 128, "BLOCK_Y": 4}, num_warps=4),
++        triton.Config({"BLOCK_X": 32, "BLOCK_Y": 16}, num_warps=4),
++        triton.Config({"BLOCK_X": 32, "BLOCK_Y": 32}, num_warps=8),
++    ],
++    key=["nx", "ny"],
++)
+ @triton.jit
+-def calculate_gs_triton(DU, DV, U, V, P, nx, ny, BLOCK: tl.constexpr):
+-    x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[None, :]
+-    y = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[:, None]
++def gs_two_step_kernel(U_in, V_in, U_out, V_out, P, nx, ny, pitch,
++                       ROW0: tl.constexpr, COL0: tl.constexpr,
++                       BLOCK_X: tl.constexpr, BLOCK_Y: tl.constexpr):
++    xs = tl.program_id(0) * BLOCK_X + tl.arange(0, BLOCK_X)
++    ys = tl.program_id(1) * BLOCK_Y + tl.arange(0, BLOCK_Y)
++
+     D_u = tl.load(P + 0)
+     D_v = tl.load(P + 1)
+     F = tl.load(P + 2)
+     k = tl.load(P + 3)
++    dt = tl.load(P + 4)
+     dx = tl.load(P + 5)
++    Fk = F + k
++    inv_dx = 1.0 / dx
++
++    # Interior (non-ghost) predicates of the cell and of its four neighbours.
++    ix_c = (xs >= 1) & (xs < nx - 1)
++    ix_l = (xs >= 2) & (xs < nx)  # x - 1 is interior
++    ix_r = xs < nx - 2  # x + 1 is interior
++    iy_c = (ys >= 1) & (ys < ny - 1)
++    iy_d = (ys >= 2) & (ys < ny)  # y - 1 is interior
++    iy_t = ys < ny - 2  # y + 1 is interior
++    m_c = iy_c[:, None] & ix_c[None, :]
++    m_l = iy_c[:, None] & ix_l[None, :]
++    m_r = iy_c[:, None] & ix_r[None, :]
++    m_d = iy_d[:, None] & ix_c[None, :]
++    m_t = iy_t[:, None] & ix_c[None, :]
++    inb = (ys < ny)[:, None] & (xs < nx)[None, :]
++
++    off = (ys[:, None] + ROW0) * pitch + (xs[None, :] + COL0)
++    pu = U_in + off
++    pv = V_in + off
++
++    # Step-n values on the radius-2 diamond (padding makes every load in bounds).
++    u_c = tl.load(pu)
++    u_l = tl.load(pu + (-1))
++    u_r = tl.load(pu + 1)
++    u_d = tl.load(pu + (-pitch))
++    u_t = tl.load(pu + pitch)
++    u_ll = tl.load(pu + (-2))
++    u_rr = tl.load(pu + 2)
++    u_dd = tl.load(pu + (-2 * pitch))
++    u_tt = tl.load(pu + 2 * pitch)
++    u_ld = tl.load(pu + (-1 - pitch))
++    u_lt = tl.load(pu + (pitch - 1))
++    u_rd = tl.load(pu + (1 - pitch))
++    u_rt = tl.load(pu + (pitch + 1))
++
++    v_c = tl.load(pv)
++    v_l = tl.load(pv + (-1))
++    v_r = tl.load(pv + 1)
++    v_d = tl.load(pv + (-pitch))
++    v_t = tl.load(pv + pitch)
++    v_ll = tl.load(pv + (-2))
++    v_rr = tl.load(pv + 2)
++    v_dd = tl.load(pv + (-2 * pitch))
++    v_tt = tl.load(pv + 2 * pitch)
++    v_ld = tl.load(pv + (-1 - pitch))
++    v_lt = tl.load(pv + (pitch - 1))
++    v_rd = tl.load(pv + (1 - pitch))
++    v_rt = tl.load(pv + (pitch + 1))
++
++    # Step n+1 at the cell and its four neighbours (ghost cells stay fixed).
++    a_u, a_v = _gs_update(u_c, u_l, u_r, u_d, u_t, v_c, v_l, v_r, v_d, v_t,
++                          D_u, D_v, F, Fk, dt, inv_dx)
++    c1_u = tl.where(m_c, a_u, u_c)
++    c1_v = tl.where(m_c, a_v, v_c)
++
++    a_u, a_v = _gs_update(u_l, u_ll, u_c, u_ld, u_lt, v_l, v_ll, v_c, v_ld, v_lt,
++                          D_u, D_v, F, Fk, dt, inv_dx)
++    l1_u = tl.where(m_l, a_u, u_l)
++    l1_v = tl.where(m_l, a_v, v_l)
+ 
+-    # Skip ghost cells on the boundaries
+-    mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1)
+-    i = x + nx * y
++    a_u, a_v = _gs_update(u_r, u_c, u_rr, u_rd, u_rt, v_r, v_c, v_rr, v_rd, v_rt,
++                          D_u, D_v, F, Fk, dt, inv_dx)
++    r1_u = tl.where(m_r, a_u, u_r)
++    r1_v = tl.where(m_r, a_v, v_r)
+ 
+-    # Compute diffusion
+-    DeltaU = laplacian(U, x, y, dx, nx, mask)
+-    DeltaV = laplacian(V, x, y, dx, nx, mask)
++    a_u, a_v = _gs_update(u_d, u_ld, u_rd, u_dd, u_c, v_d, v_ld, v_rd, v_dd, v_c,
++                          D_u, D_v, F, Fk, dt, inv_dx)
++    d1_u = tl.where(m_d, a_u, u_d)
++    d1_v = tl.where(m_d, a_v, v_d)
+ 
+-    # Update concentration fields
+-    u = tl.load(U + i, mask=mask)
+-    v = tl.load(V + i, mask=mask)
+-    UVV = u * (v * v)
+-    tl.store(DU + i, D_u * DeltaU - UVV + F * (1 - u), mask=mask)
+-    tl.store(DV + i, D_v * DeltaV + UVV - (F + k) * v, mask=mask)
++    a_u, a_v = _gs_update(u_t, u_lt, u_rt, u_c, u_tt, v_t, v_lt, v_rt, v_c, v_tt,
++                          D_u, D_v, F, Fk, dt, inv_dx)
++    t1_u = tl.where(m_t, a_u, u_t)
++    t1_v = tl.where(m_t, a_v, v_t)
++
++    # Step n+2 at the cell from step-(n+1) values only.
++    a_u, a_v = _gs_update(c1_u, l1_u, r1_u, d1_u, t1_u, c1_v, l1_v, r1_v, d1_v, t1_v,
++                          D_u, D_v, F, Fk, dt, inv_dx)
++    out_u = tl.where(m_c, a_u, c1_u)
++    out_v = tl.where(m_c, a_v, c1_v)
++
++    tl.store(U_out + off, out_u, mask=inb)
++    tl.store(V_out + off, out_v, mask=inb)
+ 
+ 
+ @triton.jit
+-def update_gs_triton(U, V, DU, DV, P, nx, ny, BLOCK: tl.constexpr):
+-    x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[None, :]
+-    y = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[:, None]
++def gs_one_step_kernel(U_in, V_in, U_out, V_out, P, nx, ny, pitch,
++                       ROW0: tl.constexpr, COL0: tl.constexpr,
++                       BLOCK_X: tl.constexpr, BLOCK_Y: tl.constexpr):
++    xs = tl.program_id(0) * BLOCK_X + tl.arange(0, BLOCK_X)
++    ys = tl.program_id(1) * BLOCK_Y + tl.arange(0, BLOCK_Y)
++
++    D_u = tl.load(P + 0)
++    D_v = tl.load(P + 1)
++    F = tl.load(P + 2)
++    k = tl.load(P + 3)
+     dt = tl.load(P + 4)
++    dx = tl.load(P + 5)
++    Fk = F + k
++    inv_dx = 1.0 / dx
++
++    m_c = ((ys >= 1) & (ys < ny - 1))[:, None] & ((xs >= 1) & (xs < nx - 1))[None, :]
++    inb = (ys < ny)[:, None] & (xs < nx)[None, :]
++
++    off = (ys[:, None] + ROW0) * pitch + (xs[None, :] + COL0)
++    pu = U_in + off
++    pv = V_in + off
+ 
+-    # Skip ghost cells on the boundaries
+-    mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1)
+-    i = x + nx * y
++    u_c = tl.load(pu)
++    u_l = tl.load(pu + (-1))
++    u_r = tl.load(pu + 1)
++    u_d = tl.load(pu + (-pitch))
++    u_t = tl.load(pu + pitch)
++    v_c = tl.load(pv)
++    v_l = tl.load(pv + (-1))
++    v_r = tl.load(pv + 1)
++    v_d = tl.load(pv + (-pitch))
++    v_t = tl.load(pv + pitch)
+ 
+-    # Update concentration fields
+-    tl.store(U + i, tl.load(U + i, mask=mask) + tl.load(DU + i, mask=mask) * dt, mask=mask)
+-    tl.store(V + i, tl.load(V + i, mask=mask) + tl.load(DV + i, mask=mask) * dt, mask=mask)
++    a_u, a_v = _gs_update(u_c, u_l, u_r, u_d, u_t, v_c, v_l, v_r, v_d, v_t,
++                          D_u, D_v, F, Fk, dt, inv_dx)
++    tl.store(U_out + off, tl.where(m_c, a_u, u_c), mask=inb)
++    tl.store(V_out + off, tl.where(m_c, a_v, v_c), mask=inb)
++
++
++@triton.jit
++def copy_in_kernel(U_src, V_src, U_dst, V_dst, nx, ny, pitch,
++                   ROW0: tl.constexpr, COL0: tl.constexpr,
++                   BLOCK_X: tl.constexpr, BLOCK_Y: tl.constexpr):
++    xs = tl.program_id(0) * BLOCK_X + tl.arange(0, BLOCK_X)
++    ys = tl.program_id(1) * BLOCK_Y + tl.arange(0, BLOCK_Y)
++    inb = (ys < ny)[:, None] & (xs < nx)[None, :]
++    src = ys[:, None] * nx + xs[None, :]
++    dst = (ys[:, None] + ROW0) * pitch + (xs[None, :] + COL0)
++    tl.store(U_dst + dst, tl.load(U_src + src, mask=inb), mask=inb)
++    tl.store(V_dst + dst, tl.load(V_src + src, mask=inb), mask=inb)
++
++
++@triton.jit
++def copy_out_kernel(U_src, V_src, U_dst, V_dst, nx, ny, pitch,
++                    ROW0: tl.constexpr, COL0: tl.constexpr,
++                    BLOCK_X: tl.constexpr, BLOCK_Y: tl.constexpr):
++    xs = tl.program_id(0) * BLOCK_X + tl.arange(0, BLOCK_X)
++    ys = tl.program_id(1) * BLOCK_Y + tl.arange(0, BLOCK_Y)
++    inb = (ys < ny)[:, None] & (xs < nx)[None, :]
++    src = (ys[:, None] + ROW0) * pitch + (xs[None, :] + COL0)
++    dst = ys[:, None] * nx + xs[None, :]
++    tl.store(U_dst + dst, tl.load(U_src + src, mask=inb), mask=inb)
++    tl.store(V_dst + dst, tl.load(V_src + src, mask=inb), mask=inb)
++
++
++@dataclass
++class _Work:
++    """Persistent padded ping-pong buffers (and CUDA graphs) for one grid shape."""
++
++    nx: int
++    ny: int
++    pitch: int
++    bufs: list  # [(U_A, V_A), (U_B, V_B)], flat padded float64 tensors
++    P: torch.Tensor
++    params: tuple | None = None
++    graphs: dict = field(default_factory=dict)  # units -> CUDAGraph (A -> A)
++    ready: bool = False
++
++
++_WORK: dict = {}
++
++
++def _get_work(nx: int, ny: int, device) -> _Work:
++    key = (nx, ny, str(device))
++    work = _WORK.get(key)
++    if work is None:
++        pitch = triton.cdiv(COL0 + nx + 2, 16) * 16
++        rows = ROW0 + ny + MAX_BLOCK_Y + 4
++        size = rows * pitch + 2 * MAX_BLOCK_X + 64
++        bufs = [
++            (torch.zeros(size, dtype=torch.float64, device=device),
++             torch.zeros(size, dtype=torch.float64, device=device))
++            for _ in range(2)
++        ]
++        P = torch.zeros(6, dtype=torch.float64, device=device)
++        work = _Work(nx, ny, pitch, bufs, P)
++        _WORK[key] = work
++    return work
++
++
++def _launch_two(work: _Work, src: int) -> None:
++    (U_in, V_in), (U_out, V_out) = work.bufs[src], work.bufs[src ^ 1]
++    nx, ny = work.nx, work.ny
++    grid = lambda meta: (triton.cdiv(nx, meta["BLOCK_X"]), triton.cdiv(ny, meta["BLOCK_Y"]))  # noqa: E731
++    gs_two_step_kernel[grid](U_in, V_in, U_out, V_out, work.P, nx, ny, work.pitch,
++                             ROW0=ROW0, COL0=COL0)
++
++
++def _launch_one(work: _Work, src: int) -> None:
++    (U_in, V_in), (U_out, V_out) = work.bufs[src], work.bufs[src ^ 1]
++    nx, ny = work.nx, work.ny
++    grid = (triton.cdiv(nx, ONE_BLOCK_X), triton.cdiv(ny, ONE_BLOCK_Y))
++    gs_one_step_kernel[grid](U_in, V_in, U_out, V_out, work.P, nx, ny, work.pitch,
++                             ROW0=ROW0, COL0=COL0, BLOCK_X=ONE_BLOCK_X, BLOCK_Y=ONE_BLOCK_Y,
++                             num_warps=ONE_NUM_WARPS)
++
++
++def _copy(kernel, U_src, V_src, U_dst, V_dst, work: _Work) -> None:
++    grid = (triton.cdiv(work.nx, COPY_BLOCK_X), triton.cdiv(work.ny, COPY_BLOCK_Y))
++    kernel[grid](U_src, V_src, U_dst, V_dst, work.nx, work.ny, work.pitch,
++                 ROW0=ROW0, COL0=COL0, BLOCK_X=COPY_BLOCK_X, BLOCK_Y=COPY_BLOCK_Y,
++                 num_warps=4)
++
++
++def _capture_graph(work: _Work, units: int):
++    graph = torch.cuda.CUDAGraph()
++    main = torch.cuda.current_stream()
++    side = torch.cuda.Stream()
++    side.wait_stream(main)
++    with torch.cuda.stream(side):
++        graph.capture_begin()
++        try:
++            for _ in range(units):
++                _launch_two(work, 0)
++                _launch_two(work, 1)
++        finally:
++            graph.capture_end()
++    main.wait_stream(side)
++    return graph
++
++
++def _setup(work: _Work) -> None:
++    """Compile/autotune the step kernels and capture the CUDA graphs (once per shape).
++
++    Runs before the caller's fields are copied in, so the scratch launches here
++    only touch the work buffers.
++    """
++    global _GRAPHS_ENABLED
++    _launch_two(work, 0)
++    _launch_one(work, 0)
++    if _GRAPHS_ENABLED:
++        try:
++            for units in GRAPH_UNIT_SIZES:
++                work.graphs[units] = _capture_graph(work, units)
++        except Exception:
++            _GRAPHS_ENABLED = False
++            work.graphs = {}
++            torch.cuda.synchronize()
++    work.ready = True
+ 
+ 
+ @dataclass
+ class CandidateState:
+     U: torch.Tensor
+     V: torch.Tensor
+-    DU: torch.Tensor
+-    DV: torch.Tensor
+ 
+ 
+ def prepare_candidate(U: np.ndarray, V: np.ndarray) -> CandidateState:
+     # Transfer to the GPU
+-    U_gpu = torch.from_numpy(np.ascontiguousarray(U)).to("cuda")
+-    V_gpu = torch.from_numpy(np.ascontiguousarray(V)).to("cuda")
+-    return CandidateState(U_gpu, V_gpu, torch.empty_like(U_gpu), torch.empty_like(V_gpu))
++    U_gpu = torch.from_numpy(np.ascontiguousarray(U, dtype=np.float64)).to("cuda")
++    V_gpu = torch.from_numpy(np.ascontiguousarray(V, dtype=np.float64)).to("cuda")
++    return CandidateState(U_gpu, V_gpu)
+ 
+ 
+ def run_candidate(state: CandidateState, p, steps: int) -> CandidateState:
+     ny, nx = state.U.shape
+-    P = torch.tensor([p.D_u, p.D_v, p.F, p.k, p.dt, p.dx], dtype=torch.float64, device="cuda")
+-    grid = (triton.cdiv(nx, BLOCK), triton.cdiv(ny, BLOCK))
+-    for _ in range(steps):
+-        calculate_gs_triton[grid](
+-            state.DU, state.DV, state.U, state.V, P, nx, ny, BLOCK=BLOCK, num_warps=8
+-        )
+-        update_gs_triton[grid](
+-            state.U, state.V, state.DU, state.DV, P, nx, ny, BLOCK=BLOCK, num_warps=8
+-        )
++    work = _get_work(nx, ny, state.U.device)
++    params = (float(p.D_u), float(p.D_v), float(p.F), float(p.k), float(p.dt), float(p.dx))
++    if params != work.params:
++        work.P.copy_(torch.tensor(params, dtype=torch.float64))
++        work.params = params
++    if not work.ready:
++        _setup(work)
++
++    U_src, V_src = state.U.contiguous(), state.V.contiguous()
++    (U_A, V_A) = work.bufs[0]
++    _copy(copy_in_kernel, U_src, V_src, U_A, V_A, work)
++
++    cur = 0
++    units = steps // 4  # each unit: A -> B -> A, two steps per launch
++    if work.graphs:
++        for size in sorted(work.graphs, reverse=True):
++            while units >= size:
++                work.graphs[size].replay()
++                units -= size
++    for _ in range(units):
++        _launch_two(work, 0)
++        _launch_two(work, 1)
++    rem = steps % 4
++    if rem >= 2:
++        _launch_two(work, cur)
++        cur ^= 1
++        rem -= 2
++    if rem == 1:
++        _launch_one(work, cur)
++        cur ^= 1
++
++    U_out, V_out = work.bufs[cur]
++    _copy(copy_out_kernel, U_out, V_out, state.U, state.V, work)
+     return state
+ 
+ 

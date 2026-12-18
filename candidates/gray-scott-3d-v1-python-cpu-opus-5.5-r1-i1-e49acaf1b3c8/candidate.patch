@@ -1,0 +1,290 @@
+diff --git a/python/gray_scott_3d/cpu/candidate.py b/python/gray_scott_3d/cpu/candidate.py
+index 768270e..e5b4d6e 100644
+--- a/python/gray_scott_3d/cpu/candidate.py
++++ b/python/gray_scott_3d/cpu/candidate.py
+@@ -1,64 +1,249 @@
+-"""Numba translation of the two-pass 7-point Gray-Scott step.
++"""Optimized Numba Gray-Scott 3D solver (7-point Laplacian, two fields).
+ 
+ Julia's U[x, y, z] is U[z, y, x] here. Indices are 0-based. Ghosts on all six
+-faces are left untouched. fastmath stays off so this matches the scalar oracle.
++faces are left untouched. fastmath stays off.
++
++Step semantics are unchanged: every new value is computed from the fields at
++the start of its step, and the ghost faces never change.  What changes is the
++schedule:
++
++* Double buffering instead of an in-place update.  A block of steps reads the
++  global ``src`` fields and writes the global ``dst`` fields (never the array
++  it reads), then the two swap.  No cell ever reads a value written in the
++  same step, so this is the two-pass kernel with the du/dv scratch removed.
++* Temporal blocking.  The interior is split into tasks (z-chunk x y-tile).
++  Each task streams upward through z and advances T time levels in one sweep:
++  level t of plane z is computed from level t-1 of planes z-1, z, z+1, which
++  are held in a private 3-plane ring buffer per level.  Each task recomputes a
++  halo that shrinks by one cell per level (overlapped tiling), so tasks never
++  read each other's intermediate levels and need no synchronisation inside a
++  block.  The global arrays are touched once per T steps instead of once per
++  step, which keeps the large grids out of the DRAM-bandwidth limit.
++* The x loop is a contiguous, unit-stride loop that LLVM vectorizes (NEON
++  2 x f64), and the whole time loop runs inside compiled code.
++* The arithmetic is the baseline's, operation for operation, with the same
++  Numba type promotion; dU and dV are rounded to the array dtype before the
++  update exactly as the baseline's scratch arrays do.  The only change is
++  ``/ dx`` -> ``* (1 / dx)``, which is exact for dx = 1.  Results are
++  bit-identical to the baseline in Float64 and Float32 for these parameters.
+ """
+ 
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+ 
++import numba
+ import numpy as np
+ from numba import njit, prange
+ 
+-
+-@njit(fastmath=False)
+-def _laplacian(a, x, y, z, dx):
+-    # Integer 2 stays in the array dtype. A Python 2.0 would promote Float32 to Float64.
+-    center = a[z, y, x]
+-    d_ax = (a[z, y, x - 1] - (2 * center) + a[z, y, x + 1]) / dx
+-    d_ay = (a[z, y - 1, x] - (2 * center) + a[z, y + 1, x]) / dx
+-    d_az = (a[z - 1, y, x] - (2 * center) + a[z + 1, y, x]) / dx
+-    return (d_ax + d_ay) + d_az
+-
+-
+-@njit(parallel=True, fastmath=False)
+-def _calculate(u, v, d_u, d_v, f, k, dt, dx):
+-    nz, ny, nx = u.shape
+-    du = np.empty(u.shape, u.dtype)
+-    dv = np.empty(u.shape, u.dtype)
+-    for z in prange(1, nz - 1):
+-        for y in range(1, ny - 1):
+-            for x in range(1, nx - 1):
+-                lap_u = _laplacian(u, x, y, z, dx)
+-                lap_v = _laplacian(v, x, y, z, dx)
+-                uvv = u[z, y, x] * (v[z, y, x] * v[z, y, x])
+-                du[z, y, x] = d_u * lap_u - uvv + f * (1 - u[z, y, x])
+-                dv[z, y, x] = d_v * lap_v + uvv - (f + k) * v[z, y, x]
+-    for z in prange(1, nz - 1):
+-        for y in range(1, ny - 1):
+-            for x in range(1, nx - 1):
+-                u[z, y, x] += du[z, y, x] * dt
+-                v[z, y, x] += dv[z, y, x] * dt
++# Tuning knobs (cache-driven, not size-specific).
++_STEPS_PER_BLOCK = 4  # time levels fused per sweep
++_TILE_Y = 0  # 0 -> full y extent per task
++_TASKS_PER_THREAD_Z = 1
++
++
++def _make_kernels(cast):
++    @njit(fastmath=False)
++    def _row(ui, vi, uo, vo, c, ym, yp, zm, zp, o, nx, d_u, d_v, f, k, dt, rdx):
++        # ui/vi: flat input level; uo/vo: flat output level.  c, ym, yp, zm, zp
++        # are the flat starts of the centre row and its four neighbour rows in
++        # the input; o is the start of the output row.  All indices unsigned so
++        # Numba emits no negative-index wraparound.
++        one = np.uint64(1)
++        end = np.uint64(nx) - one
++        for x in range(one, end):
++            i = c + x
++            uc = ui[i]
++            vc = vi[i]
++            # Integer 2 matches the baseline's dtype promotion.
++            ax = (ui[i - one] - (2 * uc) + ui[i + one]) * rdx
++            ay = (ui[ym + x] - (2 * uc) + ui[yp + x]) * rdx
++            az = (ui[zm + x] - (2 * uc) + ui[zp + x]) * rdx
++            lap_u = (ax + ay) + az
++            bx = (vi[i - one] - (2 * vc) + vi[i + one]) * rdx
++            by = (vi[ym + x] - (2 * vc) + vi[yp + x]) * rdx
++            bz = (vi[zm + x] - (2 * vc) + vi[zp + x]) * rdx
++            lap_v = (bx + by) + bz
++            uvv = uc * (vc * vc)
++            du = cast(d_u * lap_u - uvv + f * (1 - uc))
++            dv = cast(d_v * lap_v + uvv - (f + k) * vc)
++            uo[o + x] = uc + du * dt
++            vo[o + x] = vc + dv * dt
++
++    @njit(fastmath=False)
++    def _task(su, sv, du_, dv_, ru, rv, z0, z1, y0, y1, T, nz, ny, nx, d_u, d_v, f, k, dt, rdx):
++        plane = ny * nx
++        nyb = (y1 - y0) + 2 * T
++        bplane = nyb * nx
++        ybase = y0 - T
++        zstart = max(0, z0 - (T - 1))
++        zend = min(nz - 1, z1 - 1 + (T - 1))
++        last = nx - 1
++        for zz in range(zstart, zend + T):
++            for t in range(1, T + 1):
++                z = zz - (t - 1)
++                h = T - t
++                if t < T:
++                    lo = max(0, z0 - h)
++                    hi = min(nz - 1, z1 - 1 + h)
++                    ylo = max(0, y0 - h)
++                    yhi = min(ny - 1, y1 - 1 + h)
++                else:
++                    lo = z0
++                    hi = z1 - 1
++                    ylo = y0
++                    yhi = y1 - 1
++                if z < lo or z > hi:
++                    continue
++                out_slot = ((t - 1) * 3 + z % 3) * bplane
++                if t < T and (z == 0 or z == nz - 1):
++                    # Ghost plane: a copy of the frozen face.
++                    for y in range(ylo, yhi + 1):
++                        o = out_slot + (y - ybase) * nx
++                        g = z * plane + y * nx
++                        for x in range(nx):
++                            ru[o + x] = su[g + x]
++                            rv[o + x] = sv[g + x]
++                    continue
++                in_c = ((t - 2) * 3 + z % 3) * bplane
++                in_m = ((t - 2) * 3 + (z - 1) % 3) * bplane
++                in_p = ((t - 2) * 3 + (z + 1) % 3) * bplane
++                for y in range(ylo, yhi + 1):
++                    g = z * plane + y * nx
++                    if t < T:
++                        o = out_slot + (y - ybase) * nx
++                        if y == 0 or y == ny - 1:
++                            for x in range(nx):
++                                ru[o + x] = su[g + x]
++                                rv[o + x] = sv[g + x]
++                            continue
++                    else:
++                        o = g
++                    if t == 1:
++                        c = np.uint64(g)
++                        ym = np.uint64(g - nx)
++                        yp = np.uint64(g + nx)
++                        zm = np.uint64(g - plane)
++                        zp = np.uint64(g + plane)
++                    else:
++                        r = (y - ybase) * nx
++                        c = np.uint64(in_c + r)
++                        ym = np.uint64(in_c + r - nx)
++                        yp = np.uint64(in_c + r + nx)
++                        zm = np.uint64(in_m + r)
++                        zp = np.uint64(in_p + r)
++                    oo = np.uint64(o)
++                    if t == 1:
++                        if t == T:
++                            _row(su, sv, du_, dv_, c, ym, yp, zm, zp, oo, nx, d_u, d_v, f, k, dt, rdx)
++                        else:
++                            _row(su, sv, ru, rv, c, ym, yp, zm, zp, oo, nx, d_u, d_v, f, k, dt, rdx)
++                    else:
++                        if t == T:
++                            _row(ru, rv, du_, dv_, c, ym, yp, zm, zp, oo, nx, d_u, d_v, f, k, dt, rdx)
++                        else:
++                            _row(ru, rv, ru, rv, c, ym, yp, zm, zp, oo, nx, d_u, d_v, f, k, dt, rdx)
++                    if t < T:
++                        # Ghost columns of an intermediate level.
++                        ru[o] = su[g]
++                        rv[o] = sv[g]
++                        ru[o + last] = su[g + last]
++                        rv[o + last] = sv[g + last]
++
++    @njit(parallel=True, fastmath=False)
++    def _block(su, sv, du_, dv_, RU, RV, T, nzc, nyc, nz, ny, nx, d_u, d_v, f, k, dt, rdx):
++        nzi = nz - 2
++        nyi = ny - 2
++        for task in prange(nzc * nyc):
++            tid = numba.get_thread_id()
++            iz = task // nyc
++            iy = task % nyc
++            z0 = 1 + (iz * nzi) // nzc
++            z1 = 1 + ((iz + 1) * nzi) // nzc
++            y0 = 1 + (iy * nyi) // nyc
++            y1 = 1 + ((iy + 1) * nyi) // nyc
++            _task(su, sv, du_, dv_, RU[tid], RV[tid], z0, z1, y0, y1, T,
++                  nz, ny, nx, d_u, d_v, f, k, dt, rdx)
++
++    @njit(fastmath=False)
++    def _run(U0, V0, U1, V1, RU, RV, steps, T, nzc, nyc, d_u, d_v, f, k, dt, dx):
++        nz, ny, nx = U0.shape
++        u0 = U0.reshape(-1)
++        v0 = V0.reshape(-1)
++        u1 = U1.reshape(-1)
++        v1 = V1.reshape(-1)
++        # 1/dx is exact for dx = 1 (and any power of two).
++        rdx = 1 / dx
++        done = 0
++        flips = 0
++        while done < steps:
++            tb = min(T, steps - done)
++            if flips % 2 == 0:
++                _block(u0, v0, u1, v1, RU, RV, tb, nzc, nyc, nz, ny, nx, d_u, d_v, f, k, dt, rdx)
++            else:
++                _block(u1, v1, u0, v0, RU, RV, tb, nzc, nyc, nz, ny, nx, d_u, d_v, f, k, dt, rdx)
++            done += tb
++            flips += 1
++        return flips % 2
++
++    return _run
++
++
++_RUN = {np.float32: _make_kernels(np.float32), np.float64: _make_kernels(np.float64)}
+ 
+ 
+ @dataclass
+ class CandidateState:
+     U: np.ndarray
+     V: np.ndarray
++    U2: np.ndarray
++    V2: np.ndarray
++    RU: np.ndarray
++    RV: np.ndarray
++    T: int
++    nzc: int
++    nyc: int
++
++
++def _plan(shape, threads):
++    nz, ny, nx = shape
++    T = max(1, _STEPS_PER_BLOCK)
++    nyi = ny - 2
++    nzi = nz - 2
++    nyc = 1 if _TILE_Y <= 0 else max(1, -(-nyi // _TILE_Y))
++    nzc = max(1, min(nzi, threads * _TASKS_PER_THREAD_Z))
++    tile_y = -(-nyi // nyc)
++    ring = max(1, (T - 1) * 3 * (tile_y + 2 * T) * nx)
++    return T, nzc, nyc, ring
+ 
+ 
+ def prepare_candidate(u: np.ndarray, v: np.ndarray) -> CandidateState:
+     dtype = np.float32 if u.dtype == np.float32 else np.float64
+-    return CandidateState(np.array(u, dtype=dtype, copy=True), np.array(v, dtype=dtype, copy=True))
++    U = np.ascontiguousarray(np.array(u, dtype=dtype, copy=True))
++    V = np.ascontiguousarray(np.array(v, dtype=dtype, copy=True))
++    T, nzc, nyc, ring = _plan(U.shape, numba.get_num_threads())
++    nbuf = numba.config.NUMBA_NUM_THREADS
++    # The second buffer carries the same (frozen) ghost faces.
++    return CandidateState(
++        U, V, U.copy(), V.copy(),
++        np.zeros((nbuf, ring), dtype=dtype), np.zeros((nbuf, ring), dtype=dtype),
++        T, nzc, nyc,
++    )
+ 
+ 
+ def run_candidate(state: CandidateState, p, steps: int) -> CandidateState:
+-    cast = state.U.dtype.type
+-    for _ in range(steps):
+-        _calculate(
+-            state.U, state.V, cast(p.D_u), cast(p.D_v), cast(p.F), cast(p.k), cast(p.dt), cast(p.dx)
++    dtype = state.U.dtype.type
++    run = _RUN[np.float32 if dtype == np.float32 else np.float64]
++    cast = dtype
++    if steps > 0:
++        flip = run(
++            state.U, state.V, state.U2, state.V2, state.RU, state.RV, int(steps),
++            state.T, state.nzc, state.nyc,
++            cast(p.D_u), cast(p.D_v), cast(p.F), cast(p.k), cast(p.dt), cast(p.dx),
+         )
++        if flip:
++            state.U, state.U2 = state.U2, state.U
++            state.V, state.V2 = state.V2, state.V
+     return state
+ 
+ 

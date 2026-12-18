@@ -1,0 +1,70 @@
+diff --git a/kernels/gray_scott/cpu/candidate.jl b/kernels/gray_scott/cpu/candidate.jl
+index 8848be3..57c0958 100644
+--- a/kernels/gray_scott/cpu/candidate.jl
++++ b/kernels/gray_scott/cpu/candidate.jl
+@@ -5,7 +5,6 @@ using Polyester
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+ # This file is the only source file coding agents may edit for the CPU backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
+ mutable struct CandidateState{A}
+     u::A
+     v::A
+@@ -17,6 +16,27 @@ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<
+     return CandidateState(copy(u), copy(v), copy(u), copy(v))
+ end
+ 
++# One Gray-Scott step (Jacobi update, 5-point Laplacian, fixed boundary).
++#
++# Optimization notes (numerics are identical to the trusted baseline):
++# * The baseline re-copies `u`/`v` into `u_next`/`v_next` on every step only to
++#   keep the boundary rows/columns intact. Boundary cells are never updated by
++#   the stencil, and both ping-pong buffers already hold the initial boundary
++#   values (copied in `prepare_candidate`), so those per-step copies are pure
++#   overhead: dropping them removes two full-grid read+write passes per step
++#   while leaving boundary values bit-identical.
++# * The scalar parameters are hoisted into locals before the `@batch` loop so
++#   the generated Polyester closure captures plain numbers instead of
++#   re-loading struct fields in every iteration (`feed + kill` folds to one
++#   invariant value, exactly as computed in the baseline).
++# * `@inbounds @simd` on the inner loop removes per-access bounds checks (the
++#   index ranges are interior by construction: 2:n-1 with one-cell halo reads)
++#   and lets LLVM vectorize across y; iterations are independent because the
++#   ping-pong buffers never alias, and with no reductions each output element
++#   keeps the exact same arithmetic as the scalar loop.
++# * The per-cell arithmetic is kept in the same order and with the same
++#   constants as the reference implementation, so results stay bit-identical
++#   for both Float32 and Float64.
+ function step!(
+     u_next::AbstractMatrix{T},
+     v_next::AbstractMatrix{T},
+@@ -24,11 +44,14 @@ function step!(
+     v::AbstractMatrix{T},
+     p,
+ ) where {T<:AbstractFloat}
+-    copyto!(u_next, u)
+-    copyto!(v_next, v)
+     height, width = size(u)
++    diffusion_u = p.diffusion_u
++    diffusion_v = p.diffusion_v
++    feed = p.feed
++    feed_plus_kill = p.feed + p.kill
++    dt = p.dt
+     @batch for x in 2:width-1
+-        for y in 2:height-1
++        @inbounds @simd for y in 2:height-1
+             u_center = u[y, x]
+             v_center = v[y, x]
+             lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+@@ -37,9 +60,9 @@ function step!(
+                     T(4) * v_center
+             reaction = u_center * v_center * v_center
+             u_next[y, x] = u_center +
+-                           p.dt * (p.diffusion_u * lap_u - reaction + p.feed * (one(T) - u_center))
++                           dt * (diffusion_u * lap_u - reaction + feed * (one(T) - u_center))
+             v_next[y, x] = v_center +
+-                           p.dt * (p.diffusion_v * lap_v + reaction - (p.feed + p.kill) * v_center)
++                           dt * (diffusion_v * lap_v + reaction - feed_plus_kill * v_center)
+         end
+     end
+     return nothing

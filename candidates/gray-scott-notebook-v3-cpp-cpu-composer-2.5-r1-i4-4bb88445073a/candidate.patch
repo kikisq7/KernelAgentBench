@@ -1,0 +1,316 @@
+diff --git a/cpp/gray_scott/cpu/candidate.hpp b/cpp/gray_scott/cpu/candidate.hpp
+index 7e4073a..5f03ff9 100644
+--- a/cpp/gray_scott/cpu/candidate.hpp
++++ b/cpp/gray_scott/cpu/candidate.hpp
+@@ -2,8 +2,16 @@
+ 
+ #include "types.hpp"
+ 
++#include <cmath>
+ #include <cstddef>
+-#include <memory>
++#include <cstring>
++#include <functional>
++#include <utility>
++#include <vector>
++
++#if defined(__AVX2__)
++#include <immintrin.h>
++#endif
+ 
+ // Editable C++ CPU candidate. It starts identical to baseline.hpp, which is the
+ // scored reference for both speed and correctness. Keep
+@@ -11,53 +19,255 @@
+ 
+ namespace gray_scott_cpu_candidate {
+ 
+-inline double laplacian(const double* A, int x, int y, double dx, int nx) {
+-    const auto at = [A, nx](int i, int j) { return A[i + static_cast<std::size_t>(nx) * j]; };
+-    const double DAx = (at(x - 1, y) - (2 * at(x, y)) + at(x + 1, y)) / dx;
+-    const double DAy = (at(x, y - 1) - (2 * at(x, y)) + at(x, y + 1)) / dx;
+-    return DAx + DAy;
++namespace detail {
++
++inline void copy_ghost_ring(const double* __restrict__ src, double* __restrict__ dst, int nx, int ny) {
++    const std::size_t row_bytes = static_cast<std::size_t>(nx) * sizeof(double);
++    std::memcpy(dst, src, row_bytes);
++    std::memcpy(
++        dst + static_cast<std::size_t>(ny - 1) * static_cast<std::size_t>(nx),
++        src + static_cast<std::size_t>(ny - 1) * static_cast<std::size_t>(nx),
++        row_bytes
++    );
++    for (int y = 1; y < ny - 1; ++y) {
++        const int row = y * nx;
++        dst[row] = src[row];
++        dst[row + nx - 1] = src[row + nx - 1];
++    }
++}
++
++struct ScratchBuffers {
++    std::vector<double> U;
++    std::vector<double> V;
++    int nx = 0;
++    int ny = 0;
++
++    void ensure(int nx_new, int ny_new) {
++        if (nx != nx_new || ny != ny_new) {
++            nx = nx_new;
++            ny = ny_new;
++            const std::size_t count =
++                static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
++            U.resize(count);
++            V.resize(count);
++        }
++    }
++};
++
++inline ScratchBuffers& scratch_buffers() {
++    static ScratchBuffers scratch;
++    return scratch;
+ }
+ 
+-inline void calculate_gs_cpu_mt(
+-    double* U, double* V, double D_u, double D_v, double F, double k, double dt, double dx,
+-    int nx, int ny
++struct StepContext {
++    const double* u_in = nullptr;
++    const double* v_in = nullptr;
++    double* u_out = nullptr;
++    double* v_out = nullptr;
++    int nx = 0;
++    double du_coeff = 0.0;
++    double dv_coeff = 0.0;
++    double F = 0.0;
++    double f_plus_k = 0.0;
++    double dt = 0.0;
++#if defined(__AVX2__)
++    __m256d du_coeff_v{};
++    __m256d dv_coeff_v{};
++    __m256d F_v{};
++    __m256d f_plus_k_v{};
++    __m256d dt_v{};
++    __m256d four_v{};
++    __m256d one_v{};
++#endif
++};
++
++// Written on the main thread before each step; workers only read during parallel_rows.
++inline StepContext& step_context() {
++    static StepContext ctx;
++    return ctx;
++}
++
++#if defined(__AVX2__)
++inline __attribute__((always_inline)) void gs_update_avx4(
++    const double* u_c_ptr,
++    const double* v_c_ptr,
++    const double* u_up,
++    const double* u_dn,
++    const double* v_up,
++    const double* v_dn,
++    int x,
++    double* u_out,
++    double* v_out,
++    int row,
++    const StepContext& ctx
+ ) {
+-    const std::size_t count = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+-    // Allocate U and V temporaries for updates
+-    std::unique_ptr<double[]> DU(new double[count]);
+-    std::unique_ptr<double[]> DV(new double[count]);
+-
+-    // Compute diffusion and concentration fields changes
+-    threads_for(1, ny - 1, [&](int y) {
+-        for (int x = 1; x < nx - 1; ++x) {
+-            const std::size_t i = x + static_cast<std::size_t>(nx) * y;
+-            // Compute diffusion
+-            const double DeltaU = laplacian(U, x, y, dx, nx);
+-            const double DeltaV = laplacian(V, x, y, dx, nx);
+-
+-            // Compute concentration fields changes
+-            const double UVV = U[i] * (V[i] * V[i]);
+-            DU[i] = D_u * DeltaU - UVV + F * (1 - U[i]);
+-            DV[i] = D_v * DeltaV + UVV - (F + k) * V[i];
++    const __m256d u_c = _mm256_loadu_pd(u_c_ptr);
++    const __m256d v_c = _mm256_loadu_pd(v_c_ptr);
++
++    const __m256d lap_u = _mm256_sub_pd(
++        _mm256_add_pd(
++            _mm256_add_pd(_mm256_loadu_pd(u_c_ptr - 1), _mm256_loadu_pd(u_c_ptr + 1)),
++            _mm256_add_pd(_mm256_loadu_pd(u_up + x), _mm256_loadu_pd(u_dn + x))
++        ),
++        _mm256_mul_pd(ctx.four_v, u_c)
++    );
++    const __m256d lap_v = _mm256_sub_pd(
++        _mm256_add_pd(
++            _mm256_add_pd(_mm256_loadu_pd(v_c_ptr - 1), _mm256_loadu_pd(v_c_ptr + 1)),
++            _mm256_add_pd(_mm256_loadu_pd(v_up + x), _mm256_loadu_pd(v_dn + x))
++        ),
++        _mm256_mul_pd(ctx.four_v, v_c)
++    );
++
++    const __m256d v_sq = _mm256_mul_pd(v_c, v_c);
++    const __m256d uvv = _mm256_mul_pd(u_c, v_sq);
++    const __m256d du = _mm256_fmadd_pd(
++        ctx.du_coeff_v,
++        lap_u,
++        _mm256_sub_pd(_mm256_mul_pd(ctx.F_v, _mm256_sub_pd(ctx.one_v, u_c)), uvv)
++    );
++    const __m256d dv = _mm256_fmadd_pd(
++        ctx.dv_coeff_v,
++        lap_v,
++        _mm256_sub_pd(uvv, _mm256_mul_pd(ctx.f_plus_k_v, v_c))
++    );
++
++    _mm256_storeu_pd(u_out + row + x, _mm256_fmadd_pd(du, ctx.dt_v, u_c));
++    _mm256_storeu_pd(v_out + row + x, _mm256_fmadd_pd(dv, ctx.dt_v, v_c));
++}
++#endif
++
++inline void parallel_interior_rows(int start, int stop) {
++    const StepContext& ctx = step_context();
++    const int nx = ctx.nx;
++    const double du_coeff = ctx.du_coeff;
++    const double dv_coeff = ctx.dv_coeff;
++    const double F = ctx.F;
++    const double f_plus_k = ctx.f_plus_k;
++    const double dt = ctx.dt;
++
++    for (int y = start; y < stop; ++y) {
++        const int row = y * nx;
++        const int row_below = row + nx;
++        const int row_above = row - nx;
++        const int x_end = nx - 1;
++
++        const double* __restrict__ u_center = ctx.u_in + row;
++        const double* __restrict__ v_center = ctx.v_in + row;
++        const double* __restrict__ u_up = ctx.u_in + row_above;
++        const double* __restrict__ u_dn = ctx.u_in + row_below;
++        const double* __restrict__ v_up = ctx.v_in + row_above;
++        const double* __restrict__ v_dn = ctx.v_in + row_below;
++
++#if defined(__GNUC__) || defined(__clang__)
++        __builtin_prefetch(ctx.u_in + row_below + nx, 0, 3);
++#endif
++
++        int x = 1;
++
++#if defined(__AVX2__)
++        for (; x + 8 <= x_end; x += 8) {
++#if defined(__GNUC__) || defined(__clang__)
++            __builtin_prefetch(u_center + x + 64, 0, 3);
++#endif
++            gs_update_avx4(
++                u_center + x, v_center + x, u_up, u_dn, v_up, v_dn, x, ctx.u_out,
++                ctx.v_out, row, ctx
++            );
++            gs_update_avx4(
++                u_center + x + 4, v_center + x + 4, u_up, u_dn, v_up, v_dn, x + 4,
++                ctx.u_out, ctx.v_out, row, ctx
++            );
+         }
+-    });
+-
+-    // Update concentration fields
+-    threads_for(1, ny - 1, [&](int y) {
+-        for (int x = 1; x < nx - 1; ++x) {
+-            const std::size_t i = x + static_cast<std::size_t>(nx) * y;
+-            U[i] += DU[i] * dt;
+-            V[i] += DV[i] * dt;
++        for (; x + 4 <= x_end; x += 4) {
++            gs_update_avx4(
++                u_center + x, v_center + x, u_up, u_dn, v_up, v_dn, x, ctx.u_out,
++                ctx.v_out, row, ctx
++            );
++        }
++#endif
++
++#if defined(__clang__)
++#pragma clang loop vectorize(enable) interleave(enable) unroll_count(8)
++#endif
++        for (; x < x_end; ++x) {
++            const double u_c = u_center[x];
++            const double v_c = v_center[x];
++            const double lap_u =
++                u_center[x - 1] + u_center[x + 1] + u_up[x] + u_dn[x] - 4.0 * u_c;
++            const double lap_v =
++                v_center[x - 1] + v_center[x + 1] + v_up[x] + v_dn[x] - 4.0 * v_c;
++            const double v_sq = v_c * v_c;
++            const double uvv = u_c * v_sq;
++            const double du = std::fma(du_coeff, lap_u, -uvv + F * (1.0 - u_c));
++            const double dv = std::fma(dv_coeff, lap_v, uvv - f_plus_k * v_c);
++            ctx.u_out[row + x] = std::fma(du, dt, u_c);
++            ctx.v_out[row + x] = std::fma(dv, dt, v_c);
+         }
+-    });
++    }
++}
++
++inline const std::function<void(int, int)>& parallel_rows_fn() {
++    static const std::function<void(int, int)> fn = parallel_interior_rows;
++    return fn;
+ }
+ 
++}  // namespace detail
++
+ inline void run(CpuGrayScottState& state, const GrayScottParams& p, int steps) {
++    if (steps <= 0) {
++        return;
++    }
++
++    const int nx = state.nx;
++    const int ny = state.ny;
++    detail::ScratchBuffers& scratch = detail::scratch_buffers();
++    scratch.ensure(nx, ny);
++
++    detail::copy_ghost_ring(state.U.data(), scratch.U.data(), nx, ny);
++    detail::copy_ghost_ring(state.V.data(), scratch.V.data(), nx, ny);
++
++    const double du_coeff = p.D_u / p.dx;
++    const double dv_coeff = p.D_v / p.dx;
++    const double f_plus_k = p.F + p.k;
++
++    double* u_cur = state.U.data();
++    double* v_cur = state.V.data();
++    double* u_alt = scratch.U.data();
++    double* v_alt = scratch.V.data();
++
++    detail::StepContext& ctx = detail::step_context();
++    ctx.nx = nx;
++    ctx.du_coeff = du_coeff;
++    ctx.dv_coeff = dv_coeff;
++    ctx.F = p.F;
++    ctx.f_plus_k = f_plus_k;
++    ctx.dt = p.dt;
++#if defined(__AVX2__)
++    ctx.du_coeff_v = _mm256_set1_pd(du_coeff);
++    ctx.dv_coeff_v = _mm256_set1_pd(dv_coeff);
++    ctx.F_v = _mm256_set1_pd(p.F);
++    ctx.f_plus_k_v = _mm256_set1_pd(f_plus_k);
++    ctx.dt_v = _mm256_set1_pd(p.dt);
++    ctx.four_v = _mm256_set1_pd(4.0);
++    ctx.one_v = _mm256_set1_pd(1.0);
++#endif
++
++    const std::function<void(int, int)>& parallel_rows = detail::parallel_rows_fn();
++
+     for (int step = 0; step < steps; ++step) {
+-        calculate_gs_cpu_mt(
+-            state.U.data(), state.V.data(), p.D_u, p.D_v, p.F, p.k, p.dt, p.dx,
+-            state.nx, state.ny
+-        );
++        ctx.u_in = u_cur;
++        ctx.v_in = v_cur;
++        ctx.u_out = u_alt;
++        ctx.v_out = v_alt;
++        cpu_thread_team().run(1, ny - 1, parallel_rows);
++        std::swap(u_cur, u_alt);
++        std::swap(v_cur, v_alt);
++    }
++
++    if ((steps % 2) == 1) {
++        state.U.swap(scratch.U);
++        state.V.swap(scratch.V);
+     }
+ }
+ 

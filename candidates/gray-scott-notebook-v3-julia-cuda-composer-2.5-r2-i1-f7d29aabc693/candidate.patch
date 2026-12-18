@@ -1,0 +1,155 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index ca326d5..76c1085 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -8,68 +8,108 @@ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
+-end
+-
+-function calculate_gs_cuda!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
+-
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++const TX = 32
++const TY = 8
++const SH_X = TX + 2
++const SH_Y = TY + 2
++const SHMEM_LOADS = SH_X * SH_Y
++
++function step_gs_cuda!(
++    U2, V2, U, V, D_u, D_v, F, Fpk, inv_dx, dt, nx, ny,
++)
++    sU = CuStaticSharedArray(Float64, (SH_Y, SH_X))
++    sV = CuStaticSharedArray(Float64, (SH_Y, SH_X))
++
++    tx = threadIdx().x
++    ty = threadIdx().y
++    lane = ty * TX + tx
++
++    x0 = (blockIdx().x - 1) * TX
++    y0 = (blockIdx().y - 1) * TY
++
++    nthreads = TX * TY
++    nrounds = cld(SHMEM_LOADS, nthreads)
++    for k in 0:(nrounds - 1)
++        lid = k * nthreads + lane
++        if lid < SHMEM_LOADS
++            slx = lid % SH_X + 1
++            sly = lid ÷ SH_X + 1
++            gx = x0 + slx
++            gy = y0 + sly
++            if (1 <= gx <= nx) && (1 <= gy <= ny)
++                @inbounds sU[sly, slx] = U[gx, gy]
++                @inbounds sV[sly, slx] = V[gx, gy]
++            end
++        end
+     end
++    sync_threads()
+ 
+-    return
+-end
+-
+-function update_gs_cuda!(U, V, DU, DV, dt, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++    x = x0 + tx + 2
++    y = y0 + ty + 2
++    if (x >= nx) || (y >= ny) || (x <= 1) || (y <= 1)
++        return
+     end
+ 
++    lx = tx + 1
++    ly = ty + 1
++    @inbounds begin
++        u = sU[ly, lx]
++        v = sV[ly, lx]
++        lap_u = (sU[ly, lx - 1] - 2 * u + sU[ly, lx + 1]) * inv_dx +
++                (sU[ly - 1, lx] - 2 * u + sU[ly + 1, lx]) * inv_dx
++        lap_v = (sV[ly, lx - 1] - 2 * v + sV[ly, lx + 1]) * inv_dx +
++                (sV[ly - 1, lx] - 2 * v + sV[ly + 1, lx]) * inv_dx
++        uv2 = u * (v * v)
++        U2[x, y] = u + (D_u * lap_u - uv2 + F * (1 - u)) * dt
++        V2[x, y] = v + (D_v * lap_v + uv2 - Fpk * v) * dt
++    end
+     return
+ end
+ 
+-struct CandidateState{A}
++mutable struct CandidateState{A}
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    U2::A
++    V2::A
+ end
+ 
+ function prepare_candidate(U::AbstractMatrix{Float64}, V::AbstractMatrix{Float64})
+-    # Transfer to the GPU
+     U_gpu = CuArray(U)
+     V_gpu = CuArray(V)
+-    return CandidateState(U_gpu, V_gpu, similar(U_gpu), similar(V_gpu))
++    U2_gpu = CuArray(copy(U))
++    V2_gpu = CuArray(copy(V))
++    return CandidateState(U_gpu, V_gpu, U2_gpu, V2_gpu)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
++    inv_dx = 1.0 / p.dx
++    Fpk = p.F + p.k
++    blocks = (cld(nx - 2, TX), cld(ny - 2, TY))
++
++    cur_u, cur_v = state.U, state.V
++    nxt_u, nxt_v = state.U2, state.V2
+     for _ in 1:steps
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) calculate_gs_cuda!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny,
+-        )
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) update_gs_cuda!(
+-            state.U, state.V, state.DU, state.DV, p.dt, nx, ny,
++        @cuda threads = (TX, TY) blocks = blocks step_gs_cuda!(
++            nxt_u,
++            nxt_v,
++            cur_u,
++            cur_v,
++            p.D_u,
++            p.D_v,
++            p.F,
++            Fpk,
++            inv_dx,
++            p.dt,
++            nx,
++            ny,
+         )
++        cur_u, nxt_u = nxt_u, cur_u
++        cur_v, nxt_v = nxt_v, cur_v
++    end
++    if cur_u !== state.U
++        state.U, state.U2 = cur_u, state.U
++        state.V, state.V2 = cur_v, state.V
+     end
+     return state
+ end

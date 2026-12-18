@@ -1,0 +1,131 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index 7ae570d..577fa90 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -9,45 +9,42 @@ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
++const WORKGROUP = (32, 8)
++
+ function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
++    @inbounds DAx = (A[x - 1, y] - (2 * A[x, y]) + A[x + 1, y]) / dx
++    @inbounds DAy = (A[x, y - 1] - (2 * A[x, y]) + A[x, y + 1]) / dx
+     return DAx + DAy
+ end
+ 
+-@kernel function calculate_gs_ka!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x, y = @index(Global, NTuple)
+-
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
++@kernel function step_gs_ka!(U_out, V_out, U_in, V_in, D_u, D_v, F, k, dx, dt, nx, ny)
++    i, j = @index(Global, NTuple)
++    x = i + 1
++    y = j + 1
+ 
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++    ΔU = laplacian(U_in, x, y, dx)
++    ΔV = laplacian(V_in, x, y, dx)
++    @inbounds begin
++        u = U_in[x, y]
++        v = V_in[x, y]
+     end
+-end
+-
+-@kernel function update_gs_ka!(U, V, DU, DV, dt, nx, ny)
+-    x, y = @index(Global, NTuple)
+-
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++    UVV = u * (v ^ 2)
++    du = D_u * ΔU - UVV + F * (1 - u)
++    dv = D_v * ΔV + UVV - (F + k) * v
++    @inbounds begin
++        U_out[x, y] = u + du * dt
++        V_out[x, y] = v + dv * dt
+     end
+ end
+ 
+-struct CandidateState{B,A}
++mutable struct CandidateState{B,A,K}
+     backend::B
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    U2::A
++    V2::A
++    result_in_secondary::Bool
++    step!::K
+ end
+ 
+ function prepare_candidate(
+@@ -55,30 +52,42 @@ function prepare_candidate(
+     V::AbstractMatrix{Float64};
+     backend=select_backend(),
+ )
+-    # Transfer to the GPU
+     U_gpu = to_device(backend, U)
+     V_gpu = to_device(backend, V)
+-    DU = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    DV = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    return CandidateState(backend, U_gpu, V_gpu, DU, DV)
++    U2 = KernelAbstractions.allocate(backend, Float64, size(U)...)
++    V2 = KernelAbstractions.allocate(backend, Float64, size(V)...)
++    KernelAbstractions.copyto!(backend, U2, U_gpu)
++    KernelAbstractions.copyto!(backend, V2, V_gpu)
++    KernelAbstractions.synchronize(backend)
++    step! = step_gs_ka!(backend, WORKGROUP)
++    return CandidateState(backend, U_gpu, V_gpu, U2, V2, false, step!)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    # Compile KA kernels
+-    calculate! = calculate_gs_ka!(state.backend, (16, 16))
+-    update! = update_gs_ka!(state.backend, (16, 16))
++    interior = (nx - 2, ny - 2)
++    if state.result_in_secondary
++        in_u, in_v = state.U2, state.V2
++        out_u, out_v = state.U, state.V
++    else
++        in_u, in_v = state.U, state.V
++        out_u, out_v = state.U2, state.V2
++    end
+     for _ in 1:steps
+-        calculate!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny;
+-            ndrange=(nx, ny),
++        state.step!(
++            out_u, out_v, in_u, in_v, p.D_u, p.D_v, p.F, p.k, p.dx, p.dt, nx, ny;
++            ndrange=interior,
+         )
+-        update!(state.U, state.V, state.DU, state.DV, p.dt, nx, ny; ndrange=(nx, ny))
++        in_u, in_v, out_u, out_v = out_u, out_v, in_u, in_v
+     end
++    state.result_in_secondary = in_u !== state.U
+     KernelAbstractions.synchronize(state.backend)
+     return state
+ end
+ 
+-candidate_fields(state::CandidateState) = (state.U, state.V)
+-
++function candidate_fields(state::CandidateState)
++    state.result_in_secondary && return (state.U2, state.V2)
++    return (state.U, state.V)
+ end
++
++end
+\ No newline at end of file

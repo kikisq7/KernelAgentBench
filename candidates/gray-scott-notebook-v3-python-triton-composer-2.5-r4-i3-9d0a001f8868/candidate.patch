@@ -1,0 +1,153 @@
+diff --git a/python/gray_scott/gpu/candidate.py b/python/gray_scott/gpu/candidate.py
+index 0ca0edf..6263044 100644
+--- a/python/gray_scott/gpu/candidate.py
++++ b/python/gray_scott/gpu/candidate.py
+@@ -12,59 +12,82 @@ import torch
+ import triton
+ import triton.language as tl
+ 
+-BLOCK = 16
++# Fused Jacobi step: load a (BLOCK+2)² halo tile with block_ptr before any writes.
+ 
+ 
++@triton.autotune(
++    configs=[
++        triton.Config({"BLOCK": 16}, num_warps=8),
++        triton.Config({"BLOCK": 32}, num_warps=32),
++    ],
++    key=["nx", "ny"],
++)
+ @triton.jit
+-def laplacian(A, x, y, dx, nx, mask):
+-    center = tl.load(A + x + nx * y, mask=mask)
+-    DAx = (tl.load(A + (x - 1) + nx * y, mask=mask) - (2 * center)
+-           + tl.load(A + (x + 1) + nx * y, mask=mask)) / dx
+-    DAy = (tl.load(A + x + nx * (y - 1), mask=mask) - (2 * center)
+-           + tl.load(A + x + nx * (y + 1), mask=mask)) / dx
+-    return DAx + DAy
++def gray_scott_step(U, V, P, nx, ny, BLOCK: tl.constexpr):
++    pid_x = tl.program_id(0)
++    pid_y = tl.program_id(1)
++    halo: tl.constexpr = BLOCK + 2
+ 
+-
+-# P holds [D_u, D_v, F, k, dt, dx] as float64: Triton passes Python floats as fp32.
+-@triton.jit
+-def calculate_gs_triton(DU, DV, U, V, P, nx, ny, BLOCK: tl.constexpr):
+-    x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[None, :]
+-    y = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[:, None]
+     D_u = tl.load(P + 0)
+     D_v = tl.load(P + 1)
+     F = tl.load(P + 2)
+     k = tl.load(P + 3)
+-    dx = tl.load(P + 5)
+-
+-    # Skip ghost cells on the boundaries
+-    mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1)
+-    i = x + nx * y
+-
+-    # Compute diffusion
+-    DeltaU = laplacian(U, x, y, dx, nx, mask)
+-    DeltaV = laplacian(V, x, y, dx, nx, mask)
+-
+-    # Update concentration fields
+-    u = tl.load(U + i, mask=mask)
+-    v = tl.load(V + i, mask=mask)
+-    UVV = u * (v * v)
+-    tl.store(DU + i, D_u * DeltaU - UVV + F * (1 - u), mask=mask)
+-    tl.store(DV + i, D_v * DeltaV + UVV - (F + k) * v, mask=mask)
+-
+-
+-@triton.jit
+-def update_gs_triton(U, V, DU, DV, P, nx, ny, BLOCK: tl.constexpr):
+-    x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[None, :]
+-    y = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[:, None]
+     dt = tl.load(P + 4)
++    dx = tl.load(P + 5)
+ 
+-    # Skip ghost cells on the boundaries
++    off_y = pid_y * BLOCK - 1
++    off_x = pid_x * BLOCK - 1
++
++    u_ptr = tl.make_block_ptr(
++        base=U,
++        shape=(ny, nx),
++        strides=(nx, 1),
++        offsets=(off_y, off_x),
++        block_shape=(halo, halo),
++        order=(1, 0),
++    )
++    v_ptr = tl.make_block_ptr(
++        base=V,
++        shape=(ny, nx),
++        strides=(nx, 1),
++        offsets=(off_y, off_x),
++        block_shape=(halo, halo),
++        order=(1, 0),
++    )
++    u_tile = tl.load(u_ptr, boundary_check=(0, 1))
++    v_tile = tl.load(v_ptr, boundary_check=(0, 1))
++
++    tx = tl.arange(0, BLOCK)
++    ty = tl.arange(0, BLOCK)
++    row = ty[:, None] + 1
++    col = tx[None, :] + 1
++
++    u = u_tile[row, col]
++    v = v_tile[row, col]
++    uxm = u_tile[row, col - 1]
++    uxp = u_tile[row, col + 1]
++    uym = u_tile[row - 1, col]
++    uyp = u_tile[row + 1, col]
++    vxm = v_tile[row, col - 1]
++    vxp = v_tile[row, col + 1]
++    vym = v_tile[row - 1, col]
++    vyp = v_tile[row + 1, col]
++
++    inv_dx = 1.0 / dx
++    delta_u = (uxm - 2.0 * u + uxp) * inv_dx + (uym - 2.0 * u + uyp) * inv_dx
++    delta_v = (vxm - 2.0 * v + vxp) * inv_dx + (vym - 2.0 * v + vyp) * inv_dx
++
++    uv_v = u * v * v
++    du = D_u * delta_u - uv_v + F * (1.0 - u)
++    dv = D_v * delta_v + uv_v - (F + k) * v
++
++    x = pid_x * BLOCK + tx[None, :]
++    y = pid_y * BLOCK + ty[:, None]
+     mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1)
+     i = x + nx * y
+ 
+-    # Update concentration fields
+-    tl.store(U + i, tl.load(U + i, mask=mask) + tl.load(DU + i, mask=mask) * dt, mask=mask)
+-    tl.store(V + i, tl.load(V + i, mask=mask) + tl.load(DV + i, mask=mask) * dt, mask=mask)
++    tl.store(U + i, u + du * dt, mask=mask)
++    tl.store(V + i, v + dv * dt, mask=mask)
+ 
+ 
+ @dataclass
+@@ -85,16 +108,16 @@ def prepare_candidate(U: np.ndarray, V: np.ndarray) -> CandidateState:
+ def run_candidate(state: CandidateState, p, steps: int) -> CandidateState:
+     ny, nx = state.U.shape
+     P = torch.tensor([p.D_u, p.D_v, p.F, p.k, p.dt, p.dx], dtype=torch.float64, device="cuda")
+-    grid = (triton.cdiv(nx, BLOCK), triton.cdiv(ny, BLOCK))
+-    for _ in range(steps):
+-        calculate_gs_triton[grid](
+-            state.DU, state.DV, state.U, state.V, P, nx, ny, BLOCK=BLOCK, num_warps=8
+-        )
+-        update_gs_triton[grid](
+-            state.U, state.V, state.DU, state.DV, P, nx, ny, BLOCK=BLOCK, num_warps=8
++    def grid(meta):
++        return (
++            triton.cdiv(nx, meta["BLOCK"]),
++            triton.cdiv(ny, meta["BLOCK"]),
+         )
++
++    for _ in range(steps):
++        gray_scott_step[grid](state.U, state.V, P, nx, ny)
+     return state
+ 
+ 
+ def candidate_fields(state: CandidateState) -> tuple[np.ndarray, np.ndarray]:
+-    return state.U.cpu().numpy(), state.V.cpu().numpy()
++    return state.U.cpu().numpy(), state.V.cpu().numpy()
+\ No newline at end of file

@@ -1,0 +1,148 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index 8d894ec..06fe086 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -6,15 +6,22 @@ using ..GrayScottKABackend
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+ # This file is the only source file coding agents may edit for KernelAbstractions.
+-# The initial candidate intentionally matches the trusted corrected baseline.
+ # The same kernel must remain valid on CPU and NVIDIA GPU (CUDABackend), and
+ # must not use CUDA-only intrinsics that would block a later ROCBackend/AMD path.
+ mutable struct CandidateState{B,A}
+     backend::B
+-    u::A
+-    v::A
+-    u_next::A
+-    v_next::A
++    uv::A
++    uv_next::A
++end
++
++function pack_uv(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T}
++    height, width = size(u)
++    uv = similar(u, height, width, 2)
++    @inbounds begin
++        uv[:, :, 1] = u
++        uv[:, :, 2] = v
++    end
++    return uv
+ end
+ 
+ function prepare_candidate(
+@@ -22,52 +29,87 @@ function prepare_candidate(
+     v::AbstractMatrix{T};
+     backend=select_backend(),
+ ) where {T<:AbstractFloat}
+-    u_dev = to_device(backend, u)
+-    v_dev = to_device(backend, v)
+-    return CandidateState(backend, u_dev, v_dev, copy(u_dev), copy(v_dev))
++    uv_dev = to_device(backend, pack_uv(u, v))
++    return CandidateState(backend, uv_dev, copy(uv_dev))
+ end
+ 
+-@kernel function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
+-    y, x = @index(Global, NTuple)
+-    height, width = size(u)
+-    if 1 < y < height && 1 < x < width
+-        u_center = u[y, x]
+-        v_center = v[y, x]
+-        lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                4 * u_center
+-        lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                4 * v_center
+-        reaction = u_center * v_center * v_center
+-        u_next[y, x] = u_center +
+-                       dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
+-        v_next[y, x] = v_center +
+-                       dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++@kernel inbounds=true function candidate_kernel!(
++    uv_next,
++    @Const(uv),
++    diffusion_u,
++    diffusion_v,
++    feed,
++    feed_plus_kill,
++    dt,
++)
++    iy, ix = @index(Global, NTuple)
++    y = iy + 1
++    x = ix + 1
++    u_center = uv[y, x, 1]
++    v_center = uv[y, x, 2]
++    lap_u =
++        uv[y - 1, x, 1] + uv[y + 1, x, 1] + uv[y, x - 1, 1] + uv[y, x + 1, 1] -
++        4 * u_center
++    lap_v =
++        uv[y - 1, x, 2] + uv[y + 1, x, 2] + uv[y, x - 1, 2] + uv[y, x + 1, 2] -
++        4 * v_center
++    reaction = u_center * v_center * v_center
++    uv_next[y, x, 1] =
++        u_center + dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
++    uv_next[y, x, 2] =
++        v_center + dt * (diffusion_v * lap_v + reaction - feed_plus_kill * v_center)
++end
++
++function gpu_workgroupsize(interior_y::Int, interior_x::Int)
++    # Column-major storage: threads along y hit contiguous addresses (coalesced loads).
++    wy = min(256, interior_y)
++    while wy > interior_y
++        wy ÷= 2
+     end
++    wy = max(wy, 1)
++    wx = interior_x >= 4 ? min(4, interior_x) : max(interior_x, 1)
++    return (wy, wx)
++end
++
++function candidate_launch_config(backend, height::Int, width::Int)
++    interior_y = max(height - 2, 1)
++    interior_x = max(width - 2, 1)
++    ndrange = (interior_y, interior_x)
++    if backend isa CPU
++        return ndrange, NamedTuple()
++    end
++    return ndrange, (workgroupsize=gpu_workgroupsize(interior_y, interior_x),)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     kernel! = candidate_kernel!(state.backend)
+-    ndrange = size(state.u)
++    height, width, _ = size(state.uv)
++    ndrange, launch_kwargs = candidate_launch_config(state.backend, height, width)
++    feed_plus_kill = p.feed + p.kill
++    uv, uv_next = state.uv, state.uv_next
+     for _ in 1:steps
+         kernel!(
+-            state.u_next,
+-            state.v_next,
+-            state.u,
+-            state.v,
++            uv_next,
++            uv,
+             p.diffusion_u,
+             p.diffusion_v,
+             p.feed,
+-            p.kill,
++            feed_plus_kill,
+             p.dt;
+             ndrange,
++            launch_kwargs...,
+         )
+-        KernelAbstractions.synchronize(state.backend)
+-        state.u, state.u_next = state.u_next, state.u
+-        state.v, state.v_next = state.v_next, state.v
++        uv, uv_next = uv_next, uv
+     end
++    state.uv, state.uv_next = uv, uv_next
++    KernelAbstractions.synchronize(state.backend)
+     return state
+ end
+ 
+-candidate_fields(state::CandidateState) = (state.u, state.v)
++function candidate_fields(state::CandidateState)
++    u = view(state.uv, :, :, 1)
++    v = view(state.uv, :, :, 2)
++    return (u, v)
++end
+ 
+ end

@@ -1,0 +1,199 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index af0985b..1247e2d 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -5,8 +5,9 @@ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# Initial candidate matches kernels/gray_scott/ka/baseline.jl (CUDA-equivalent launch).
+-const BASELINE_TILE = (16, 16)
++const TILE_Y = 32
++const TILE_X = 32
++const GPU_TILE = (TILE_Y, TILE_X)
+ 
+ mutable struct CandidateState{B,A}
+     backend::B
+@@ -26,10 +27,21 @@ function prepare_candidate(
+     return CandidateState(backend, u_dev, v_dev, copy(u_dev), copy(v_dev))
+ end
+ 
+-@kernel function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
+-    y, x = @index(Global, NTuple)
+-    height, width = size(u)
+-    if 1 < y < height && 1 < x < width
++@kernel unsafe_indices = true function candidate_kernel!(
++    u_next,
++    v_next,
++    @Const(u),
++    @Const(v),
++    diffusion_u,
++    diffusion_v,
++    feed,
++    kill,
++    dt,
++)
++    gy, gx = @index(Global, NTuple)
++    y = gy + 1
++    x = gx + 1
++    @inbounds begin
+         u_center = u[y, x]
+         v_center = v[y, x]
+         lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+@@ -44,34 +56,135 @@ end
+     end
+ end
+ 
++@kernel unsafe_indices = true function candidate_tiled_kernel!(
++    u_next,
++    v_next,
++    @Const(u),
++    @Const(v),
++    diffusion_u,
++    diffusion_v,
++    feed,
++    kill,
++    dt,
++    height,
++    width,
++    inner_h,
++    inner_w,
++)
++    @uniform begin
++        ty2 = TILE_Y + 2
++        tx2 = TILE_X + 2
++        n_lmem = ty2 * tx2
++        n_threads = TILE_Y * TILE_X
++    end
++
++    gy, gx = @index(Global, NTuple)
++    ly, lx = @index(Local, NTuple)
++    group_y, group_x = @index(Group, NTuple)
++
++    base_gy = (group_y - 1) * TILE_Y
++    base_gx = (group_x - 1) * TILE_X
++
++    lu = @localmem typeof(dt) (ty2, tx2)
++    lv = @localmem typeof(dt) (ty2, tx2)
++
++    tid = (ly - 1) * TILE_X + lx
++    @inbounds for cell in tid:n_threads:n_lmem
++        sy = (cell - 1) ÷ tx2 + 1
++        sx = (cell - 1) % tx2 + 1
++        igy = base_gy + sy - 1
++        igx = base_gx + sx - 1
++        y = igy + 1
++        x = igx + 1
++        if 1 <= y <= height && 1 <= x <= width
++            lu[sy, sx] = u[y, x]
++            lv[sy, sx] = v[y, x]
++        end
++    end
++    @synchronize
++
++    if gy <= inner_h && gx <= inner_w
++        local_gy = gy - base_gy
++        local_gx = gx - base_gx
++        if 1 <= local_gy <= TILE_Y && 1 <= local_gx <= TILE_X
++            y = gy + 1
++            x = gx + 1
++            @inbounds begin
++                u_center = lu[local_gy + 1, local_gx + 1]
++                v_center = lv[local_gy + 1, local_gx + 1]
++                lap_u = lu[local_gy, local_gx + 1] + lu[local_gy + 2, local_gx + 1] +
++                        lu[local_gy + 1, local_gx] + lu[local_gy + 1, local_gx + 2] -
++                        4 * u_center
++                lap_v = lv[local_gy, local_gx + 1] + lv[local_gy + 2, local_gx + 1] +
++                        lv[local_gy + 1, local_gx] + lv[local_gy + 1, local_gx + 2] -
++                        4 * v_center
++                reaction = u_center * v_center * v_center
++                u_next[y, x] = u_center +
++                               dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
++                v_next[y, x] = v_center +
++                               dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++            end
++        end
++    end
++end
++
+ function candidate_launch_kwargs(backend, height::Int, width::Int)
+-    ndrange = (height, width)
++    inner_h = height - 2
++    inner_w = width - 2
++    ndrange = (inner_h, inner_w)
+     if backend isa CPU
+-        return ndrange, NamedTuple()
++        return ndrange, NamedTuple(), false
+     end
+-    return ndrange, (workgroupsize=BASELINE_TILE,)
++    return ndrange, (workgroupsize=GPU_TILE,), true
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    kernel! = candidate_kernel!(state.backend)
+     height, width = size(state.u)
+-    ndrange, launch_kwargs = candidate_launch_kwargs(state.backend, height, width)
+-    for _ in 1:steps
+-        kernel!(
+-            state.u_next,
+-            state.v_next,
+-            state.u,
+-            state.v,
+-            p.diffusion_u,
+-            p.diffusion_v,
+-            p.feed,
+-            p.kill,
+-            p.dt;
+-            ndrange,
+-            launch_kwargs...,
+-        )
+-        state.u, state.u_next = state.u_next, state.u
+-        state.v, state.v_next = state.v_next, state.v
++    inner_h = height - 2
++    inner_w = width - 2
++    ndrange, launch_kwargs, use_tiled = candidate_launch_kwargs(state.backend, height, width)
++    if use_tiled
++        kernel! = candidate_tiled_kernel!(state.backend)
++        for _ in 1:steps
++            kernel!(
++                state.u_next,
++                state.v_next,
++                state.u,
++                state.v,
++                p.diffusion_u,
++                p.diffusion_v,
++                p.feed,
++                p.kill,
++                p.dt,
++                height,
++                width,
++                inner_h,
++                inner_w;
++                ndrange,
++                launch_kwargs...,
++            )
++            state.u, state.u_next = state.u_next, state.u
++            state.v, state.v_next = state.v_next, state.v
++        end
++    else
++        kernel! = candidate_kernel!(state.backend)
++        for _ in 1:steps
++            kernel!(
++                state.u_next,
++                state.v_next,
++                state.u,
++                state.v,
++                p.diffusion_u,
++                p.diffusion_v,
++                p.feed,
++                p.kill,
++                p.dt;
++                ndrange,
++                launch_kwargs...,
++            )
++            state.u, state.u_next = state.u_next, state.u
++            state.v, state.v_next = state.v_next, state.v
++        end
+     end
+     KernelAbstractions.synchronize(state.backend)
+     return state

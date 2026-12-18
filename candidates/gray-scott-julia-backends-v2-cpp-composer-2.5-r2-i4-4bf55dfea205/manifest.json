@@ -1,0 +1,59 @@
+{
+  "baseline_commit": "9f034175cd1883a578522997fef92bd79571771d",
+  "candidate_id": "gray-scott-julia-backends-v2-cpp-composer-2.5-r2-i4-4bf55dfea205",
+  "created_at": "2026-11-06T04:36:45.673194Z",
+  "evaluation": {
+    "atol": 2e-05,
+    "correctness_dtypes": [
+      "Float32",
+      "Float64"
+    ],
+    "correctness_shapes": [
+      [
+        31,
+        29
+      ],
+      [
+        64,
+        64
+      ],
+      [
+        127,
+        65
+      ]
+    ],
+    "dtype": "Float32",
+    "float64_atol": 1e-12,
+    "float64_rtol": 1e-10,
+    "max_regression_fraction": 0.03,
+    "min_relative_improvement": 0.05,
+    "performance_shapes": [
+      [
+        1024,
+        1024
+      ],
+      [
+        2048,
+        2048
+      ],
+      [
+        4096,
+        4096
+      ]
+    ],
+    "repetitions": 3,
+    "rtol": 0.0002,
+    "steps": 1000,
+    "warmups": 1
+  },
+  "iteration": 4,
+  "language": "cpp",
+  "parent_candidate_id": null,
+  "patch_file": "candidate.patch",
+  "patch_sha256": "4bf55dfea205ba53a6c1ce3bd24bb85f6017d79826aa7cfca3534ce82988bbc6",
+  "prompt_sha256": "f72a9ec83f2388fea3c7b4bfe4f4097c812794010133784467acae3787076d60",
+  "schema_version": "2.1",
+  "study_hash": "f498610981c1d07726567694c5b92eb917a5f7ef9184d9a3f7bca0792ee0dcea",
+  "task_version": "gray-scott-2d-five-point-v1",
+  "trial_id": "gray-scott-julia-backends-v2-cpp-composer-2.5-r2"
+}

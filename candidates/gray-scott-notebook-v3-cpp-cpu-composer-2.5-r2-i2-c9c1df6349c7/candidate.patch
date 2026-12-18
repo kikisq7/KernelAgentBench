@@ -1,0 +1,349 @@
+diff --git a/cpp/gray_scott/cpu/candidate.hpp b/cpp/gray_scott/cpu/candidate.hpp
+index 7e4073a..8414c2d 100644
+--- a/cpp/gray_scott/cpu/candidate.hpp
++++ b/cpp/gray_scott/cpu/candidate.hpp
+@@ -3,7 +3,15 @@
+ #include "types.hpp"
+ 
+ #include <cstddef>
+-#include <memory>
++#include <cstring>
++#include <utility>
++#include <vector>
++
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#elif defined(__x86_64__) || defined(_M_X64)
++#include <immintrin.h>
++#endif
+ 
+ // Editable C++ CPU candidate. It starts identical to baseline.hpp, which is the
+ // scored reference for both speed and correctness. Keep
+@@ -11,53 +19,291 @@
+ 
+ namespace gray_scott_cpu_candidate {
+ 
+-inline double laplacian(const double* A, int x, int y, double dx, int nx) {
+-    const auto at = [A, nx](int i, int j) { return A[i + static_cast<std::size_t>(nx) * j]; };
+-    const double DAx = (at(x - 1, y) - (2 * at(x, y)) + at(x + 1, y)) / dx;
+-    const double DAy = (at(x, y - 1) - (2 * at(x, y)) + at(x, y + 1)) / dx;
+-    return DAx + DAy;
++#if defined(__GNUC__) || defined(__clang__)
++#define GS_RESTRICT __restrict__
++#elif defined(_MSC_VER)
++#define GS_RESTRICT __restrict
++#else
++#define GS_RESTRICT
++#endif
++
++namespace detail {
++
++inline void update_cell(
++    int i,
++    int nx,
++    const double* GS_RESTRICT U,
++    const double* GS_RESTRICT V,
++    double* GS_RESTRICT Un,
++    double* GS_RESTRICT Vn,
++    double D_u,
++    double D_v,
++    double F,
++    double Fpk,
++    double dt,
++    double inv_dx
++) {
++    const double u = U[i];
++    const double v = V[i];
++    const double lapU = (U[i - 1] + U[i + 1] + U[i - nx] + U[i + nx] - (4.0 * u)) * inv_dx;
++    const double lapV = (V[i - 1] + V[i + 1] + V[i - nx] + V[i + nx] - (4.0 * v)) * inv_dx;
++    const double UVV = u * (v * v);
++    Un[i] = u + (D_u * lapU - UVV + F * (1.0 - u)) * dt;
++    Vn[i] = v + (D_v * lapV + UVV - Fpk * v) * dt;
+ }
+ 
+-inline void calculate_gs_cpu_mt(
+-    double* U, double* V, double D_u, double D_v, double F, double k, double dt, double dx,
+-    int nx, int ny
++#if defined(__aarch64__)
++
++inline void update_row_neon(
++    int row,
++    int nx,
++    const double* GS_RESTRICT U,
++    const double* GS_RESTRICT V,
++    double* GS_RESTRICT Un,
++    double* GS_RESTRICT Vn,
++    double D_u,
++    double D_v,
++    double F,
++    double Fpk,
++    double dt,
++    double inv_dx
+ ) {
+-    const std::size_t count = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+-    // Allocate U and V temporaries for updates
+-    std::unique_ptr<double[]> DU(new double[count]);
+-    std::unique_ptr<double[]> DV(new double[count]);
+-
+-    // Compute diffusion and concentration fields changes
+-    threads_for(1, ny - 1, [&](int y) {
+-        for (int x = 1; x < nx - 1; ++x) {
+-            const std::size_t i = x + static_cast<std::size_t>(nx) * y;
+-            // Compute diffusion
+-            const double DeltaU = laplacian(U, x, y, dx, nx);
+-            const double DeltaV = laplacian(V, x, y, dx, nx);
+-
+-            // Compute concentration fields changes
+-            const double UVV = U[i] * (V[i] * V[i]);
+-            DU[i] = D_u * DeltaU - UVV + F * (1 - U[i]);
+-            DV[i] = D_v * DeltaV + UVV - (F + k) * V[i];
+-        }
+-    });
++    const float64x2_t vd4 = vdupq_n_f64(4.0);
++    const float64x2_t vDu = vdupq_n_f64(D_u);
++    const float64x2_t vDv = vdupq_n_f64(D_v);
++    const float64x2_t vF = vdupq_n_f64(F);
++    const float64x2_t vFpk = vdupq_n_f64(Fpk);
++    const float64x2_t vdt = vdupq_n_f64(dt);
++    const float64x2_t vinv_dx = vdupq_n_f64(inv_dx);
++    const float64x2_t vone = vdupq_n_f64(1.0);
++
++    int x = 1;
++    const int x_end = nx - 1;
++    for (; x + 2 <= x_end; x += 2) {
++        const int i = row + x;
++
++        const float64x2_t u = vld1q_f64(U + i);
++        const float64x2_t v = vld1q_f64(V + i);
++        const float64x2_t u_l = vld1q_f64(U + i - 1);
++        const float64x2_t u_r = vld1q_f64(U + i + 1);
++        const float64x2_t u_u = vld1q_f64(U + i - nx);
++        const float64x2_t u_d = vld1q_f64(U + i + nx);
++        const float64x2_t v_l = vld1q_f64(V + i - 1);
++        const float64x2_t v_r = vld1q_f64(V + i + 1);
++        const float64x2_t v_u = vld1q_f64(V + i - nx);
++        const float64x2_t v_d = vld1q_f64(V + i + nx);
++
++        const float64x2_t lapU = vmulq_f64(
++            vsubq_f64(vaddq_f64(vaddq_f64(u_l, u_r), vaddq_f64(u_u, u_d)), vmulq_f64(u, vd4)), vinv_dx
++        );
++        const float64x2_t lapV = vmulq_f64(
++            vsubq_f64(vaddq_f64(vaddq_f64(v_l, v_r), vaddq_f64(v_u, v_d)), vmulq_f64(v, vd4)), vinv_dx
++        );
++
++        const float64x2_t vv = vmulq_f64(v, v);
++        const float64x2_t UVV = vmulq_f64(u, vv);
++
++        const float64x2_t du_reaction = vfmaq_f64(vsubq_f64(vmulq_f64(vDu, lapU), UVV), vF, vsubq_f64(vone, u));
++        const float64x2_t du = vfmaq_f64(du_reaction, vdt, u);
++        const float64x2_t dv_reaction = vsubq_f64(vaddq_f64(vmulq_f64(vDv, lapV), UVV), vmulq_f64(vFpk, v));
++        const float64x2_t dv = vfmaq_f64(dv_reaction, vdt, v);
+ 
+-    // Update concentration fields
+-    threads_for(1, ny - 1, [&](int y) {
+-        for (int x = 1; x < nx - 1; ++x) {
+-            const std::size_t i = x + static_cast<std::size_t>(nx) * y;
+-            U[i] += DU[i] * dt;
+-            V[i] += DV[i] * dt;
++        vst1q_f64(Un + i, du);
++        vst1q_f64(Vn + i, dv);
++    }
++    for (; x < x_end; ++x) {
++        update_cell(row + x, nx, U, V, Un, Vn, D_u, D_v, F, Fpk, dt, inv_dx);
++    }
++}
++
++#endif
++
++#if defined(__x86_64__) || defined(_M_X64)
++
++#if defined(__GNUC__) || defined(__clang__)
++#define GS_TARGET_AVX2 __attribute__((target("avx2,fma")))
++#else
++#define GS_TARGET_AVX2
++#endif
++
++GS_TARGET_AVX2
++inline void update_row_avx2(
++    int row,
++    int nx,
++    const double* GS_RESTRICT U,
++    const double* GS_RESTRICT V,
++    double* GS_RESTRICT Un,
++    double* GS_RESTRICT Vn,
++    double D_u,
++    double D_v,
++    double F,
++    double Fpk,
++    double dt,
++    double inv_dx
++) {
++    const __m256d vd4 = _mm256_set1_pd(4.0);
++    const __m256d vDu = _mm256_set1_pd(D_u);
++    const __m256d vDv = _mm256_set1_pd(D_v);
++    const __m256d vF = _mm256_set1_pd(F);
++    const __m256d vFpk = _mm256_set1_pd(Fpk);
++    const __m256d vdt = _mm256_set1_pd(dt);
++    const __m256d vinv_dx = _mm256_set1_pd(inv_dx);
++    const __m256d vone = _mm256_set1_pd(1.0);
++
++    int x = 1;
++    const int x_end = nx - 1;
++    for (; x + 4 <= x_end; x += 4) {
++        const int i = row + x;
++
++        const __m256d u = _mm256_loadu_pd(U + i);
++        const __m256d v = _mm256_loadu_pd(V + i);
++        const __m256d u_l = _mm256_loadu_pd(U + i - 1);
++        const __m256d u_r = _mm256_loadu_pd(U + i + 1);
++        const __m256d u_u = _mm256_loadu_pd(U + i - nx);
++        const __m256d u_d = _mm256_loadu_pd(U + i + nx);
++        const __m256d v_l = _mm256_loadu_pd(V + i - 1);
++        const __m256d v_r = _mm256_loadu_pd(V + i + 1);
++        const __m256d v_u = _mm256_loadu_pd(V + i - nx);
++        const __m256d v_d = _mm256_loadu_pd(V + i + nx);
++
++        const __m256d lapU = _mm256_mul_pd(
++            _mm256_sub_pd(_mm256_add_pd(_mm256_add_pd(u_l, u_r), _mm256_add_pd(u_u, u_d)), _mm256_mul_pd(u, vd4)),
++            vinv_dx
++        );
++        const __m256d lapV = _mm256_mul_pd(
++            _mm256_sub_pd(_mm256_add_pd(_mm256_add_pd(v_l, v_r), _mm256_add_pd(v_u, v_d)), _mm256_mul_pd(v, vd4)),
++            vinv_dx
++        );
++
++        const __m256d vv = _mm256_mul_pd(v, v);
++        const __m256d UVV = _mm256_mul_pd(u, vv);
++
++        const __m256d du_reaction = _mm256_fmadd_pd(vF, _mm256_sub_pd(vone, u), _mm256_sub_pd(_mm256_mul_pd(vDu, lapU), UVV));
++        const __m256d du = _mm256_fmadd_pd(vdt, du_reaction, u);
++        const __m256d dv_reaction = _mm256_sub_pd(_mm256_add_pd(_mm256_mul_pd(vDv, lapV), UVV), _mm256_mul_pd(vFpk, v));
++        const __m256d dv = _mm256_fmadd_pd(vdt, dv_reaction, v);
++
++        _mm256_storeu_pd(Un + i, du);
++        _mm256_storeu_pd(Vn + i, dv);
++    }
++    for (; x < x_end; ++x) {
++        update_cell(row + x, nx, U, V, Un, Vn, D_u, D_v, F, Fpk, dt, inv_dx);
++    }
++}
++
++inline bool cpu_has_avx2() {
++#if defined(__GNUC__) || defined(__clang__)
++    static const bool kHas = __builtin_cpu_supports("avx2");
++    return kHas;
++#else
++    return false;
++#endif
++}
++
++#endif
++
++inline void update_row_scalar(
++    int row,
++    int nx,
++    const double* GS_RESTRICT U,
++    const double* GS_RESTRICT V,
++    double* GS_RESTRICT Un,
++    double* GS_RESTRICT Vn,
++    double D_u,
++    double D_v,
++    double F,
++    double Fpk,
++    double dt,
++    double inv_dx
++) {
++    const int x_end = nx - 1;
++    for (int x = 1; x < x_end; ++x) {
++        update_cell(row + x, nx, U, V, Un, Vn, D_u, D_v, F, Fpk, dt, inv_dx);
++    }
++}
++
++inline void update_interior_row(
++    int row,
++    int nx,
++    const double* GS_RESTRICT U,
++    const double* GS_RESTRICT V,
++    double* GS_RESTRICT Un,
++    double* GS_RESTRICT Vn,
++    double D_u,
++    double D_v,
++    double F,
++    double Fpk,
++    double dt,
++    double inv_dx
++) {
++#if defined(__aarch64__)
++    update_row_neon(row, nx, U, V, Un, Vn, D_u, D_v, F, Fpk, dt, inv_dx);
++#elif defined(__x86_64__) || defined(_M_X64)
++    if (cpu_has_avx2()) {
++        update_row_avx2(row, nx, U, V, Un, Vn, D_u, D_v, F, Fpk, dt, inv_dx);
++    } else {
++        update_row_scalar(row, nx, U, V, Un, Vn, D_u, D_v, F, Fpk, dt, inv_dx);
++    }
++#else
++    update_row_scalar(row, nx, U, V, Un, Vn, D_u, D_v, F, Fpk, dt, inv_dx);
++#endif
++}
++
++inline void step_gray_scott(
++    const double* GS_RESTRICT U,
++    const double* GS_RESTRICT V,
++    double* GS_RESTRICT Un,
++    double* GS_RESTRICT Vn,
++    double D_u,
++    double D_v,
++    double F,
++    double Fpk,
++    double dt,
++    double inv_dx,
++    int nx,
++    int ny
++) {
++    const std::size_t ncols = static_cast<std::size_t>(nx);
++    const std::size_t row_bytes = ncols * sizeof(double);
++
++    threads_for(0, ny, [&](int y) {
++        const std::size_t row = ncols * static_cast<std::size_t>(y);
++        const int irow = static_cast<int>(row);
++
++        if (y == 0 || y == ny - 1) {
++            std::memcpy(Un + row, U + row, row_bytes);
++            std::memcpy(Vn + row, V + row, row_bytes);
++            return;
+         }
++
++        Un[row] = U[row];
++        Vn[row] = V[row];
++        const std::size_t right = row + ncols - 1;
++        Un[right] = U[right];
++        Vn[right] = V[right];
++
++        update_interior_row(irow, nx, U, V, Un, Vn, D_u, D_v, F, Fpk, dt, inv_dx);
+     });
+ }
+ 
++}  // namespace detail
++
+ inline void run(CpuGrayScottState& state, const GrayScottParams& p, int steps) {
++    const int nx = state.nx;
++    const int ny = state.ny;
++    std::vector<double> U2(state.U.size());
++    std::vector<double> V2(state.V.size());
++
++    const double inv_dx = 1.0 / p.dx;
++    const double Fpk = p.F + p.k;
++
+     for (int step = 0; step < steps; ++step) {
+-        calculate_gs_cpu_mt(
+-            state.U.data(), state.V.data(), p.D_u, p.D_v, p.F, p.k, p.dt, p.dx,
+-            state.nx, state.ny
++        detail::step_gray_scott(
++            state.U.data(), state.V.data(), U2.data(), V2.data(), p.D_u, p.D_v, p.F, Fpk, p.dt, inv_dx,
++            nx, ny
+         );
++        std::swap(state.U, U2);
++        std::swap(state.V, V2);
+     }
+ }
+ 

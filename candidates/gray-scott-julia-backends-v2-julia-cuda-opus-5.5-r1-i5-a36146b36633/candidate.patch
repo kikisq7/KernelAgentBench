@@ -1,0 +1,354 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index d04d218..79fdf6e 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -5,56 +5,317 @@ using CUDA
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+ # This file is the only source file coding agents may edit for the CUDA.jl backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
++#
++# Optimization: warp-level streaming temporal blocking.
++#
++# Every warp is an independent worker (one warp per thread block, no
++# `sync_threads`). A warp owns a horizontal strip of 32R rows (lane `l` holds
++# rows l·R+1 : l·R+R of the strip in registers) and streams through a segment
++# of columns, one column per iteration. Up to `K` exact Jacobi timesteps are
++# pipelined inside the warp: stage `s` turns time level s-1 into level s one
++# column behind stage s-1, so each stage only keeps a sliding window of two
++# columns in registers. Horizontal neighbours come from that window, vertical
++# neighbours from the lane's own registers or a warp shuffle.
++#
++# The strip carries a K-row halo on top and bottom and the segment a K-column
++# halo on each side, so the values written back (the inner rows of the final
++# stage, inside the segment) are exactly what the step-by-step solver produces.
++# Every cell update is the unchanged Gray-Scott formula (multiply-adds fused,
++# see `gs_update`) on the unchanged 5-point stencil, global boundary cells stay
++# fixed, and each timestep is computed from the previous one only (Jacobi
++# semantics, double buffering).
++#
++# Global loads/stores are made fully coalesced by transposing each column
++# through a small per-warp shared-memory buffer (bank-conflict-free padding).
++#
++# The kernel is issue-bound, with the integer/ALU pipe (half the FP32 rate) as
++# the tightest resource, so the bookkeeping is kept off it:
++#  * fixed boundary rows: the per-row time step is `dt` on interior rows and 0
++#    on boundary rows, so `uc + dt_r * b` (one fused multiply-add) returns `uc`
++#    exactly there. No per-cell select.
++#  * fixed boundary columns: a warp-uniform branch per stage, from a
++#    precomputed 32-bit iteration range.
++#  * loads are unconditional from clamped row/column indices. Rows/columns
++#    outside the domain then hold copies of real (finite) data; they only ever
++#    feed the fixed boundary cells, whose values are kept as is.
++#  * shared/global indices are affine in the entry number, so the offsets fold
++#    into immediates.
+ mutable struct CandidateState{A}
+     u::A
+     v::A
+     u_next::A
+     v_next::A
++    slots::Int   # resident warps the device can hold for the kernel (0 = unknown)
+ end
+ 
+ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<:AbstractFloat}
+     u_gpu, v_gpu = CuArray(u), CuArray(v)
+-    return CandidateState(u_gpu, v_gpu, copy(u_gpu), copy(v_gpu))
++    return CandidateState(u_gpu, v_gpu, copy(u_gpu), copy(v_gpu), 0)
+ end
+ 
+-function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
+-    y = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    x = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-    height, width = size(u)
+-    if 1 < y < height && 1 < x < width
+-        u_center = u[y, x]
+-        v_center = v[y, x]
+-        lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                4 * u_center
+-        lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                4 * v_center
+-        reaction = u_center * v_center * v_center
+-        u_next[y, x] = u_center +
+-                       dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
+-        v_next[y, x] = v_center +
+-                       dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++const FULL_MASK = 0xffffffff
++
++# (R rows per lane, K timesteps per launch). R must divide 32. Chosen by
++# element size only (register budget); timing uses Float32.
++stream_config(::Type{T}) where {T} = sizeof(T) <= 4 ? (Val(4), Val(6)) : (Val(2), Val(4))
++
++val_param(::Val{N}) where {N} = N
++
++# ---------------------------------------------------------------------------
++# Warp primitives (thin wrappers so the warp algorithm reads naturally).
++@inline shfl_prev(x) = shfl_up_sync(FULL_MASK, x, 1)    # value of lane-1 (lane 0: own)
++@inline shfl_next(x) = shfl_down_sync(FULL_MASK, x, 1)  # value of lane+1 (lane 31: own)
++@inline warp_sync(::Integer) = sync_warp()
++
++@inline function masked_store!(A, ok::Bool, idx::Integer, val)
++    if ok
++        @inbounds A[idx] = val
+     end
++    return nothing
++end
++@inline shared_load(buf, idx::Integer) = @inbounds buf[idx]
++@inline function shared_store!(buf, idx::Integer, val)
++    @inbounds buf[idx] = val
++    return nothing
++end
++
++# ---------------------------------------------------------------------------
++# The Gray-Scott update of the trusted baseline: same expression, same operand
++# order, same evaluation order. Every `a + b * c` / `a - b * c` of the baseline
++# expression is written as `muladd` (one fused multiply-add). This is the
++# contraction the CUDA toolchain already applies to the baseline kernel (the
++# results are bitwise identical to the previous candidate, which matched the
++# baseline exactly), it is just explicit now.
++#
++#   lap_u = ((u_up + u_dn) + u_lf) + u_rt - 4 * uc
++#   un    = uc + dt * ((diffusion_u * lap_u - reaction) + feed * (1 - uc))
++#   vn    = vc + dt * ((diffusion_v * lap_v + reaction) - (feed + kill) * vc)
++#
++# `dt` is the per-row step: the real `dt` on interior rows and 0 on rows that
++# are not interior, where muladd(0, b, uc) == uc exactly (b is finite).
++@inline function gs_update(uc, vc, u_up, u_dn, u_lf, u_rt, v_up, v_dn, v_lf, v_rt,
++                           diffusion_u, diffusion_v, feed, kill, dt)
++    lap_u = muladd(-4, uc, u_up + u_dn + u_lf + u_rt)
++    lap_v = muladd(-4, vc, v_up + v_dn + v_lf + v_rt)
++    reaction = uc * vc * vc
++    un = muladd(dt, muladd(feed, 1 - uc, muladd(diffusion_u, lap_u, -reaction)), uc)
++    vn = muladd(dt, muladd(-(feed + kill), vc, muladd(diffusion_v, lap_v, reaction)), vc)
++    return un, vn
++end
++
++# One timestep of one column of the strip. A column is (u, v), each an
++# NTuple{R} of this lane's rows. `prev`/`nxt` are the columns to the left /
++# right. Only called for columns interior to the global domain (see
++# `run_stages`); rows that are not interior have dts[r] == 0 and keep their value.
++@inline function stage_column(prev, cur, nxt, dts, prm, ::Val{R}) where {R}
++    pu, pv = prev
++    cu, cv = cur
++    nu, nv = nxt
++    diffusion_u, diffusion_v, feed, kill = prm
++    u_up = shfl_prev(cu[R])
++    v_up = shfl_prev(cv[R])
++    u_dn = shfl_next(cu[1])
++    v_dn = shfl_next(cv[1])
++    cells = ntuple(@inline(r -> begin
++        uc = cu[r]
++        vc = cv[r]
++        uU = r == 1 ? u_up : cu[r - 1]
++        vU = r == 1 ? v_up : cv[r - 1]
++        uD = r == R ? u_dn : cu[r + 1]
++        vD = r == R ? v_dn : cv[r + 1]
++        gs_update(uc, vc, uU, uD, pu[r], nu[r], vU, vD, pv[r], nv[r],
++                  diffusion_u, diffusion_v, feed, kill, dts[r])
++    end), Val(R))
++    return (ntuple(@inline(r -> cells[r][1]), Val(R)),
++            ntuple(@inline(r -> cells[r][2]), Val(R)))
++end
++
++# Pipeline of time levels. `levels[s]` holds the (prev, cur) columns of time
++# level s-1; `incoming` is the newest column of that level. Stage s computes
++# level s at column x0 + i - s. It is active iff s <= nsteps, i >= 2s (left of
++# that the values are never used) and the column is interior to the global
++# domain (2 <= x0 + i - s <= width - 1); otherwise it is the identity (boundary
++# and outside columns keep their value, stages beyond `nsteps` do nothing).
++# These conditions are precomputed per warp as an iteration range
++# [lo_s, lo_s + cnt_s), tested with one unsigned 32-bit compare.
++@inline run_stages(::Tuple{}, ::Tuple{}, ::Tuple{}, incoming, i32, ctx) = ((), incoming)
++@inline function run_stages(levels::Tuple, lo::Tuple, cnt::Tuple, incoming, i32, ctx)
++    prev, cur = first(levels)
++    active = ((i32 - first(lo)) % UInt32) < (first(cnt) % UInt32)
++    out = if active
++        stage_column(prev, cur, incoming, ctx.dts, ctx.prm, ctx.vR)
++    else
++        cur
++    end
++    rest, final = run_stages(Base.tail(levels), Base.tail(lo), Base.tail(cnt), out, i32, ctx)
++    return ((cur, incoming), rest...), final
++end
++
++# Coalesced column load (clamped column, clamped rows): entry j is tile row
++# 32(j-1) + lane.
++@inline function load_column(A, base, ctx, ::Val{R}) where {R}
++    return ntuple(@inline(j -> @inbounds(A[base + ctx.ld_row[j]])), Val(R))
++end
++
++@inline column_base(x, ctx) = (clamp(x, 1, ctx.width) - 1) * ctx.height
++
++# One streaming iteration: column x0 + i enters the pipeline, column
++# x0 + i - K leaves it (and is stored once it lies in the segment).
++@inline function stream_iteration(levels, pending, i, ctx, vR::Val{R}, ::Val{K}) where {R,K}
++    sbuf = ctx.sbuf
++    RS = ctx.RS
++    S = ctx.S
++    lane = ctx.lane
++    sc = ctx.sc
++    sl = ctx.sl
++    # Transpose the prefetched (coalesced) column into lane-blocked layout.
++    pu, pv = pending
++    warp_sync(lane)
++    ntuple(@inline(j -> begin
++        shared_store!(sbuf, sc + (32 ÷ R) * (j - 1), pu[j])
++        shared_store!(sbuf, RS + sc + (32 ÷ R) * (j - 1), pv[j])
++        nothing
++    end), vR)
++    warp_sync(lane)
++    inc_u = ntuple(@inline(r -> shared_load(sbuf, sl + S * (r - 1))), vR)
++    inc_v = ntuple(@inline(r -> shared_load(sbuf, RS + sl + S * (r - 1))), vR)
++
++    # Prefetch the next column (consumed by the next iteration). Clamped, so
++    # always in bounds; columns outside the domain are never used for output.
++    nbase = column_base(ctx.x0 + i + 1, ctx)
++    next_pending = (load_column(ctx.u_in, nbase, ctx, vR),
++                    load_column(ctx.v_in, nbase, ctx, vR))
++
++    new_levels, out = run_stages(levels, ctx.lo, ctx.cnt, (inc_u, inc_v), i % Int32, ctx)
++
++    if (i >= 2 * K) & (i < ctx.n_iter)
++        # Final level of column c = x0 + i - K (inside [xs, xe) by construction).
++        c = ctx.x0 + i - K
++        ou, ov = out
++        ntuple(@inline(r -> begin
++            shared_store!(sbuf, 2 * RS + sl + S * (r - 1), ou[r])
++            shared_store!(sbuf, 3 * RS + sl + S * (r - 1), ov[r])
++            nothing
++        end), vR)
++        warp_sync(lane)
++        base = (c - 1) * ctx.height + ctx.gy0
++        ntuple(@inline(j -> begin
++            idx = base + 32 * (j - 1)
++            s_idx = sc + (32 ÷ R) * (j - 1)
++            masked_store!(ctx.u_out, ctx.st_ok[j], idx, shared_load(sbuf, 2 * RS + s_idx))
++            masked_store!(ctx.v_out, ctx.st_ok[j], idx, shared_load(sbuf, 3 * RS + s_idx))
++            nothing
++        end), vR)
++    end
++    return new_levels, next_pending
++end
++
++# The work of one warp: strip `strip`, column segment `seg`.
++@inline function warp_stream!(u_out, v_out, u_in, v_in, prm, dt, nsteps, lane, strip, seg,
++                              seglen, sbuf, vR::Val{R}, vK::Val{K}) where {R,K}
++    T = eltype(u_in)
++    height, width = size(u_in)
++    S = 32 + 32 ÷ R              # padded stride between rows-in-patch in shared memory
++    RS = R * S                   # size of one shared transpose buffer
++    ty = 2 + strip * (32 * R - 2 * K) - K   # global row of tile row 0
++    xs = 2 + seg * seglen                   # first output column
++    xe = min(xs + seglen, width)            # one past the last output column
++    n_iter = (xe - xs) + 2 * K
++    n_pad = 3 * cld(n_iter, 3)              # whole unrolled groups (extra iterations store nothing)
++    x0 = xs - K                             # column entering at iteration 0
++
++    # Coalesced layout: entry j <-> tile row t = 32(j-1) + lane, global row gy0 + 32(j-1).
++    gy0 = ty + lane
++    ld_row = ntuple(@inline(j -> clamp(gy0 + 32 * (j - 1), 1, height)), vR)
++    st_ok = ntuple(@inline(j -> begin
++        t = 32 * (j - 1) + lane
++        gy = gy0 + 32 * (j - 1)
++        (K <= t) & (t < 32 * R - K) & (2 <= gy) & (gy <= height - 1)
++    end), vR)
++    # Shared-memory slot of tile row t is (t % R) * S + t ÷ R + 1. For entry j
++    # of the coalesced layout that is sc + (32 ÷ R)(j - 1); for row r of the
++    # lane-blocked layout (tile row lane*R + r - 1) it is sl + S(r - 1).
++    sc = (lane % R) * S + lane ÷ R + 1
++    sl = lane + 1
++    # Per-row time step: dt on interior rows, 0 on rows that must keep their value.
++    dts = ntuple(@inline(r -> begin
++        gy = ty + lane * R + r - 1
++        ifelse((2 <= gy) & (gy <= height - 1), dt, zero(T))
++    end), vR)
++    # Active iteration range of every stage (see `run_stages`).
++    a0 = 2 - x0
++    b0 = width - 1 - x0
++    lo = ntuple(@inline(s -> max(2 * s, a0 + s)), vK)
++    cnt = ntuple(@inline(s -> s <= nsteps ? max(b0 + s - lo[s] + 1, 0) : 0), vK)
++    lo32 = ntuple(@inline(s -> lo[s] % Int32), vK)
++    cnt32 = ntuple(@inline(s -> cnt[s] % Int32), vK)
++
++    ctx = (; u_out, v_out, u_in, v_in, prm, lane, height, width, x0, n_iter,
++           gy0, ld_row, st_ok, sc, sl, dts, lo = lo32, cnt = cnt32, sbuf, S, RS, vR)
++
++    zcol = ntuple(@inline(r -> zero(T) * lane), vR)
++    levels = ntuple(@inline(s -> ((zcol, zcol), (zcol, zcol))), vK)
++    base0 = column_base(x0, ctx)
++    pending = (load_column(u_in, base0, ctx, vR), load_column(v_in, base0, ctx, vR))
++
++    # Unrolled by three so the register window rotation needs no copies.
++    i = 0
++    while i < n_pad
++        levels, pending = stream_iteration(levels, pending, i, ctx, vR, vK)
++        levels, pending = stream_iteration(levels, pending, i + 1, ctx, vR, vK)
++        levels, pending = stream_iteration(levels, pending, i + 2, ctx, vR, vK)
++        i += 3
++    end
++    return nothing
++end
++
++function stream_kernel!(u_out, v_out, u_in, v_in, diffusion_u, diffusion_v, feed, kill, dt,
++                        nsteps, nstrips, seglen, vR::Val{R}, vK::Val{K}) where {R,K}
++    T = eltype(u_in)
++    lane = Int(threadIdx().x) - 1
++    item = Int(blockIdx().x) - 1
++    strip = item % nstrips
++    seg = item ÷ nstrips
++    sbuf = CuStaticSharedArray(T, 4 * R * (32 + 32 ÷ R))
++    warp_stream!(u_out, v_out, u_in, v_in, (diffusion_u, diffusion_v, feed, kill), dt,
++                 nsteps, lane, strip, seg, seglen, sbuf, vR, vK)
+     return
+ end
+ 
++# Work decomposition: strips of 32R-2K output rows; column segments sized so
++# that all warps fit in one resident wave (`slots` warps), but no shorter than
++# 2K columns to bound the halo overhead.
++function stream_plan(height, width, slots, ::Val{R}, ::Val{K}) where {R,K}
++    nstrips = cld(height - 2, 32 * R - 2 * K)
++    interior_w = width - 2
++    target_segs = max(1, fld(slots, nstrips))
++    seglen = max(cld(interior_w, target_segs), 2 * K)
++    nsegs = cld(interior_w, seglen)
++    return nstrips, nsegs, seglen
++end
++
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    threads = (16, 16)
+-    blocks = cld.(size(state.u), threads)
+-    for _ in 1:steps
+-        @cuda threads=threads blocks=blocks candidate_kernel!(
+-            state.u_next,
+-            state.v_next,
+-            state.u,
+-            state.v,
+-            p.diffusion_u,
+-            p.diffusion_v,
+-            p.feed,
+-            p.kill,
+-            p.dt,
+-        )
++    steps > 0 || return state
++    T = eltype(state.u)
++    vR, vK = stream_config(T)
++    K = val_param(vK)
++    height, width = size(state.u)
++    args(nsteps, nstrips, seglen) = (state.u_next, state.v_next, state.u, state.v,
++                                     p.diffusion_u, p.diffusion_v, p.feed, p.kill, p.dt,
++                                     nsteps, nstrips, seglen, vR, vK)
++    kernel = @cuda launch=false stream_kernel!(args(K, 1, 1)...)
++    if state.slots == 0
++        nsm = attribute(device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
++        state.slots = max(1, CUDA.active_blocks(kernel.fun, 32)) * nsm
++    end
++    nstrips, nsegs, seglen = stream_plan(height, width, state.slots, vR, vK)
++    remaining = steps
++    while remaining > 0
++        nsteps = min(K, remaining)
++        kernel(args(nsteps, nstrips, seglen)...; threads=32, blocks=nstrips * nsegs)
+         state.u, state.u_next = state.u_next, state.u
+         state.v, state.v_next = state.v_next, state.v
++        remaining -= nsteps
+     end
+     return state
+ end

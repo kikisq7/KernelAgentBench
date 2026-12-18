@@ -1,0 +1,288 @@
+diff --git a/cpp/gray_scott/cpu/candidate.hpp b/cpp/gray_scott/cpu/candidate.hpp
+index 3cc6742..d62003d 100644
+--- a/cpp/gray_scott/cpu/candidate.hpp
++++ b/cpp/gray_scott/cpu/candidate.hpp
+@@ -2,42 +2,256 @@
+ 
+ #include "types.hpp"
+ 
+-// Editable C++ CPU candidate. Starts identical to baseline.hpp.
+-// Keep the Gray-Scott update, five-point stencil, fixed boundaries, and one
+-// step of Jacobi semantics. Timing is host CPU only.
++#include <atomic>
++#include <cstring>
++
++// Editable C++ CPU candidate.
++// Keeps the Gray-Scott update, five-point stencil, fixed boundaries, and one
++// step of Jacobi semantics (every cell of step t+1 is computed from step t with
++// exactly the same expression as the serial reference). Timing is host CPU only.
++//
++// Optimizations versus the baseline:
++//  * Worker threads (std::thread) are spawned once per run() call instead of
++//    once per timestep; work blocks are separated by a spin barrier.
++//  * No full-field copy per step: boundary cells never change, so they are
++//    copied into the "next" buffers once, and buffers are ping-ponged.
++//  * Temporal blocking (overlapped wavefront): the interior rows are split into
++//    bands that are handed out dynamically to threads. For each band a thread
++//    advances K timesteps at once. Intermediate time levels live in tiny
++//    per-thread ring buffers (3 rows per level), level l trailing level l-1 by
++//    one row, so each global row is read once and written once per K steps.
++//    The band's halo (K-l rows on each side at level l) is recomputed
++//    redundantly so bands are independent within a block -> one barrier per K
++//    steps instead of one per step, and ~K times less DRAM traffic.
++//  * The inner x loop uses restrict-qualified row pointers so it vectorizes.
+ 
+ namespace gray_scott_cpu_candidate {
+ 
++namespace detail {
++
++#if defined(__GNUC__) || defined(__clang__)
++#define GS_RESTRICT __restrict__
++#else
++#define GS_RESTRICT
++#endif
++
++inline void cpu_relax() {
++#if defined(__aarch64__) || defined(__arm__)
++    __asm__ __volatile__("yield" ::: "memory");
++#elif defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#endif
++}
++
++template <typename T>
++inline void update_row(
++    const T* GS_RESTRICT u_up, const T* GS_RESTRICT u_mid, const T* GS_RESTRICT u_down,
++    const T* GS_RESTRICT v_up, const T* GS_RESTRICT v_mid, const T* GS_RESTRICT v_down,
++    T* GS_RESTRICT u_out, T* GS_RESTRICT v_out,
++    int width, T diffusion_u, T diffusion_v, T feed, T kill, T dt
++) {
++    for (int x = 1; x < width - 1; ++x) {
++        const T u_center = u_mid[x];
++        const T v_center = v_mid[x];
++        const T lap_u = u_up[x] + u_down[x] + u_mid[x - 1] + u_mid[x + 1] - T(4) * u_center;
++        const T lap_v = v_up[x] + v_down[x] + v_mid[x - 1] + v_mid[x + 1] - T(4) * v_center;
++        const T reaction = u_center * v_center * v_center;
++        u_out[x] = u_center + dt * (
++            diffusion_u * lap_u - reaction + feed * (T(1) - u_center)
++        );
++        v_out[x] = v_center + dt * (
++            diffusion_v * lap_v + reaction - (feed + kill) * v_center
++        );
++    }
++}
++
++struct alignas(128) PaddedAtomic {
++    std::atomic<int> value{0};
++};
++
++struct SharedSync {
++    PaddedAtomic next_band;    // dynamic band counter for the current block
++    PaddedAtomic arrived;      // barrier arrival counter
++    PaddedAtomic generation;   // barrier generation
++};
++
++}  // namespace detail
++
+ template <typename T>
+ inline void run(CpuGrayScottState<T>& state, CpuGrayScottParams<T> params, int steps) {
++    if (steps <= 0) {
++        return;
++    }
+     const int height = state.height;
+     const int width = state.width;
+-    for (int step = 0; step < steps; ++step) {
+-        state.u_next = state.u;
+-        state.v_next = state.v;
+-        cpu_parallel_rows(1, height - 1, [&](int y_begin, int y_end) {
+-            for (int y = y_begin; y < y_end; ++y) {
+-                for (int x = 1; x < width - 1; ++x) {
+-                    const std::size_t index = static_cast<std::size_t>(y * width + x);
+-                    const T u_center = state.u[index];
+-                    const T v_center = state.v[index];
+-                    const T lap_u = state.u[index - static_cast<std::size_t>(width)] +
+-                        state.u[index + static_cast<std::size_t>(width)] +
+-                        state.u[index - 1] + state.u[index + 1] - T(4) * u_center;
+-                    const T lap_v = state.v[index - static_cast<std::size_t>(width)] +
+-                        state.v[index + static_cast<std::size_t>(width)] +
+-                        state.v[index - 1] + state.v[index + 1] - T(4) * v_center;
+-                    const T reaction = u_center * v_center * v_center;
+-                    state.u_next[index] = u_center + params.dt * (
+-                        params.diffusion_u * lap_u - reaction + params.feed * (T(1) - u_center)
+-                    );
+-                    state.v_next[index] = v_center + params.dt * (
+-                        params.diffusion_v * lap_v + reaction -
+-                        (params.feed + params.kill) * v_center
+-                    );
++    const std::size_t w = static_cast<std::size_t>(width);
++    const std::size_t count = static_cast<std::size_t>(height) * w;
++    if (state.u_next.size() != count) state.u_next.resize(count);
++    if (state.v_next.size() != count) state.v_next.resize(count);
++
++    // Boundary cells are fixed: make the "next" buffers carry the same
++    // boundary values once; interior cells are fully rewritten every block.
++    {
++        T* un = state.u_next.data();
++        T* vn = state.v_next.data();
++        const T* u = state.u.data();
++        const T* v = state.v.data();
++        std::memcpy(un, u, w * sizeof(T));
++        std::memcpy(vn, v, w * sizeof(T));
++        const std::size_t last = static_cast<std::size_t>(height - 1) * w;
++        std::memcpy(un + last, u + last, w * sizeof(T));
++        std::memcpy(vn + last, v + last, w * sizeof(T));
++        for (int y = 1; y < height - 1; ++y) {
++            const std::size_t row = static_cast<std::size_t>(y) * w;
++            un[row] = u[row];
++            vn[row] = v[row];
++            un[row + w - 1] = u[row + w - 1];
++            vn[row + w - 1] = v[row + w - 1];
++        }
++    }
++
++    const int interior_rows = height - 2;
++    const unsigned hardware = std::thread::hardware_concurrency();
++    int workers = hardware == 0 ? 1 : static_cast<int>(hardware);
++    workers = std::max(1, std::min(workers, interior_rows));
++
++    // Bands: a few per worker for dynamic load balance across heterogeneous
++    // (P/E) cores. Temporal block depth K (<= 4) trades redundant halo work,
++    // (K-1)/band_rows, against barrier count and memory traffic (both / K).
++    const int bands_per_worker = 4;
++    int num_bands = std::max(1, std::min(interior_rows, workers * bands_per_worker));
++    const int band_rows = (interior_rows + num_bands - 1) / num_bands;
++    num_bands = (interior_rows + band_rows - 1) / band_rows;
++    int max_k = std::max(1, std::min(4, band_rows / 2));
++    max_k = std::max(1, std::min(max_k, steps));
++
++    T* const u_buf[2] = {state.u.data(), state.u_next.data()};
++    T* const v_buf[2] = {state.v.data(), state.v_next.data()};
++    const T diffusion_u = params.diffusion_u;
++    const T diffusion_v = params.diffusion_v;
++    const T feed = params.feed;
++    const T kill = params.kill;
++    const T dt = params.dt;
++
++    detail::SharedSync sync;
++
++    auto barrier = [&sync, workers]() {
++        const int gen = sync.generation.value.load(std::memory_order_acquire);
++        if (sync.arrived.value.fetch_add(1, std::memory_order_acq_rel) == workers - 1) {
++            sync.arrived.value.store(0, std::memory_order_relaxed);
++            sync.next_band.value.store(0, std::memory_order_relaxed);
++            sync.generation.value.store(gen + 1, std::memory_order_release);
++        } else {
++            int spins = 0;
++            while (sync.generation.value.load(std::memory_order_acquire) == gen) {
++                if (++spins < 8192) {
++                    detail::cpu_relax();
++                } else {
++                    std::this_thread::yield();
++                }
++            }
++        }
++    };
++
++    auto worker_body = [&]() {
++        // Ring storage for intermediate levels 1..max_k-1: 3 rows per level
++        // per field. Level 0 is the global source; level K goes to the global
++        // destination.
++        const std::size_t ring_levels = static_cast<std::size_t>(std::max(0, max_k - 1));
++        const std::size_t rs = w;
++        std::vector<T> ring_u(ring_levels * 3 * rs);
++        std::vector<T> ring_v(ring_levels * 3 * rs);
++        T* const ring_v_base = ring_v.data();
++
++        int done = 0;
++        int src = 0;
++        while (done < steps) {
++            const int k = std::min(max_k, steps - done);
++            const int dst = src ^ 1;
++            const T* const su = u_buf[src];
++            const T* const sv = v_buf[src];
++            T* const du = u_buf[dst];
++            T* const dv = v_buf[dst];
++
++            auto in_u = [&](int level, int row) -> const T* {
++                if (level == 0 || row == 0 || row == height - 1) {
++                    return su + static_cast<std::size_t>(row) * w;
++                }
++                return ring_u.data() +
++                    (static_cast<std::size_t>(level - 1) * 3 + static_cast<std::size_t>(row % 3)) * rs;
++            };
++            auto in_v = [&](int level, int row) -> const T* {
++                if (level == 0 || row == 0 || row == height - 1) {
++                    return sv + static_cast<std::size_t>(row) * w;
++                }
++                return ring_v_base +
++                    (static_cast<std::size_t>(level - 1) * 3 + static_cast<std::size_t>(row % 3)) * rs;
++            };
++
++            for (;;) {
++                const int band = sync.next_band.value.fetch_add(1, std::memory_order_relaxed);
++                if (band >= num_bands) {
++                    break;
++                }
++                const int a = 1 + band * band_rows;
++                const int b = std::min(height - 1, a + band_rows);
++                // Level l computes rows [lo(l), hi(l)).
++                const int s_begin = std::max(1, a - (k - 1)) + 1;
++                const int s_end = b + k;
++                for (int s = s_begin; s < s_end; ++s) {
++                    for (int level = 1; level <= k; ++level) {
++                        const int r = s - level;
++                        const int lo = std::max(1, a - (k - level));
++                        const int hi = std::min(height - 1, b + (k - level));
++                        if (r < lo || r >= hi) {
++                            continue;
++                        }
++                        const std::size_t row = static_cast<std::size_t>(r) * w;
++                        T* out_u;
++                        T* out_v;
++                        if (level == k) {
++                            out_u = du + row;
++                            out_v = dv + row;
++                        } else {
++                            const std::size_t slot =
++                                (static_cast<std::size_t>(level - 1) * 3 + static_cast<std::size_t>(r % 3)) * rs;
++                            out_u = ring_u.data() + slot;
++                            out_v = ring_v_base + slot;
++                            // Fixed boundary columns of this row.
++                            out_u[0] = su[row];
++                            out_v[0] = sv[row];
++                            out_u[w - 1] = su[row + w - 1];
++                            out_v[w - 1] = sv[row + w - 1];
++                        }
++                        const int pl = level - 1;
++                        detail::update_row<T>(
++                            in_u(pl, r - 1), in_u(pl, r), in_u(pl, r + 1),
++                            in_v(pl, r - 1), in_v(pl, r), in_v(pl, r + 1),
++                            out_u, out_v,
++                            width, diffusion_u, diffusion_v, feed, kill, dt
++                        );
++                    }
+                 }
+             }
+-        });
++            barrier();
++            done += k;
++            src = dst;
++        }
++    };
++
++    std::vector<std::thread> threads;
++    threads.reserve(static_cast<std::size_t>(workers - 1));
++    for (int i = 1; i < workers; ++i) {
++        threads.emplace_back(worker_body);
++    }
++    worker_body();
++    for (std::thread& thread : threads) {
++        thread.join();
++    }
++
++    // Number of blocks determines which buffer holds the final state.
++    const int blocks = (steps + max_k - 1) / max_k;
++    if (blocks & 1) {
+         state.u.swap(state.u_next);
+         state.v.swap(state.v_next);
+     }

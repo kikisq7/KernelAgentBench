@@ -1,0 +1,558 @@
+diff --git a/cpp/gray_scott/cpu/candidate.hpp b/cpp/gray_scott/cpu/candidate.hpp
+index 3cc6742..7612a28 100644
+--- a/cpp/gray_scott/cpu/candidate.hpp
++++ b/cpp/gray_scott/cpu/candidate.hpp
+@@ -2,45 +2,526 @@
+ 
+ #include "types.hpp"
+ 
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <memory>
++
+ // Editable C++ CPU candidate. Starts identical to baseline.hpp.
+ // Keep the Gray-Scott update, five-point stencil, fixed boundaries, and one
+ // step of Jacobi semantics. Timing is host CPU only.
++//
++// Same update rule, five-point stencil, fixed boundary ring and Jacobi
++// timestep semantics as the baseline; every interior cell value at every step
++// is computed by the identical expression from the identical inputs, so the
++// result is bit-for-bit the serial reference. What changes is scheduling:
++//
++//   * No per-step full-array copies. The boundary ring is never written, so it
++//     is copied into the "next" buffers once per run and the two buffers are
++//     ping-ponged (global step s lives in buffer s & 1).
++//
++//   * One parallel region per run() on a persistent std::thread team, instead
++//     of a fork/join per step. Each thread owns a contiguous band of rows.
++//
++//   * Temporal blocking in epochs of K steps, with two phases per epoch:
++//       Phase 1: each thread advances its band K steps with a row wavefront
++//         (step t of row r is computed right after step t-1 of row r+1), so the
++//         live working set is ~K+3 rows and stays in L1/L2 instead of streaming
++//         the full grid from DRAM every step. At internal band edges the
++//         computed region shrinks by one row per step (a trapezoid), so phase 1
++//         needs no data a neighbour produces in the same epoch.
++//       Phase 2: each thread fills the inverted triangle straddling the edge
++//         with the band above it, bringing those rows up to step K.
++//     With two buffers the wavefront ordering guarantees that every value is
++//     read before it is overwritten (step t+1 of a row reuses the buffer of
++//     step t-1 only after all its readers in step t are done).
++//     Synchronization is point-to-point between neighbouring bands (atomic
++//     progress counters), two handshakes per K steps, no global barrier.
++//
++//   * Heterogeneous cores (e.g. performance + efficiency cores): band sizes
++//     are periodically rebalanced in proportion to each thread's measured
++//     throughput. This uses one barrier every few epochs; the partition never
++//     affects arithmetic, only who computes which rows.
+ 
+ namespace gray_scott_cpu_candidate {
+ 
++namespace detail {
++
++inline void cpu_relax() {
++#if defined(__aarch64__) || defined(__arm__)
++    asm volatile("yield" ::: "memory");
++#elif defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#endif
++}
++
++struct alignas(128) PaddedCounter {
++    std::atomic<long> value{0};
++};
++
++struct alignas(128) PaddedSlot {
++    double seconds = 0.0;
++    double cells = 0.0;
++};
++
++// Spin until `counter >= target`, yielding the OS thread now and then so an
++// oversubscribed machine can still schedule the thread we are waiting for.
++inline void wait_at_least(const std::atomic<long>& counter, long target) {
++    int spins = 0;
++    while (counter.load(std::memory_order_acquire) < target) {
++        cpu_relax();
++        if (++spins >= 1024) {
++            spins = 0;
++            std::this_thread::yield();
++        }
++    }
++}
++
++// Persistent std::thread team owned by the candidate. Workers spin briefly
++// after a job and then block on a condition variable, so they do not consume
++// CPU while other code (e.g. the baseline) runs.
++class StencilTeam {
++public:
++    explicit StencilTeam(int size)
++        : size_(std::max(1, size)),
++          progress_(new PaddedCounter[static_cast<std::size_t>(size_)]),
++          slots_(new PaddedSlot[static_cast<std::size_t>(size_)]),
++          speed_(static_cast<std::size_t>(size_), 1.0) {
++        for (int index = 1; index < size_; ++index) {
++            threads_.emplace_back([this, index] { work(index); });
++        }
++    }
++
++    ~StencilTeam() {
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            stop_ = true;
++            generation_.fetch_add(1, std::memory_order_release);
++        }
++        wake_.notify_all();
++        for (std::thread& thread : threads_) {
++            thread.join();
++        }
++    }
++
++    StencilTeam(const StencilTeam&) = delete;
++    StencilTeam& operator=(const StencilTeam&) = delete;
++
++    int size() const { return size_; }
++    PaddedCounter* progress() { return progress_.get(); }
++    PaddedSlot* slots() { return slots_.get(); }
++    double* speed() { return speed_.data(); }
++
++    // Runs body(thread_index) on every team member (index 0 is the caller).
++    void run(const std::function<void(int)>& body) {
++        body_ = &body;
++        remaining_.store(size_ - 1, std::memory_order_relaxed);
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            generation_.fetch_add(1, std::memory_order_release);
++        }
++        wake_.notify_all();
++        body(0);
++        int spins = 0;
++        while (remaining_.load(std::memory_order_acquire) != 0) {
++            cpu_relax();
++            if (++spins >= 1024) {
++                spins = 0;
++                std::this_thread::yield();
++            }
++        }
++        body_ = nullptr;
++    }
++
++private:
++    void work(int index) {
++        unsigned long seen = 0;
++        for (;;) {
++            // Spin for a short while waiting for the next job, then sleep.
++            const auto spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds(200);
++            int polls = 0;
++            while (generation_.load(std::memory_order_acquire) == seen) {
++                cpu_relax();
++                if (++polls == 256) {
++                    polls = 0;
++                    if (std::chrono::steady_clock::now() > spin_until) {
++                        std::unique_lock<std::mutex> lock(mutex_);
++                        wake_.wait(lock, [&] {
++                            return generation_.load(std::memory_order_acquire) != seen;
++                        });
++                        break;
++                    }
++                }
++            }
++            seen = generation_.load(std::memory_order_acquire);
++            if (stop_) {
++                return;
++            }
++            (*body_)(index);
++            remaining_.fetch_sub(1, std::memory_order_acq_rel);
++        }
++    }
++
++    int size_;
++    std::unique_ptr<PaddedCounter[]> progress_;
++    std::unique_ptr<PaddedSlot[]> slots_;
++    std::vector<double> speed_;
++    std::vector<std::thread> threads_;
++    std::mutex mutex_;
++    std::condition_variable wake_;
++    const std::function<void(int)>* body_ = nullptr;
++    alignas(128) std::atomic<unsigned long> generation_{0};
++    alignas(128) std::atomic<int> remaining_{0};
++    bool stop_ = false;
++};
++
++inline StencilTeam& stencil_team() {
++    static StencilTeam team([] {
++        const unsigned hardware = std::thread::hardware_concurrency();
++        return hardware == 0 ? 1 : static_cast<int>(hardware);
++    }());
++    return team;
++}
++
++// Split `interior` rows into `workers` contiguous bands proportional to the
++// relative speeds; every band gets at least `min_rows` rows (the caller
++// guarantees workers * min_rows <= interior). Band t is [bounds[t], bounds[t+1]).
++inline void partition_rows(const double* speed, int workers, int interior, int min_rows, int* bounds) {
++    double total = 0.0;
++    for (int t = 0; t < workers; ++t) {
++        total += speed[t];
++    }
++    bounds[0] = 0;
++    double prefix = 0.0;
++    for (int t = 1; t < workers; ++t) {
++        prefix += speed[t - 1];
++        int b = static_cast<int>(static_cast<double>(interior) * prefix / total + 0.5);
++        b = std::max(b, bounds[t - 1] + min_rows);
++        b = std::min(b, interior - (workers - t) * min_rows);
++        bounds[t] = b;
++    }
++    bounds[workers] = interior;
++}
++
++// Blend measured throughput (cells per busy second) into the relative speeds.
++inline void update_speeds(double* speed, const PaddedSlot* slots, int workers) {
++    double mean_old = 0.0;
++    double mean_new = 0.0;
++    for (int t = 0; t < workers; ++t) {
++        if (!(slots[t].seconds > 0.0) || !(slots[t].cells > 0.0)) {
++            return;
++        }
++        mean_old += speed[t];
++        mean_new += slots[t].cells / slots[t].seconds;
++    }
++    if (!(mean_new > 0.0) || !(mean_old > 0.0)) {
++        return;
++    }
++    const double scale = mean_old / mean_new;
++    const double floor_speed = 0.05 * mean_old / workers;
++    for (int t = 0; t < workers; ++t) {
++        const double measured = slots[t].cells / slots[t].seconds * scale;
++        speed[t] = std::max(0.5 * speed[t] + 0.5 * measured, floor_speed);
++    }
++}
++
++template <typename T>
++struct Coefficients {
++    T du;
++    T dv;
++    T feed;
++    T feed_kill;
++    T dt;
++};
++
++// Interior row y, columns [x_begin, x_end): read step s from (u, v), write
++// step s+1 into (u_out, v_out).
++template <typename T>
++inline void update_row(
++    const T* __restrict u, const T* __restrict v,
++    T* __restrict u_out, T* __restrict v_out,
++    std::size_t width, int y, std::size_t x_begin, std::size_t x_end, const Coefficients<T>& k
++) {
++    const std::size_t row = static_cast<std::size_t>(y) * width;
++    const T* __restrict uc = u + row;
++    const T* __restrict un = uc - width;
++    const T* __restrict us = uc + width;
++    const T* __restrict vc = v + row;
++    const T* __restrict vn = vc - width;
++    const T* __restrict vs = vc + width;
++    T* __restrict uo = u_out + row;
++    T* __restrict vo = v_out + row;
++    const T du = k.du;
++    const T dv = k.dv;
++    const T feed = k.feed;
++    const T feed_kill = k.feed_kill;
++    const T dt = k.dt;
++    for (std::size_t x = x_begin; x < x_end; ++x) {
++        const T u_center = uc[x];
++        const T v_center = vc[x];
++        const T lap_u = un[x] + us[x] + uc[x - 1] + uc[x + 1] - T(4) * u_center;
++        const T lap_v = vn[x] + vs[x] + vc[x - 1] + vc[x + 1] - T(4) * v_center;
++        const T reaction = u_center * v_center * v_center;
++        uo[x] = u_center + dt * (du * lap_u - reaction + feed * (T(1) - u_center));
++        vo[x] = v_center + dt * (dv * lap_v + reaction - feed_kill * v_center);
++    }
++}
++
++// Persistent padded workspace holding two time levels of u and v. Rows use a
++// pitch that is a cache-line multiple plus one extra line, and the four
++// arrays are staggered, so neighbouring rows of all arrays map to different
++// L1 sets. With the raw power-of-two row pitch (e.g. 1024 floats = 4 KiB) the
++// wavefront's rows alias into the same few sets and thrash L1. Column 1 is
++// placed on a cache-line boundary. The storage is reused across runs.
++template <typename T>
++struct PaddedGrid {
++    static constexpr std::size_t line = 64 / sizeof(T) > 0 ? 64 / sizeof(T) : 1;
++    std::vector<T> storage;
++    std::size_t pitch = 0;
++    std::size_t field_stride = 0;
++    std::size_t base_offset = 0;
++
++    void prepare(int height, int width) {
++        const std::size_t lead = line - 1;
++        pitch = (lead + static_cast<std::size_t>(width) + line - 1) / line * line + line;
++        const std::size_t field = pitch * static_cast<std::size_t>(height);
++        // Stagger the four fields by 17 lines relative to each other.
++        field_stride = (field + line - 1) / line * line + 17 * line;
++        const std::size_t needed = 4 * field_stride + 2 * line + 128 / sizeof(T);
++        if (storage.size() < needed) {
++            storage.assign(needed, T(0));
++        }
++        // Align so that element (y, 1) of every row starts a cache line.
++        const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(storage.data());
++        const std::size_t misalign = (address % 64) / sizeof(T);
++        base_offset = (misalign == 0 ? 0 : line - misalign) + lead;
++    }
++
++    // Base pointer of field f (0: u level 0, 1: v level 0, 2: u level 1,
++    // 3: v level 1) such that element (y, x) is at [y * pitch + x].
++    T* field(int f) {
++        return storage.data() + base_offset + static_cast<std::size_t>(f) * field_stride;
++    }
++};
++
++template <typename T>
++inline PaddedGrid<T>& padded_grid() {
++    static PaddedGrid<T> grid;
++    return grid;
++}
++
++}  // namespace detail
++
+ template <typename T>
+ inline void run(CpuGrayScottState<T>& state, CpuGrayScottParams<T> params, int steps) {
+     const int height = state.height;
+     const int width = state.width;
+-    for (int step = 0; step < steps; ++step) {
+-        state.u_next = state.u;
+-        state.v_next = state.v;
+-        cpu_parallel_rows(1, height - 1, [&](int y_begin, int y_end) {
+-            for (int y = y_begin; y < y_end; ++y) {
+-                for (int x = 1; x < width - 1; ++x) {
+-                    const std::size_t index = static_cast<std::size_t>(y * width + x);
+-                    const T u_center = state.u[index];
+-                    const T v_center = state.v[index];
+-                    const T lap_u = state.u[index - static_cast<std::size_t>(width)] +
+-                        state.u[index + static_cast<std::size_t>(width)] +
+-                        state.u[index - 1] + state.u[index + 1] - T(4) * u_center;
+-                    const T lap_v = state.v[index - static_cast<std::size_t>(width)] +
+-                        state.v[index + static_cast<std::size_t>(width)] +
+-                        state.v[index - 1] + state.v[index + 1] - T(4) * v_center;
+-                    const T reaction = u_center * v_center * v_center;
+-                    state.u_next[index] = u_center + params.dt * (
+-                        params.diffusion_u * lap_u - reaction + params.feed * (T(1) - u_center)
+-                    );
+-                    state.v_next[index] = v_center + params.dt * (
+-                        params.diffusion_v * lap_v + reaction -
+-                        (params.feed + params.kill) * v_center
+-                    );
++    if (steps <= 0) {
++        return;
++    }
++    const std::size_t w = static_cast<std::size_t>(width);
++    const std::size_t count = static_cast<std::size_t>(height) * w;
++    state.u_next.resize(count);
++    state.v_next.resize(count);
++
++    // Padded internal layout (see PaddedGrid): u/v are copied in once, the
++    // timesteps ping-pong between two padded time levels, and both levels are
++    // copied back at the end so u/v hold step `steps` and u_next/v_next hold
++    // step `steps - 1`, exactly as the baseline leaves them.
++    detail::PaddedGrid<T>& grid = detail::padded_grid<T>();
++    grid.prepare(height, width);
++    const std::size_t pitch = grid.pitch;
++    T* const buf_u[2] = {grid.field(0), grid.field(2)};
++    T* const buf_v[2] = {grid.field(1), grid.field(3)};
++    const detail::Coefficients<T> coeff{
++        params.diffusion_u, params.diffusion_v, params.feed, params.feed + params.kill, params.dt,
++    };
++
++    detail::StencilTeam& team = detail::stencil_team();
++    const int interior = height - 2;
++    const int workers = std::min(team.size(), interior);
++
++    // Temporal block depth. Bands need >= 2K rows so the phase-2 triangles of
++    // neighbouring edges never overlap; small grids simply use a smaller K.
++    constexpr int max_depth = 8;
++    const int depth = std::max(1, std::min(max_depth, interior / (2 * workers)));
++    const int min_rows = depth > 1 ? 2 * depth : 1;
++    const int epochs = (steps + depth - 1) / depth;
++    const int rebalance_epochs = std::max(1, 32 / depth);
++
++    // Column strip width for phase 1: keep (depth + 3) rows of the four
++    // arrays within ~L1 budget. Strips must be at least `depth` wide so the
++    // first (left-shrinking) strip never becomes empty.
++    constexpr std::size_t l1_budget_bytes = 40 * 1024;
++    const int strip_target = static_cast<int>(
++        l1_budget_bytes / (static_cast<std::size_t>(depth + 3) * 4 * sizeof(T)));
++    const int strip_width = std::max({depth, 16, strip_target / 16 * 16});
++    const int strips = std::max(1, (width - 2) / strip_width);
++
++    detail::PaddedCounter* const progress = team.progress();
++    for (int index = 0; index < team.size(); ++index) {
++        progress[index].value.store(0, std::memory_order_relaxed);
++    }
++    double* const speed = team.speed();
++    detail::PaddedSlot* const slots = team.slots();
++    std::vector<int> bounds(static_cast<std::size_t>(workers) + 1);
++    detail::partition_rows(speed, workers, interior, min_rows, bounds.data());
++    std::atomic<int> arrived{0};
++    std::atomic<int> release{0};
++
++    const T* const in_u = state.u.data();
++    const T* const in_v = state.v.data();
++    T* const out[4] = {state.u.data(), state.v.data(), state.u_next.data(), state.v_next.data()};
++    const int final_level = steps & 1;
++
++    const std::function<void(int)> body = [&](int tid) {
++        if (tid >= workers) {
++            return;
++        }
++        int barriers = 0;
++        // Sense-counting barrier over the active workers; the last thread to
++        // arrive runs `last` before releasing the others.
++        auto barrier = [&](auto&& last) {
++            ++barriers;
++            if (arrived.fetch_add(1, std::memory_order_acq_rel) == workers - 1) {
++                last();
++                arrived.store(0, std::memory_order_relaxed);
++                release.store(barriers, std::memory_order_release);
++            } else {
++                int spins = 0;
++                while (release.load(std::memory_order_acquire) != barriers) {
++                    detail::cpu_relax();
++                    if (++spins >= 1024) {
++                        spins = 0;
++                        std::this_thread::yield();
++                    }
+                 }
+             }
+-        });
+-        state.u.swap(state.u_next);
+-        state.v.swap(state.v_next);
+-    }
++        };
++        // Rows [row_begin, row_end) of the full grid for copy-in/copy-out.
++        const int row_begin = static_cast<int>(static_cast<long long>(height) * tid / workers);
++        const int row_end = static_cast<int>(static_cast<long long>(height) * (tid + 1) / workers);
++
++        // Copy-in: both time levels get the fixed boundary ring; level 0 gets
++        // the full initial field.
++        for (int y = row_begin; y < row_end; ++y) {
++            const std::size_t src_row = static_cast<std::size_t>(y) * w;
++            const std::size_t dst_row = static_cast<std::size_t>(y) * pitch;
++            std::copy(in_u + src_row, in_u + src_row + w, buf_u[0] + dst_row);
++            std::copy(in_v + src_row, in_v + src_row + w, buf_v[0] + dst_row);
++            if (y == 0 || y == height - 1) {
++                std::copy(in_u + src_row, in_u + src_row + w, buf_u[1] + dst_row);
++                std::copy(in_v + src_row, in_v + src_row + w, buf_v[1] + dst_row);
++            } else {
++                buf_u[1][dst_row] = in_u[src_row];
++                buf_v[1][dst_row] = in_v[src_row];
++                buf_u[1][dst_row + w - 1] = in_u[src_row + w - 1];
++                buf_v[1][dst_row + w - 1] = in_v[src_row + w - 1];
++            }
++        }
++        barrier([] {});
++
++        std::atomic<long>& mine = progress[tid].value;
++        const std::atomic<long>* const above = tid > 0 ? &progress[tid - 1].value : nullptr;
++        const std::atomic<long>* const below = tid + 1 < workers ? &progress[tid + 1].value : nullptr;
++        const bool top_fixed = tid == 0;
++        const bool bottom_fixed = tid + 1 == workers;
++        double busy_seconds = 0.0;
++        double cells = 0.0;
++
++        for (int epoch = 0; epoch < epochs; ++epoch) {
++            const int s0 = epoch * depth;
++            const int k = std::min(depth, steps - s0);
++            const int a = 1 + bounds[static_cast<std::size_t>(tid)];
++            const int b = 1 + bounds[static_cast<std::size_t>(tid) + 1];
++
++            // Our phase 1 overwrites rows the band below read in its previous
++            // phase 2 and reads the rows it wrote there.
++            if (below && epoch > 0) {
++                detail::wait_at_least(*below, 2L * epoch);
++            }
++            auto started = std::chrono::steady_clock::now();
++
++            // Phase 1: trapezoid (in y) wavefront over own band, swept in
++            // column strips that are skewed left by one column per step
++            // (parallelograms in x), so the live working set is
++            // ~(k+3) rows x strip_width per array regardless of grid width.
++            for (int c = 0; c < strips; ++c) {
++                for (int j = a; j < b + k - 1; ++j) {
++                    for (int t = 1; t <= k; ++t) {
++                        const int r = j - t + 1;
++                        const int lo = top_fixed ? a : a + t - 1;
++                        if (r < lo) {
++                            break;
++                        }
++                        const int hi = bottom_fixed ? b : b - t + 1;
++                        if (r >= hi) {
++                            continue;
++                        }
++                        const std::size_t x_begin = c == 0
++                            ? 1 : static_cast<std::size_t>(1 + c * strip_width - (t - 1));
++                        const std::size_t x_end = c == strips - 1
++                            ? w - 1 : static_cast<std::size_t>(1 + (c + 1) * strip_width - (t - 1));
++                        const int src = (s0 + t - 1) & 1;
++                        detail::update_row<T>(buf_u[src], buf_v[src], buf_u[src ^ 1], buf_v[src ^ 1],
++                                              pitch, r, x_begin, x_end, coeff);
++                    }
++                }
++            }
++            auto finished = std::chrono::steady_clock::now();
++            busy_seconds += std::chrono::duration<double>(finished - started).count();
++            mine.store(2L * epoch + 1, std::memory_order_release);
++
++            // Phase 2: inverted triangle around our top edge (needs the band
++            // above to have finished its phase 1 of this epoch).
++            if (above) {
++                detail::wait_at_least(*above, 2L * epoch + 1);
++                started = std::chrono::steady_clock::now();
++                for (int t = 2; t <= k; ++t) {
++                    const int src = (s0 + t - 1) & 1;
++                    const int r_end = std::min(interior + 1, a + t - 1);
++                    for (int r = std::max(1, a - t + 1); r < r_end; ++r) {
++                        detail::update_row<T>(buf_u[src], buf_v[src], buf_u[src ^ 1], buf_v[src ^ 1],
++                                              pitch, r, 1, w - 1, coeff);
++                    }
++                }
++                finished = std::chrono::steady_clock::now();
++                busy_seconds += std::chrono::duration<double>(finished - started).count();
++            }
++            cells += static_cast<double>(b - a) * static_cast<double>(k);
++            mine.store(2L * epoch + 2, std::memory_order_release);
++
++            // Occasionally rebalance band sizes to measured thread speeds.
++            if ((epoch + 1) % rebalance_epochs == 0 && epoch + 1 < epochs) {
++                slots[tid].seconds = busy_seconds;
++                slots[tid].cells = cells;
++                busy_seconds = 0.0;
++                cells = 0.0;
++                barrier([&] {
++                    detail::update_speeds(speed, slots, workers);
++                    detail::partition_rows(speed, workers, interior, min_rows, bounds.data());
++                });
++            }
++        }
++        slots[tid].seconds = busy_seconds;
++        slots[tid].cells = cells;
++        barrier([] {});
++
++        // Copy-out: newest level -> u/v, previous level -> u_next/v_next.
++        const T* const levels[4] = {
++            buf_u[final_level], buf_v[final_level], buf_u[final_level ^ 1], buf_v[final_level ^ 1],
++        };
++        for (int y = row_begin; y < row_end; ++y) {
++            const std::size_t src_row = static_cast<std::size_t>(y) * pitch;
++            const std::size_t dst_row = static_cast<std::size_t>(y) * w;
++            for (int f = 0; f < 4; ++f) {
++                std::copy(levels[f] + src_row, levels[f] + src_row + w, out[f] + dst_row);
++            }
++        }
++    };
++    team.run(body);
++    // Fold the final measurements into the persistent speeds.
++    detail::update_speeds(speed, slots, workers);
+ }
+ 
+ }  // namespace gray_scott_cpu_candidate

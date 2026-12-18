@@ -1,0 +1,414 @@
+diff --git a/kernels/gray_scott_3d/ka/candidate.jl b/kernels/gray_scott_3d/ka/candidate.jl
+index 8f5f69b..4d86369 100644
+--- a/kernels/gray_scott_3d/ka/candidate.jl
++++ b/kernels/gray_scott_3d/ka/candidate.jl
+@@ -1,66 +1,374 @@
+ module GrayScottCandidate
+ 
+-# Two KernelAbstractions launches per step, workgroup (8, 8, 8). The body is the
+-# portable form of the CUDA kernel: no CUDA intrinsics. Indices are 1-based.
++# Two time steps per KernelAbstractions launch (temporal blocking), plus a
++# one-step launch for an odd remainder.
++#
++# Semantics are the baseline's: every launch reads (U, V) and writes a second
++# buffer pair (Un, Vn); the pairs are swapped on the host. Nothing is updated in
++# place, so each cell's new value depends only on the fields at the start of its
++# step. Both buffer pairs start as copies of the initial fields and only interior
++# cells are ever written, so the six ghost faces keep their initial values.
++#
++# Two-step kernel (`step2!`). A 32x16 workgroup owns a 32x32 (x, y) frame and
++# marches a chunk of z planes; each work-item owns two consecutive frame rows
++# (register blocking in y). The frame is the 28x28 output tile plus a 2-cell
++# halo. At plane s every in-grid frame point computes the intermediate field
++# S = step(U) at plane s (ghost cells copy their fixed value) and puts it in a
++# double-buffered shared-memory plane; then the 28x28 tile computes
++# step(S) at plane s-1 from the shared plane s-1 (x neighbours, outer y
++# neighbour), the partner row's register copy (inner y neighbour), and its own
++# register copies of S at s-2, s-1, s (z neighbours), and stores it to (Un, Vn).
++# Halo intermediates are recomputed redundantly, so blocks never communicate.
++# Per two steps each cell is read once and written once from DRAM: 16 B/cell/step
++# in Float64 instead of the one-step kernel's 32 (and the baseline's 80).
++#
++# The kernel is bound by L1/shared-memory wavefronts and DRAM latency, not
++# flops. The two-row blocking takes the inner y neighbour of both steps from
++# registers (about 17% fewer L1/shared wavefronts than one row per work-item),
++# and the input z window per row is a 5-slot private array: planes s-1, s, s+1,
++# the in-flight load of s+2, and the new load of s+3, so DRAM loads get two
++# plane-times to land (twice the bytes in flight). The z loop is unrolled by 5
++# with constant slot roles, so a prefetched value is never moved before it is
++# consumed. Input x/y neighbours are read through L1: every frame point loads
++# its own column, so the lines are resident when the neighbours ask for them.
++#
++# Arithmetic (reordered within tolerance, FMA form). With s = sum of the six
++# neighbours, b = dt*D/dx, the update U + dt*(D*lap - uvv + F*(1-U)) is
++#   U' = b_u*s + a_u*U - dt*uvv + dt*F,   a_u = 1 - 6*b_u - dt*F
++#   V' = b_v*s + a_v*V + dt*uvv,          a_v = 1 - 6*b_v - dt*(F+k)
++# with the constants folded on the host in the field's element type: 18 flops
++# (mostly fused) per cell-step instead of 41, which matters because Float64
++# issue on the SM was the largest single per-plane cost. Index arithmetic is
++# Int32 apart from one running Int64 plane offset per thread. Portable KA only.
+ 
+ using KernelAbstractions
+ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, z, dx)
+-    @inbounds d_ax = (A[x - 1, y, z] - (2 * A[x, y, z]) + A[x + 1, y, z]) / dx
+-    @inbounds d_ay = (A[x, y - 1, z] - (2 * A[x, y, z]) + A[x, y + 1, z]) / dx
+-    @inbounds d_az = (A[x, y, z - 1] - (2 * A[x, y, z]) + A[x, y, z + 1]) / dx
+-    return (d_ax + d_ay) + d_az
++# ---------------------------------------------------------------------------
++# Two-step temporally blocked kernel
++# ---------------------------------------------------------------------------
++
++const FX = 32          # frame width  (x, contiguous); one warp per frame row
++const TY = 16          # work-items in y; each owns RY consecutive frame rows
++const RY = 2           # frame rows per work-item (register blocking in y)
++const FY = TY * RY     # frame height (y)
++const OX = FX - 4      # output tile width
++const OY = FY - 4      # output tile height
++# Concurrent workgroups used by the z-chunk heuristic (one per SM on an
++# H200-class GPU). Only affects how z is split, never results.
++const CONCURRENT_GROUPS = 132
++const MAX_ZCHUNK2 = 32
++
++@inline nbsum(xm, xp, ym, yp, zm, zp) = ((xm + xp) + (ym + yp)) + (zm + zp)
++
++# Coefficients (all of the field's element type), see the header.
++@inline function gs_update(uc, vc, sU, sV, bu, bv, au, av, dtF, dt)
++    UVV = uc * (vc * vc)
++    un = muladd(bu, sU, muladd(au, uc, muladd(-dt, UVV, dtF)))
++    vn = muladd(bv, sV, muladd(av, vc, dt * UVV))
++    return un, vn
++end
++
++# Thread-invariant geometry, in Int32. Pure arithmetic, so it is recomputed
++# after every barrier and left to the compiler to hoist (KA's CPU backend splits
++# the kernel at each @synchronize, so plain locals cannot carry across one).
++# gya is the grid y of the work-item's first row (frame row 2ty-1); the second
++# row is gya + 1 (frame row 2ty).
++@inline function geometry(tx, ty, bx, by, bc, zchunk)
++    gx = Int32(OX) * (bx % Int32 - Int32(1)) + tx % Int32 - Int32(1)
++    gya = Int32(OY) * (by % Int32 - Int32(1)) + Int32(RY) * (ty % Int32) - Int32(2)
++    z0 = Int32(2) + (bc % Int32 - Int32(1)) * zchunk
++    return gx, gya, z0
++end
++
++# Window slots: 1..5 per row; row a = first row, row b = second row.
++@inline function init_window!(wa, wb, ridx, U, V, tx, ty, bx, by, bc, nx, ny, nz, zchunk)
++    gx, gya, z0 = geometry(tx, ty, bx, by, bc, zchunk)
++    nxy = Int64(nx) * Int64(ny)
++    nx64 = Int64(nx)
++    col = Int64(gx) + nx64 * Int64(gya - Int32(1))
++    s0 = z0 - Int32(1)      # first plane this chunk marches (>= 1)
++    @inbounds ridx[1] = col + nxy * Int64(s0 - Int32(1))
++    T = eltype(U)
++    @inbounds for q in 1:5
++        wa[q] = zero(T); wa[q + 5] = zero(T)
++        wb[q] = zero(T); wb[q + 5] = zero(T)
++    end
++    if (Int32(1) <= gx <= nx) && (z0 <= nz - Int32(1))
++        @inbounds begin
++            i1 = col + nxy * Int64(max(s0 - Int32(1), Int32(1)) - Int32(1))
++            i2 = col + nxy * Int64(s0 - Int32(1))
++            i3 = i2 + nxy
++            i4 = col + nxy * Int64(min(s0 + Int32(2), nz) - Int32(1))
++            if Int32(1) <= gya <= ny
++                wa[1] = U[i1]; wa[6] = V[i1]
++                wa[2] = U[i2]; wa[7] = V[i2]
++                wa[3] = U[i3]; wa[8] = V[i3]
++                wa[4] = U[i4]; wa[9] = V[i4]
++            end
++            if Int32(1) <= gya + Int32(1) <= ny
++                wb[1] = U[i1 + nx64]; wb[6] = V[i1 + nx64]
++                wb[2] = U[i2 + nx64]; wb[7] = V[i2 + nx64]
++                wb[3] = U[i3 + nx64]; wb[8] = V[i3 + nx64]
++                wb[4] = U[i4 + nx64]; wb[9] = V[i4 + nx64]
++            end
++        end
++    end
++    return nothing
+ end
+ 
+-@kernel function calculate!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny, nz)
+-    x, y, z = @index(Global, NTuple)
+-    if (1 < x < nx) && (1 < y < ny) && (1 < z < nz)
+-        ΔU = laplacian(U, x, y, z, dx)
+-        ΔV = laplacian(V, x, y, z, dx)
+-        UVV = @inbounds U[x, y, z] * (V[x, y, z] * V[x, y, z])
+-        @inbounds DU[x, y, z] = D_u * ΔU - UVV + F * (1 - U[x, y, z])
+-        @inbounds DV[x, y, z] = D_v * ΔV + UVV - (F + k) * V[x, y, z]
++# One plane of the two-step pipeline. Slot roles (U in slot q, V in slot q+5):
++# A = in(s-1), B = in(s), C = in(s+1), D = in(s+2) (in flight), E receives
++# in(s+3). Prefetch depth is two planes.
++@inline function substep!(
++    Un, Vn, U, V, bu, bv, wa, wb, sa, sb, ridx, tx, ty, bx, by, bc,
++    cbu, cbv, cau, cav, dtF, dt, nx, ny, nz, zchunk, s_off, A, B, C, D, E,
++)
++    gx, gya, z0 = geometry(tx, ty, bx, by, bc, zchunk)
++    gyb = gya + Int32(1)
++    z1 = min(z0 + zchunk - Int32(1), nz - Int32(1))
++    s = z0 - Int32(1) + s_off
++    @inbounds idx = ridx[1]
++    nxy = Int64(nx) * Int64(ny)
++    @inbounds ridx[1] = idx + nxy
++    if s <= z1 + Int32(1)
++        nx64 = Int64(nx)
++        idxb = idx + nx64
++        fa = Int32(RY) * (ty % Int32) - Int32(1)   # frame row of row a
++        fb = fa + Int32(1)                          # frame row of row b
++        inx = Int32(1) <= gx <= nx
++        ina = inx && (Int32(1) <= gya <= ny)
++        inb = inx && (Int32(1) <= gyb <= ny)
++        @inbounds begin
++            # Prefetch in(s+3), consumed three planes from now (as centre).
++            if s + Int32(3) <= min(z1 + Int32(2), nz)
++                if ina
++                    wa[E] = U[idx + 3 * nxy]
++                    wa[E + 5] = V[idx + 3 * nxy]
++                end
++                if inb
++                    wb[E] = U[idxb + 3 * nxy]
++                    wb[E + 5] = V[idxb + 3 * nxy]
++                end
++            end
++
++            ua = wa[B]; va = wa[B + 5]
++            ub = wb[B]; vb = wb[B + 5]
++            xin = (2 <= tx <= FX - 1) && (Int32(2) <= gx <= nx - Int32(1))
++            zin = Int32(2) <= s <= nz - Int32(1)
++            ia = xin && (Int32(2) <= gya <= ny - Int32(1))
++            ib = xin && (Int32(2) <= gyb <= ny - Int32(1))
++            # Intermediate field S at plane s (ghost cells keep their value).
++            nua, nva = ua, va
++            if zin && ia && (fa >= Int32(2))
++                sU = nbsum(U[idx - 1], U[idx + 1], U[idx - nx64], ub, wa[A], wa[C])
++                sV = nbsum(V[idx - 1], V[idx + 1], V[idx - nx64], vb, wa[A + 5], wa[C + 5])
++                nua, nva = gs_update(ua, va, sU, sV, cbu, cbv, cau, cav, dtF, dt)
++            end
++            nub, nvb = ub, vb
++            if zin && ib && (fb <= Int32(FY - 1))
++                sU = nbsum(U[idxb - 1], U[idxb + 1], ua, U[idxb + nx64], wb[A], wb[C])
++                sV = nbsum(V[idxb - 1], V[idxb + 1], va, V[idxb + nx64], wb[A + 5], wb[C + 5])
++                nub, nvb = gs_update(ub, vb, sU, sV, cbu, cbv, cau, cav, dtF, dt)
++            end
++
++            par = (s & Int32(1)) + Int32(1)
++            opar = Int32(3) - par
++            # Second step at plane s-1 from S at planes s-2, s-1 (shared), s.
++            if (s >= z0 + Int32(1)) && (3 <= tx <= FX - 2)
++                if ia && (Int32(3) <= fa <= Int32(FY - 2))
++                    sU = nbsum(bu[tx - 1, fa, opar], bu[tx + 1, fa, opar],
++                               bu[tx, fa - 1, opar], sb[2], sa[1], nua)
++                    sV = nbsum(bv[tx - 1, fa, opar], bv[tx + 1, fa, opar],
++                               bv[tx, fa - 1, opar], sb[4], sa[3], nva)
++                    ou, ov = gs_update(sa[2], sa[4], sU, sV, cbu, cbv, cau, cav, dtF, dt)
++                    Un[idx - nxy] = ou
++                    Vn[idx - nxy] = ov
++                end
++                if ib && (Int32(3) <= fb <= Int32(FY - 2))
++                    sU = nbsum(bu[tx - 1, fb, opar], bu[tx + 1, fb, opar],
++                               sa[2], bu[tx, fb + 1, opar], sb[1], nub)
++                    sV = nbsum(bv[tx - 1, fb, opar], bv[tx + 1, fb, opar],
++                               sa[4], bv[tx, fb + 1, opar], sb[3], nvb)
++                    ou, ov = gs_update(sb[2], sb[4], sU, sV, cbu, cbv, cau, cav, dtF, dt)
++                    Un[idxb - nxy] = ou
++                    Vn[idxb - nxy] = ov
++                end
++            end
++
++            bu[tx, fa, par] = nua
++            bv[tx, fa, par] = nva
++            bu[tx, fb, par] = nub
++            bv[tx, fb, par] = nvb
++            sa[1] = sa[2]; sa[2] = nua
++            sa[3] = sa[4]; sa[4] = nva
++            sb[1] = sb[2]; sb[2] = nub
++            sb[3] = sb[4]; sb[4] = nvb
++        end
+     end
++    return nothing
+ end
+ 
+-@kernel function update!(U, V, DU, DV, dt, nx, ny, nz)
+-    x, y, z = @index(Global, NTuple)
+-    if (1 < x < nx) && (1 < y < ny) && (1 < z < nz)
+-        @inbounds U[x, y, z] += DU[x, y, z] * dt
+-        @inbounds V[x, y, z] += DV[x, y, z] * dt
++@kernel function step2!(Un, Vn, @Const(U), @Const(V), cbu, cbv, cau, cav, dtF, dt,
++                        nx::Int32, ny::Int32, nz::Int32, zchunk::Int32)
++    wa = @private eltype(Un) (10,)
++    wb = @private eltype(Un) (10,)
++    sa = @private eltype(Un) (4,)
++    sb = @private eltype(Un) (4,)
++    ridx = @private Int64 (1,)
++    bu = @localmem eltype(Un) (FX, FY, 2)
++    bv = @localmem eltype(Un) (FX, FY, 2)
++    tx, ty, _ = @index(Local, NTuple)
++    bx, by, bc = @index(Group, NTuple)
++    init_window!(wa, wb, ridx, U, V, tx, ty, bx, by, bc, nx, ny, nz, zchunk)
++    # Uniform trip count; planes past the end of a (short) chunk are skipped
++    # inside `substep!` while every work-item still reaches each barrier.
++    for it in Int32(0):(cld(zchunk + Int32(2), Int32(5)) - Int32(1))
++        substep!(Un, Vn, U, V, bu, bv, wa, wb, sa, sb, ridx, tx, ty, bx, by, bc,
++                 cbu, cbv, cau, cav, dtF, dt, nx, ny, nz, zchunk, Int32(5) * it, 1, 2, 3, 4, 5)
++        @synchronize
++        substep!(Un, Vn, U, V, bu, bv, wa, wb, sa, sb, ridx, tx, ty, bx, by, bc,
++                 cbu, cbv, cau, cav, dtF, dt, nx, ny, nz, zchunk, Int32(5) * it + Int32(1), 2, 3, 4, 5, 1)
++        @synchronize
++        substep!(Un, Vn, U, V, bu, bv, wa, wb, sa, sb, ridx, tx, ty, bx, by, bc,
++                 cbu, cbv, cau, cav, dtF, dt, nx, ny, nz, zchunk, Int32(5) * it + Int32(2), 3, 4, 5, 1, 2)
++        @synchronize
++        substep!(Un, Vn, U, V, bu, bv, wa, wb, sa, sb, ridx, tx, ty, bx, by, bc,
++                 cbu, cbv, cau, cav, dtF, dt, nx, ny, nz, zchunk, Int32(5) * it + Int32(3), 4, 5, 1, 2, 3)
++        @synchronize
++        substep!(Un, Vn, U, V, bu, bv, wa, wb, sa, sb, ridx, tx, ty, bx, by, bc,
++                 cbu, cbv, cau, cav, dtF, dt, nx, ny, nz, zchunk, Int32(5) * it + Int32(4), 5, 1, 2, 3, 4)
++        @synchronize
+     end
+ end
+ 
+-struct CandidateState{B,A}
++# Pick the z chunk for the two-step kernel: minimise
++# (waves of concurrent workgroups) x (substeps per workgroup). Each chunk
++# marches zchunk + 2 planes, rounded up to the unroll of 5.
++function zchunking2(nx, ny, nz)
++    interior = nz - 2
++    groups_xy = cld(nx - 2, OX) * cld(ny - 2, OY)
++    best_cost, best_zc = typemax(Int), interior
++    for zc in min(interior, MAX_ZCHUNK2):-1:1
++        nch = cld(interior, zc)
++        cost = cld(groups_xy * nch, CONCURRENT_GROUPS) * (5 * cld(zc + 2, 5))
++        if cost < best_cost
++            best_cost, best_zc = cost, zc
++        end
++    end
++    return best_zc, cld(interior, best_zc)
++end
++
++# ---------------------------------------------------------------------------
++# One-step kernel (odd remainder)
++# ---------------------------------------------------------------------------
++
++const WORKGROUP1 = (32, 8, 1)
++const TARGET_ITEMS = 1 << 20
++const MIN_ZCHUNK = 4
++
++@kernel function step!(Un, Vn, @Const(U), @Const(V), cbu, cbv, cau, cav, dtF, dt, nx, ny, nz, zchunk)
++    i, j, c = @index(Global, NTuple)
++    z0 = 2 + (c - 1) * zchunk
++    z1 = min(z0 + zchunk - 1, nz - 1)
++    if (1 < i < nx) && (1 < j < ny) && (z0 <= z1)
++        nxy = nx * ny
++        idx = i + nx * (j - 1) + nxy * (z0 - 1)
++        @inbounds begin
++            um = U[idx - nxy]
++            vm = V[idx - nxy]
++            uc = U[idx]
++            vc = V[idx]
++            up = U[idx + nxy]
++            vp = V[idx + nxy]
++            for z in z0:z1
++                nidx = ifelse(z + 2 <= nz, idx + 2 * nxy, idx + nxy)
++                upp = U[nidx]
++                vpp = V[nidx]
++                sU = nbsum(U[idx - 1], U[idx + 1], U[idx - nx], U[idx + nx], um, up)
++                sV = nbsum(V[idx - 1], V[idx + 1], V[idx - nx], V[idx + nx], vm, vp)
++                ou, ov = gs_update(uc, vc, sU, sV, cbu, cbv, cau, cav, dtF, dt)
++                Un[idx] = ou
++                Vn[idx] = ov
++                um, uc, up = uc, up, upp
++                vm, vc, vp = vc, vp, vpp
++                idx += nxy
++            end
++        end
++    end
++end
++
++function zchunking1(nx, ny, nz)
++    interior = nz - 2
++    target_chunks = cld(TARGET_ITEMS, nx * ny)
++    zchunk = clamp(cld(interior, target_chunks), min(MIN_ZCHUNK, interior), interior)
++    return zchunk, cld(interior, zchunk)
++end
++
++# ---------------------------------------------------------------------------
++# State and driver
++# ---------------------------------------------------------------------------
++
++mutable struct CandidateState{B,A}
+     backend::B
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    Un::A
++    Vn::A
+ end
+ 
+ function prepare_candidate(U::AbstractArray{<:AbstractFloat,3}, V::AbstractArray{<:AbstractFloat,3}; backend=select_backend())
+     U_gpu = to_device(backend, U)
+     V_gpu = to_device(backend, V)
+-    DU = KernelAbstractions.allocate(backend, eltype(U), size(U)...)
+-    DV = KernelAbstractions.allocate(backend, eltype(U), size(U)...)
+-    return CandidateState(backend, U_gpu, V_gpu, DU, DV)
++    # Second buffer pair carries the same frozen ghost faces.
++    Un = KernelAbstractions.allocate(backend, eltype(U_gpu), size(U_gpu)...)
++    Vn = KernelAbstractions.allocate(backend, eltype(V_gpu), size(V_gpu)...)
++    copyto!(Un, U_gpu)
++    copyto!(Vn, V_gpu)
++    KernelAbstractions.synchronize(backend)
++    return CandidateState(backend, U_gpu, V_gpu, Un, Vn)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny, nz = size(state.U)
+-    calculate_kernel! = calculate!(state.backend, (8, 8, 8))
+-    update_kernel! = update!(state.backend, (8, 8, 8))
+-    T = eltype(state.U)
+-    for _ in 1:steps
+-        calculate_kernel!(
+-            state.DU, state.DV, state.U, state.V, T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dx), nx, ny, nz;
+-            ndrange=(nx, ny, nz),
+-        )
+-        update_kernel!(state.U, state.V, state.DU, state.DV, T(p.dt), nx, ny, nz; ndrange=(nx, ny, nz))
++    if steps > 0 && nx > 2 && ny > 2 && nz > 2
++        T = eltype(state.U)
++        D_u, D_v, F, k, dt = T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dt)
++        Fk = F + k
++        invdx = inv(T(p.dx))
++        # Folded coefficients (see header), in the field's element type.
++        cbu = dt * (D_u * invdx)
++        cbv = dt * (D_v * invdx)
++        dtF = dt * F
++        cau = (one(T) - 6 * cbu) - dtF
++        cav = (one(T) - 6 * cbv) - dt * Fk
++        pairs, odd = divrem(steps, 2)
++        if pairs > 0
++            zc2, nch2 = zchunking2(nx, ny, nz)
++            ndrange2 = (FX * cld(nx - 2, OX), TY * cld(ny - 2, OY), nch2)
++            kernel2! = step2!(state.backend, (FX, TY, 1))
++            for _ in 1:pairs
++                kernel2!(
++                    state.Un, state.Vn, state.U, state.V, cbu, cbv, cau, cav, dtF, dt,
++                    Int32(nx), Int32(ny), Int32(nz), Int32(zc2);
++                    ndrange=ndrange2,
++                )
++                state.U, state.Un = state.Un, state.U
++                state.V, state.Vn = state.Vn, state.V
++            end
++        end
++        if odd > 0
++            zc1, nch1 = zchunking1(nx, ny, nz)
++            kernel1! = step!(state.backend, WORKGROUP1)
++            kernel1!(
++                state.Un, state.Vn, state.U, state.V, cbu, cbv, cau, cav, dtF, dt, nx, ny, nz, zc1;
++                ndrange=(nx, ny, nch1),
++            )
++            state.U, state.Un = state.Un, state.U
++            state.V, state.Vn = state.Vn, state.V
++        end
+     end
+     KernelAbstractions.synchronize(state.backend)
+     return state

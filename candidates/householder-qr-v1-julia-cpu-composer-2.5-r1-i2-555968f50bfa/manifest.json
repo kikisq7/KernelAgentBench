@@ -1,0 +1,80 @@
+{
+  "baseline_commit": "49830df0abda8d45b710479a79b71088896dd727",
+  "candidate_id": "householder-qr-v1-julia-cpu-composer-2.5-r1-i2-555968f50bfa",
+  "created_at": "2026-12-08T15:39:25.965712Z",
+  "evaluation": {
+    "atol": 1e-10,
+    "correctness_dtypes": [
+      "Float32",
+      "Float64"
+    ],
+    "correctness_shapes": [
+      [
+        1,
+        1
+      ],
+      [
+        1,
+        4
+      ],
+      [
+        4,
+        1
+      ],
+      [
+        3,
+        5
+      ],
+      [
+        5,
+        3
+      ],
+      [
+        8,
+        8
+      ],
+      [
+        17,
+        13
+      ]
+    ],
+    "correctness_steps": [
+      1
+    ],
+    "cpu_threads": 4,
+    "dtype": "Float64",
+    "float64_atol": 1e-10,
+    "float64_rtol": 1e-08,
+    "max_regression_fraction": 0.03,
+    "min_relative_improvement": 0.05,
+    "performance_shapes": [
+      [
+        256,
+        256
+      ],
+      [
+        512,
+        512
+      ],
+      [
+        1024,
+        1024
+      ]
+    ],
+    "repetitions": 3,
+    "rtol": 1e-08,
+    "steps": 1,
+    "warmups": 1
+  },
+  "iteration": 2,
+  "kernel_family": "householder_qr",
+  "language": "julia-cpu",
+  "parent_candidate_id": "householder-qr-v1-julia-cpu-composer-2.5-r1-i1-c93f4155af82",
+  "patch_file": "candidate.patch",
+  "patch_sha256": "555968f50bfa7c10f873e65f2e63fa2ad7697d2fc1536ea3447ded4d5595f269",
+  "prompt_sha256": "880d472205f11bf4705f4b6d595f822ec01d8d514872d0855ae975683302381b",
+  "schema_version": "3.0",
+  "study_hash": "13a72319627834f08a8e461f281b76e4aa94ede48e67f9910240f988eabef89b",
+  "task_version": "householder-qr-v1",
+  "trial_id": "householder-qr-v1-julia-cpu-composer-2.5-r1"
+}

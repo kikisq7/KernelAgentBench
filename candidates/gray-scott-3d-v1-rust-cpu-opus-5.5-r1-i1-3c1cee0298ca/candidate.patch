@@ -1,0 +1,480 @@
+diff --git a/rust/gray_scott_3d/src/candidate.rs b/rust/gray_scott_3d/src/candidate.rs
+index a28f605..3321a38 100644
+--- a/rust/gray_scott_3d/src/candidate.rs
++++ b/rust/gray_scott_3d/src/candidate.rs
+@@ -1,102 +1,403 @@
+-use rayon::prelude::*;
++//! Optimized 3D Gray-Scott candidate.
++//!
++//! Same per-cell arithmetic as the baseline (bit-identical for dx = 1), but:
++//! * out-of-place ping-pong buffers (allocated once per `run_slice`) instead of
++//!   allocating and zeroing dU/dV every step; every new value is computed only
++//!   from the fields at the start of its step, ghosts are never written;
++//! * bounds-check-free, auto-vectorized row kernels;
++//! * temporal blocking: each tile advances `T` steps in one z-wavefront sweep,
++//!   holding intermediate time levels in small per-worker 3-plane ring buffers
++//!   (halo cells recomputed redundantly), so the big arrays stream through
++//!   DRAM once per `T` steps instead of once per step;
++//! * the whole time loop runs inside the Rayon pool (no per-step cold
++//!   injection from the calling thread).
+ 
+-use crate::{index, set_threads, Fields, Params, Scalar};
++use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+-fn laplacian<T: Scalar>(a: &[T], x: usize, y: usize, z: usize, nx: usize, ny: usize, dx: T) -> T {
+-    let two = T::from_f64(2.0);
+-    let center = a[index(x, y, z, nx, ny)];
+-    let d_ax = (a[index(x - 1, y, z, nx, ny)] - (two * center) + a[index(x + 1, y, z, nx, ny)]) / dx;
+-    let d_ay = (a[index(x, y - 1, z, nx, ny)] - (two * center) + a[index(x, y + 1, z, nx, ny)]) / dx;
+-    let d_az = (a[index(x, y, z - 1, nx, ny)] - (two * center) + a[index(x, y, z + 1, nx, ny)]) / dx;
+-    (d_ax + d_ay) + d_az
+-}
++use crate::{set_threads, Fields, Params, Scalar};
+ 
+ pub fn run(fields: &mut Fields, params: &Params, steps: usize, threads: usize) {
+     run_slice(&mut fields.u, &mut fields.v, fields.nx, fields.ny, fields.nz, params, steps, threads);
+ }
+ 
+-pub fn run_slice<T: Scalar>(
+-    u: &mut [T],
+-    v: &mut [T],
++#[derive(Clone, Copy)]
++struct Coef<T> {
++    d_u: T,
++    d_v: T,
++    feed: T,
++    fk: T,
++    dt: T,
++    inv_dx: T,
++    one: T,
++    two: T,
++}
++
++/// Update the interior of one x-row. Input rows are full-width (nx) slices:
++/// [center, y-1, y+1, z-1, z+1]. Writes out[1..nx-1].
++#[inline(always)]
++fn row<T: Scalar>(c: &Coef<T>, u: [&[T]; 5], v: [&[T]; 5], out_u: &mut [T], out_v: &mut [T]) {
++    let nx = out_u.len();
++    let n = nx - 2;
++    let uw = &u[0][0..n];
++    let uc = &u[0][1..n + 1];
++    let ue = &u[0][2..n + 2];
++    let us = &u[1][1..n + 1];
++    let un = &u[2][1..n + 1];
++    let ub = &u[3][1..n + 1];
++    let ut = &u[4][1..n + 1];
++    let vw = &v[0][0..n];
++    let vc = &v[0][1..n + 1];
++    let ve = &v[0][2..n + 2];
++    let vs = &v[1][1..n + 1];
++    let vn = &v[2][1..n + 1];
++    let vb = &v[3][1..n + 1];
++    let vt = &v[4][1..n + 1];
++    let ou = &mut out_u[1..n + 1];
++    let ov = &mut out_v[1..n + 1];
++    let Coef { d_u, d_v, feed, fk, dt, inv_dx, one, two } = *c;
++    for i in 0..n {
++        let cu = uc[i];
++        let cv = vc[i];
++        let cu2 = two * cu;
++        let cv2 = two * cv;
++        let lap_u = (((uw[i] - cu2) + ue[i]) + ((us[i] - cu2) + un[i]) + ((ub[i] - cu2) + ut[i])) * inv_dx;
++        let lap_v = (((vw[i] - cv2) + ve[i]) + ((vs[i] - cv2) + vn[i]) + ((vb[i] - cv2) + vt[i])) * inv_dx;
++        let uvv = cu * (cv * cv);
++        let du = d_u * lap_u - uvv + feed * (one - cu);
++        let dv = d_v * lap_v + uvv - fk * cv;
++        ou[i] = cu + du * dt;
++        ov[i] = cv + dv * dt;
++    }
++}
++
++struct SendPtr<T>(*mut T);
++unsafe impl<T> Send for SendPtr<T> {}
++unsafe impl<T> Sync for SendPtr<T> {}
++
++struct Geometry {
+     nx: usize,
+     ny: usize,
+     nz: usize,
+-    params: &Params,
+-    steps: usize,
+-    threads: usize,
+-) {
+-    let d_u = T::from_f64(params.d_u);
+-    let d_v = T::from_f64(params.d_v);
+-    let feed = T::from_f64(params.f);
+-    let kill = T::from_f64(params.k);
+-    let dt = T::from_f64(params.dt);
+-    let dx = T::from_f64(params.dx);
+-    for _ in 0..steps {
+-        step(u, v, nx, ny, nz, d_u, d_v, feed, kill, dt, dx, threads);
+-    }
++    by: usize,
++    bz: usize,
++    tiles_y: usize,
++    tiles_z: usize,
+ }
+ 
+-fn step<T: Scalar>(
++pub fn run_slice<T: Scalar>(
+     u: &mut [T],
+     v: &mut [T],
+     nx: usize,
+     ny: usize,
+     nz: usize,
+-    d_u: T,
+-    d_v: T,
+-    feed: T,
+-    kill: T,
+-    dt: T,
+-    dx: T,
++    params: &Params,
++    steps: usize,
+     threads: usize,
+ ) {
+     if threads > 0 {
+         set_threads(threads);
+     }
+-    let plane = nx * ny;
++    if steps == 0 || nx < 3 || ny < 3 || nz < 3 {
++        return;
++    }
++    let feed = T::from_f64(params.f);
++    let kill = T::from_f64(params.k);
++    let dx = T::from_f64(params.dx);
+     let one = T::from_f64(1.0);
+-    let mut du = vec![T::from_f64(0.0); u.len()];
+-    let mut dv = vec![T::from_f64(0.0); v.len()];
+-    {
+-        let u = u.as_ref();
+-        let v = v.as_ref();
+-        du.par_chunks_mut(plane)
+-            .zip(dv.par_chunks_mut(plane))
+-            .enumerate()
+-            .for_each(|(z, (du_slab, dv_slab))| {
+-                if z == 0 || z + 1 == nz {
+-                    return;
++    let c = Coef {
++        d_u: T::from_f64(params.d_u),
++        d_v: T::from_f64(params.d_v),
++        feed,
++        fk: feed + kill,
++        dt: T::from_f64(params.dt),
++        inv_dx: one / dx,
++        one,
++        two: T::from_f64(2.0),
++    };
++
++    let depth = block_depth();
++    let (iy, iz) = (ny - 2, nz - 2);
++    let workers = rayon::current_num_threads().max(1);
++    let by = tile_rows(nx, iy);
++    let tiles_y = iy.div_ceil(by);
++    // Enough z-tiles for load balance, but keep them deep so the redundant
++    // halo planes stay cheap.
++    let want = (tiles_per_worker() * workers).div_ceil(tiles_y).max(1);
++    let tiles_z = want.min(iz.div_ceil(2 * depth).max(1));
++    let bz = iz.div_ceil(tiles_z);
++    let tiles_z = iz.div_ceil(bz);
++    let geo = Geometry { nx, ny, nz, by, bz, tiles_y, tiles_z };
++
++    let ring_len = ring_size(&geo, depth);
++    let ntiles = geo.tiles_y * geo.tiles_z;
++
++    // Second buffer pair; ghost cells copied once and never written.
++    let mut u2 = u.to_vec();
++    let mut v2 = v.to_vec();
++    let bufs = [
++        (SendPtr(u.as_mut_ptr()), SendPtr(v.as_mut_ptr())),
++        (SendPtr(u2.as_mut_ptr()), SendPtr(v2.as_mut_ptr())),
++    ];
++    let len = u.len();
++    let mut phases = Vec::new();
++    let mut left = steps;
++    while left > 0 {
++        let t = depth.min(left);
++        phases.push(t);
++        left -= t;
++    }
++    let barrier = SpinBarrier::new(rayon::current_num_threads().max(1));
++    let claims = [AtomicUsize::new(0), AtomicUsize::new(0)];
++    rayon::broadcast(|_ctx| {
++        let mut ring = vec![one; ring_len];
++        for (p, &t) in phases.iter().enumerate() {
++            let (src, dst) = (&bufs[p % 2], &bufs[(p + 1) % 2]);
++            // SAFETY: during phase p, buffer p%2 is only read and buffer
++            // (p+1)%2 is only written, at disjoint interior rows per tile;
++            // phases are separated by the barrier.
++            let pu = unsafe { std::slice::from_raw_parts(src.0 .0 as *const T, len) };
++            let pv = unsafe { std::slice::from_raw_parts(src.1 .0 as *const T, len) };
++            let counter = &claims[p % 2];
++            loop {
++                let tile = counter.fetch_add(1, Ordering::Relaxed);
++                if tile >= ntiles {
++                    break;
+                 }
+-                for y in 1..ny - 1 {
+-                    for x in 1..nx - 1 {
+-                        let local = x + nx * y;
+-                        let lap_u = laplacian(u, x, y, z, nx, ny, dx);
+-                        let lap_v = laplacian(v, x, y, z, nx, ny, dx);
+-                        let cell_u = u[index(x, y, z, nx, ny)];
+-                        let cell_v = v[index(x, y, z, nx, ny)];
+-                        let uvv = cell_u * (cell_v * cell_v);
+-                        du_slab[local] = d_u * lap_u - uvv + feed * (one - cell_u);
+-                        dv_slab[local] = d_v * lap_v + uvv - (feed + kill) * cell_v;
+-                    }
++                let ty = tile % geo.tiles_y;
++                let tz = tile / geo.tiles_y;
++                let y0 = 1 + ty * geo.by;
++                let y1 = (y0 + geo.by).min(geo.ny - 1);
++                let z0 = 1 + tz * geo.bz;
++                let z1 = (z0 + geo.bz).min(geo.nz - 1);
++                tile_sweep(&c, &geo, t, pu, pv, &dst.0, &dst.1, &mut ring, y0, y1, z0, z1);
++            }
++            // The last thread to arrive resets the counter for phase p+1.
++            barrier.wait(|| claims[(p + 1) % 2].store(0, Ordering::Relaxed));
++        }
++    });
++    if phases.len() % 2 == 1 {
++        u.copy_from_slice(&u2);
++        v.copy_from_slice(&v2);
++    }
++}
++
++struct SpinBarrier {
++    n: usize,
++    count: AtomicUsize,
++    generation: AtomicUsize,
++}
++
++impl SpinBarrier {
++    fn new(n: usize) -> Self {
++        Self { n, count: AtomicUsize::new(0), generation: AtomicUsize::new(0) }
++    }
++
++    fn wait(&self, last: impl FnOnce()) {
++        let gen = self.generation.load(Ordering::Acquire);
++        if self.count.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
++            last();
++            self.count.store(0, Ordering::Relaxed);
++            self.generation.fetch_add(1, Ordering::Release);
++        } else {
++            let mut spins = 0u32;
++            while self.generation.load(Ordering::Acquire) == gen {
++                if spins < 20_000 {
++                    std::hint::spin_loop();
++                    spins += 1;
++                } else {
++                    std::thread::yield_now();
+                 }
+-            });
++            }
++        }
++    }
++}
++
++fn env_or(name: &str, default: usize) -> usize {
++    std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
++}
++
++fn block_depth() -> usize {
++    env_or("GS_T", 2).clamp(1, 16)
++}
++
++fn tiles_per_worker() -> usize {
++    env_or("GS_TPW", 4).max(1)
++}
++
++fn tile_rows(nx: usize, iy: usize) -> usize {
++    let _ = nx;
++    env_or("GS_BY", iy).clamp(1, iy)
++}
++
++/// Ring buffer layout per worker: for levels 0..t-1, 2 fields x 3 planes x
++/// rows(l) x nx, rows(l) = by + 2*(t-l) (+2 ghost/halo rows for level 0).
++fn ring_size(geo: &Geometry, t: usize) -> usize {
++    (0..t).map(|l| 2 * 3 * ring_rows(geo.by, t, l) * geo.nx).sum::<usize>()
++}
++
++fn ring_rows(by: usize, t: usize, l: usize) -> usize {
++    if l == 0 {
++        by + 2 * t
++    } else {
++        by + 2 * (t - l)
++    }
++}
++
++#[allow(clippy::too_many_arguments)]
++fn tile_sweep<T: Scalar>(
++    c: &Coef<T>,
++    geo: &Geometry,
++    t: usize,
++    pu: &[T],
++    pv: &[T],
++    ru: &SendPtr<T>,
++    rv: &SendPtr<T>,
++    ring: &mut [T],
++    y0: usize,
++    y1: usize,
++    z0: usize,
++    z1: usize,
++) {
++    let Geometry { nx, ny, nz, by, .. } = *geo;
++    let plane = nx * ny;
++    // Per level l (1..=t): computed y-range [ylo, yhi), z-range [zlo, zhi).
++    // Ring of level l (0..t) stores rows starting at `base[l]`.
++    let mut ylo = [0usize; 17];
++    let mut yhi = [0usize; 17];
++    let mut zlo = [0usize; 17];
++    let mut zhi = [0usize; 17];
++    let mut off = [0usize; 17];
++    let mut rows = [0usize; 17];
++    let mut base = [0usize; 17];
++    assert!(t >= 1 && t <= 16);
++    let mut acc = 0;
++    for l in 0..=t {
++        if l >= 1 {
++            let h = t - l;
++            ylo[l] = y0.saturating_sub(h).max(1);
++            yhi[l] = (y1 + h).min(ny - 1);
++            zlo[l] = z0.saturating_sub(h).max(1);
++            zhi[l] = (z1 + h).min(nz - 1);
++        }
++        if l < t {
++            off[l] = acc;
++            rows[l] = ring_rows(by, t, l);
++            acc += 2 * 3 * rows[l] * nx;
++        }
++    }
++    // Level 0 holds input rows [ylo1-1, yhi1] (ghost rows included).
++    base[0] = ylo[1] - 1;
++    for l in 1..t {
++        base[l] = ylo[l];
++    }
++    let (y0_lo, y0_hi) = (ylo[1] - 1, yhi[1] + 1); // [lo, hi)
++    assert!(y0_hi - y0_lo <= rows[0]);
++    for l in 1..t {
++        assert!(yhi[l] - ylo[l] <= rows[l]);
+     }
+-    let du = du.as_slice();
+-    let dv = dv.as_slice();
+-    u.par_chunks_mut(plane)
+-        .zip(v.par_chunks_mut(plane))
+-        .enumerate()
+-        .for_each(|(z, (u_slab, v_slab))| {
+-            if z == 0 || z + 1 == nz {
+-                return;
++    let ring_len = ring.len();
++    assert!(acc <= ring_len);
++    let ring_ptr = ring.as_mut_ptr();
++
++    // Ring row (u offset, v offset) of level lv at (y, z).
++    let ring_at = |lv: usize, y: usize, z: usize| -> (usize, usize) {
++        let r = y - base[lv];
++        let fu = off[lv] + ((z % 3) * rows[lv] + r) * nx;
++        let fv = fu + 3 * rows[lv] * nx;
++        assert!(r < rows[lv] && fv + nx <= ring_len);
++        (fu, fv)
++    };
++
++    // Copy input plane z (rows of level 0) into the level-0 ring.
++    let copy_plane = |z: usize| {
++        for y in y0_lo..y0_hi {
++            let (fu, fv) = ring_at(0, y, z);
++            let o = z * plane + y * nx;
++            // SAFETY: in-bounds ring rows of level 0, not aliased by any
++            // live reference (no row is being computed during the copy).
++            unsafe {
++                std::slice::from_raw_parts_mut(ring_ptr.add(fu), nx).copy_from_slice(&pu[o..o + nx]);
++                std::slice::from_raw_parts_mut(ring_ptr.add(fv), nx).copy_from_slice(&pv[o..o + nx]);
++            }
++        }
++    };
++
++    let fetch = |lv: usize, y: usize, z: usize| -> (*const T, *const T) {
++        if lv > 0 && (y == 0 || y == ny - 1 || z == 0 || z == nz - 1) {
++            let o = z * plane + y * nx;
++            (pu[o..o + nx].as_ptr(), pv[o..o + nx].as_ptr())
++        } else {
++            let (fu, fv) = ring_at(lv, y, z);
++            // SAFETY: in-bounds offsets of `ring`.
++            unsafe { (ring_ptr.add(fu) as *const T, ring_ptr.add(fv) as *const T) }
++        }
++    };
++
++    // Level 0 planes needed: [zlo1-1, zhi1].
++    let first = zlo[1] - 1;
++    let last = zhi[1]; // inclusive
++    copy_plane(first);
++    let mut copied = first;
++    let s_begin = zlo[1];
++    let s_end = zhi[t] - 1 + (t - 1); // inclusive
++    for s in s_begin..=s_end {
++        if copied < last && copied < s + 1 {
++            // Planes up to s+1 are needed by level 1 at plane s.
++            while copied < (s + 1).min(last) {
++                copied += 1;
++                copy_plane(copied);
+             }
+-            for y in 1..ny - 1 {
+-                for x in 1..nx - 1 {
+-                    let local = x + nx * y;
+-                    let global = z * plane + local;
+-                    u_slab[local] = u_slab[local] + du[global] * dt;
+-                    v_slab[local] = v_slab[local] + dv[global] * dt;
++        }
++        for l in 1..=t {
++            if s + 1 < l {
++                continue;
++            }
++            let z = s + 1 - l;
++            if z < zlo[l] || z >= zhi[l] {
++                continue;
++            }
++            for y in ylo[l]..yhi[l] {
++                let cp = fetch(l - 1, y, z);
++                let sp = fetch(l - 1, y - 1, z);
++                let np = fetch(l - 1, y + 1, z);
++                let bp = fetch(l - 1, y, z - 1);
++                let tp = fetch(l - 1, y, z + 1);
++                // SAFETY: all pointers above address nx valid elements of
++                // either the input field (never written in this phase) or
++                // ring level l-1; the output below is ring level l (a
++                // disjoint region) or this tile's own rows of the output
++                // field (disjoint across tiles and from the input field).
++                unsafe {
++                    let sl = |p: *const T| std::slice::from_raw_parts(p, nx);
++                    let (out_u, out_v) = if l == t {
++                        let o = z * plane + y * nx;
++                        (
++                            std::slice::from_raw_parts_mut(ru.0.add(o), nx),
++                            std::slice::from_raw_parts_mut(rv.0.add(o), nx),
++                        )
++                    } else {
++                        let (fu, fv) = ring_at(l, y, z);
++                        (
++                            std::slice::from_raw_parts_mut(ring_ptr.add(fu), nx),
++                            std::slice::from_raw_parts_mut(ring_ptr.add(fv), nx),
++                        )
++                    };
++                    if l < t {
++                        // x ghosts are constant in time: copy from the input.
++                        out_u[0] = *cp.0;
++                        out_u[nx - 1] = *cp.0.add(nx - 1);
++                        out_v[0] = *cp.1;
++                        out_v[nx - 1] = *cp.1.add(nx - 1);
++                    }
++                    row(
++                        c,
++                        [sl(cp.0), sl(sp.0), sl(np.0), sl(bp.0), sl(tp.0)],
++                        [sl(cp.1), sl(sp.1), sl(np.1), sl(bp.1), sl(tp.1)],
++                        out_u,
++                        out_v,
++                    );
+                 }
+             }
+-        });
++        }
++    }
+ }

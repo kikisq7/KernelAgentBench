@@ -1,0 +1,352 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index 7ae570d..cd686d0 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -1,53 +1,261 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized candidate: fused, temporally blocked Gray-Scott update that streams
++# along y through a time-skewed register pipeline (2.5-D blocking).
++#
++# * One kernel does the whole update. DU and DV never go through global memory.
++# * A workgroup of TXS work-items owns a strip of TXS columns (x is the
++#   contiguous dimension) and a chunk of CH output rows. Each work-item owns one
++#   column. The strip carries an HS-column halo on each side, so the OX = TXS-2HS
++#   inner columns are exact after HS fused timesteps.
++# * Each launch advances up to HS timesteps ("levels"). The workgroup walks down
++#   its chunk RS rows at a time. In every iteration, level 0 receives RS freshly
++#   loaded rows, and level s computes RS rows of step n+s that lag level s-1 by
++#   one row. Those rows only need level s-1 rows that are already available. A
++#   level's last two rows stay in registers for the next iteration. Every
++#   new value comes from the previous level's values only, so each step-(n+s)
++#   value depends only on step-(n+s-1) values.
++# * Vertical neighbours come from registers. Horizontal neighbours are exchanged
++#   through a double-buffered local-memory row block, with one @synchronize
++#   per level and iteration. Global loads and stores are fully coalesced row
++#   segments. The next iteration's input rows are prefetched one iteration ahead.
++# * Fixed ghost cells and cells outside the grid are never updated (ifelse
++#   restore), and the output pass never writes them. Neighbours past the strip
++#   edge are clamped. That only damages halo columns outside the shrinking valid
++#   region. Rows before the valid region of a level are garbage. They only feed
++#   rows that are also outside the valid region, and their computation is
++#   skipped with a branch that is uniform across the workgroup.
++# * The update is algebraically refactored (dt, D and 1/dx folded into constants,
++#   FMA-friendly). That is the same Gray-Scott step up to floating-point
++#   reassociation.
++# * Global fields ping-pong between two buffers. Both buffers start with the
++#   initial ghost ring, and the kernel never writes ghost cells.
++#
++# Only portable KernelAbstractions features are used (@localmem, @private, and
++# @synchronize outside divergent branches), so it runs on CPU(), CUDABackend()
++# and ROCBackend(). The kernel body is generated with fully unrolled level and
++# row loops, so every @private index is a compile-time constant and lives in
++# registers on GPUs.
+ 
+ using KernelAbstractions
+ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
++const TXS = 128          # work-items (= columns) per workgroup
++const HS = 8             # timesteps fused per launch == halo width (must be even)
++const RS = 4             # rows per pipeline iteration
++const OXS = TXS - 2 * HS # output columns per workgroup
++# Tuning hint for chunking only (number of SMs/CUs). It never affects results.
++const NSM_HINT = 132
++
++@assert iseven(HS) && HS >= 2
++
++# Local-memory parity buffer that level s reads from (published by level s-1).
++# Alternating between two buffers needs only one barrier per level. HS is even,
++# so the sequence also alternates across iterations.
++_buf(s) = (s % 2) + 1
++
++# Per-segment recomputation of work-item constants. On the CPU backend each
++# barrier-delimited segment is a separate loop over work-items, so plain locals
++# cannot cross a @synchronize. GPUs CSE these.
++function _prelude()
++    quote
++        X = (gx - 1) * OXS - HS + tx + 1
++        Xc = clamp(X, 1, nx)
++        xin = (1 < X) & (X < nx)
++        YA = (gy - 1) * CH + 2
++        YB = min(gy * CH + 1, ny - 1)
++        Ystart = YA - HS
++    end
+ end
+ 
+-@kernel function calculate_gs_ka!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x, y = @index(Global, NTuple)
++function _gen_body()
++    T = :(eltype(Uo))
++    body = Expr(:block)
++    push!(body.args, :(tx = @index(Local, Linear)))
++    push!(body.args, :((gx, gy) = @index(Group, NTuple)))
++    push!(body.args, :(Su = @localmem $T ($TXS, $RS, 2)))
++    push!(body.args, :(Sv = @localmem $T ($TXS, $RS, 2)))
++    push!(body.args, :(pu = @private $T ($(2HS),)))   # persistent rows, levels 0..HS-1
++    push!(body.args, :(pv = @private $T ($(2HS),)))
++    push!(body.args, :(cu = @private $T ($(RS + 2),))) # rows of the current level
++    push!(body.args, :(cv = @private $T ($(RS + 2),)))
++    push!(body.args, :(fu = @private $T ($RS,)))       # prefetched input rows
++    push!(body.args, :(fv = @private $T ($RS,)))
++
++    # Initial segment: zero the pipeline and prefetch iteration 0.
++    init = Expr(:block, _prelude())
++    for i in 1:2HS
++        push!(init.args, :(@inbounds pu[$i] = zero($T)))
++        push!(init.args, :(@inbounds pv[$i] = zero($T)))
++    end
++    for k in 1:RS+2
++        push!(init.args, :(@inbounds cu[$k] = zero($T)))
++        push!(init.args, :(@inbounds cv[$k] = zero($T)))
++    end
++    for k in 1:RS
++        push!(init.args, quote
++            Yc = clamp(Ystart + $(k - 1), 1, ny)
++            @inbounds fu[$k] = Ui[Xc, Yc]
++            @inbounds fv[$k] = Vi[Xc, Yc]
++        end)
++    end
++    push!(body.args, init)
++
++    loop = Expr(:block)
++    # Segment A: level 0 takes the prefetched rows, prefetch the next ones,
++    # publish level-0 rows for level 1.
++    segA = Expr(:block, _prelude())
++    push!(segA.args, :(@inbounds cu[1] = pu[1]), :(@inbounds cu[2] = pu[2]))
++    push!(segA.args, :(@inbounds cv[1] = pv[1]), :(@inbounds cv[2] = pv[2]))
++    for k in 1:RS
++        push!(segA.args, :(@inbounds cu[$(k + 2)] = fu[$k]))
++        push!(segA.args, :(@inbounds cv[$(k + 2)] = fv[$k]))
++    end
++    push!(segA.args, :(nbase = Ystart + (it + 1) * $RS))
++    for k in 1:RS
++        push!(segA.args, quote
++            Yc = clamp(nbase + $(k - 1), 1, ny)
++            @inbounds fu[$k] = Ui[Xc, Yc]
++            @inbounds fv[$k] = Vi[Xc, Yc]
++        end)
++    end
++    for k in 1:RS
++        push!(segA.args, :(@inbounds Su[tx, $k, $(_buf(1))] = cu[$(k + 1)]))
++        push!(segA.args, :(@inbounds Sv[tx, $k, $(_buf(1))] = cv[$(k + 1)]))
++    end
++    push!(loop.args, segA)
++    push!(loop.args, :(@synchronize()))
++
++    for s in 1:HS
++        seg = Expr(:block, _prelude())
++        b = _buf(s)
++        push!(seg.args, quote
++            base = Ystart + it * $RS
++            # Uniform across the workgroup: identity levels past nsub, garbage
++            # rows before the valid region, and rows past the chunk.
++            active = (nsub >= $s) & (it * $RS + $(RS - 1) >= $(2s)) & (base <= YB + HS)
++            txl = max(tx - 1, 1)
++            txr = min(tx + 1, $TXS)
++        end)
++        nus = [Symbol(:nu_, k) for k in 1:RS]
++        nvs = [Symbol(:nv_, k) for k in 1:RS]
++        comp = Expr(:block)
++        skip = Expr(:block)
++        for k in 1:RS
++            push!(comp.args, quote
++                j = base - $s + $(k - 1)
++                @inbounds c_u = cu[$(k + 1)]
++                @inbounds c_v = cv[$(k + 1)]
++                @inbounds s_u = (Su[txl, $k, $b] + Su[txr, $k, $b]) + (cu[$k] + cu[$(k + 2)])
++                @inbounds s_v = (Sv[txl, $k, $b] + Sv[txr, $k, $b]) + (cv[$k] + cv[$(k + 2)])
++                w2 = (c_u * c_v) * c_v
++                # u + dt*(D_u*ΔU - u*v^2 + F*(1-u))
++                # v + dt*(D_v*ΔV + u*v^2 - (F+k)*v)
++                un = muladd(au, s_u, muladd(-dt, w2, muladd(cu0, c_u, dtF)))
++                vn = muladd(av, s_v, muladd(dt, w2, cv0 * c_v))
++                interior = xin & (1 < j) & (j < ny)
++                $(nus[k]) = ifelse(interior, un, c_u)
++                $(nvs[k]) = ifelse(interior, vn, c_v)
++            end)
++            push!(skip.args, :(@inbounds $(nus[k]) = cu[$(k + 1)]))
++            push!(skip.args, :(@inbounds $(nvs[k]) = cv[$(k + 1)]))
++        end
++        push!(seg.args, Expr(:if, :active, comp, skip))
++        # Level s-1's last two rows persist into the next iteration.
++        push!(seg.args, :(@inbounds pu[$(2s - 1)] = cu[$(RS + 1)]))
++        push!(seg.args, :(@inbounds pu[$(2s)] = cu[$(RS + 2)]))
++        push!(seg.args, :(@inbounds pv[$(2s - 1)] = cv[$(RS + 1)]))
++        push!(seg.args, :(@inbounds pv[$(2s)] = cv[$(RS + 2)]))
++        if s < HS
++            push!(seg.args, :(@inbounds cu[1] = pu[$(2s + 1)]), :(@inbounds cu[2] = pu[$(2s + 2)]))
++            push!(seg.args, :(@inbounds cv[1] = pv[$(2s + 1)]), :(@inbounds cv[2] = pv[$(2s + 2)]))
++            for k in 1:RS
++                push!(seg.args, :(@inbounds cu[$(k + 2)] = $(nus[k])))
++                push!(seg.args, :(@inbounds cv[$(k + 2)] = $(nvs[k])))
++            end
++            nb = _buf(s + 1)
++            push!(seg.args, :(@inbounds Su[tx, 1, $nb] = cu[2]))
++            push!(seg.args, :(@inbounds Sv[tx, 1, $nb] = cv[2]))
++            for k in 2:RS
++                push!(seg.args, :(@inbounds Su[tx, $k, $nb] = $(nus[k - 1])))
++                push!(seg.args, :(@inbounds Sv[tx, $k, $nb] = $(nvs[k - 1])))
++            end
++            push!(loop.args, seg)
++            push!(loop.args, :(@synchronize()))
++        else
++            # Level HS: write the exact rows of this chunk.
++            push!(seg.args, :(xout = xin & ($HS < tx) & (tx <= $(TXS - HS))))
++            for k in 1:RS
++                push!(seg.args, quote
++                    j = base - $HS + $(k - 1)
++                    if xout & (YA <= j) & (j <= YB)
++                        @inbounds Uo[X, j] = $(nus[k])
++                        @inbounds Vo[X, j] = $(nvs[k])
++                    end
++                end)
++            end
++            push!(loop.args, seg)
++        end
++    end
++    push!(body.args, Expr(:for, :(it = 0:(niter - 1)), loop))
++    return body
++end
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
++@eval @kernel function gs_stream_ka!(
++    Uo, Vo, @Const(Ui), @Const(Vi), au, av, cu0, dtF, cv0, dt, nx, ny, CH, niter, nsub,
++)
++    $(_gen_body())
++end
+ 
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++# Rows of work per level for a chunk of height ch (skipped garbage rows are
++# cheap, so they count a quarter).
++function _chunk_work(ch)
++    niter = cld(ch + 2 * HS, RS)
++    w = 0.0
++    for it in 0:niter-1, s in 1:HS
++        w += (it * RS + RS - 1 >= 2s) ? RS : 0.25 * RS
+     end
++    return w / HS
+ end
+ 
+-@kernel function update_gs_ka!(U, V, DU, DV, dt, nx, ny)
+-    x, y = @index(Global, NTuple)
++# Estimated time of b equal chunks on one SM with W resident slots. A round of
++# m < L concurrent chunks cannot saturate the SM, so it costs like L chunks.
++function _sm_rounds(b, W, L)
++    t = 0
++    while b > 0
++        m = min(b, W)
++        t += max(m, L)
++        b -= m
++    end
++    return t
++end
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++# Pick the chunk height. Balance per-chunk halo work against how evenly the
++# chunks spread over the multiprocessors. Occupancy depends on the compiler's
++# register allocation, so average over 2, 3 and 4 resident workgroups per SM.
++function _choose_chunk(nyi, ngx)
++    best_ch, best_cost = nyi, Inf
++    for ngy in 1:nyi
++        ch = cld(nyi, ngy)
++        cld(nyi, ch) == ngy || continue
++        b = cld(ngx * ngy, NSM_HINT)
++        r = 0.25 * _sm_rounds(b, 2, 2) + 0.5 * _sm_rounds(b, 3, 3) + 0.25 * _sm_rounds(b, 4, 3)
++        cost = r * (_chunk_work(ch) + 2)   # +2 rows: per-chunk prologue
++        if cost < best_cost * (1 - 1e-9)
++            best_ch, best_cost = ch, cost
++        end
+     end
++    return best_ch
+ end
+ 
+-struct CandidateState{B,A}
++mutable struct CandidateState{B,A}
+     backend::B
+-    U::A
++    U::A   # current fields
+     V::A
+-    DU::A
+-    DV::A
++    U2::A  # scratch (next) fields; ghost ring identical to U/V
++    V2::A
+ end
+ 
+ function prepare_candidate(
+@@ -55,25 +263,44 @@ function prepare_candidate(
+     V::AbstractMatrix{Float64};
+     backend=select_backend(),
+ )
+-    # Transfer to the GPU
++    # Transfer to the device. Both ping-pong buffers carry the fixed ghost ring.
+     U_gpu = to_device(backend, U)
+     V_gpu = to_device(backend, V)
+-    DU = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    DV = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    return CandidateState(backend, U_gpu, V_gpu, DU, DV)
++    U2 = to_device(backend, U)
++    V2 = to_device(backend, V)
++    return CandidateState(backend, U_gpu, V_gpu, U2, V2)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    # Compile KA kernels
+-    calculate! = calculate_gs_ka!(state.backend, (16, 16))
+-    update! = update_gs_ka!(state.backend, (16, 16))
+-    for _ in 1:steps
+-        calculate!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny;
+-            ndrange=(nx, ny),
++    if nx <= 2 || ny <= 2   # no interior cells: nothing ever changes
++        KernelAbstractions.synchronize(state.backend)
++        return state
++    end
++    T = eltype(state.U)
++    dt = T(p.dt)
++    inv_dx = one(T) / T(p.dx)
++    au = dt * T(p.D_u) * inv_dx
++    av = dt * T(p.D_v) * inv_dx
++    dtF = dt * T(p.F)
++    cu0 = one(T) - dtF - 4 * au
++    cv0 = one(T) - dt * (T(p.F) + T(p.k)) - 4 * av
++    ngx = cld(nx - 2, OXS)
++    CH = _choose_chunk(ny - 2, ngx)
++    ngy = cld(ny - 2, CH)
++    niter = cld(CH + 2 * HS, RS)
++    kernel! = gs_stream_ka!(state.backend, (TXS, 1))
++    remaining = steps
++    while remaining > 0
++        nsub = min(remaining, HS)
++        kernel!(
++            state.U2, state.V2, state.U, state.V,
++            au, av, cu0, dtF, cv0, dt, nx, ny, CH, niter, nsub;
++            ndrange=(ngx * TXS, ngy),
+         )
+-        update!(state.U, state.V, state.DU, state.DV, p.dt, nx, ny; ndrange=(nx, ny))
++        state.U, state.U2 = state.U2, state.U
++        state.V, state.V2 = state.V2, state.V
++        remaining -= nsub
+     end
+     KernelAbstractions.synchronize(state.backend)
+     return state

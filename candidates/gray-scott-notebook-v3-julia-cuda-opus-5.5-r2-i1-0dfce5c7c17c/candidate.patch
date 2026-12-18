@@ -1,0 +1,255 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index ca326d5..0b1f621 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -1,75 +1,209 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized candidate: fused, temporally blocked Gray-Scott update.
++#
++# Each thread block loads an SX x SY tile of U and V (an OX x OY output region
++# plus an H-cell halo on every side) into shared memory and advances it by up to
++# H timesteps before writing the interior back to a second pair of buffers
++# (ping-pong). Every step inside the tile is a full Jacobi step: all new values
++# of step n+1 are computed from step-n values (held in registers and shared
++# memory) before any are published, separated by block barriers. Cells on the
++# global boundary are never written, so the fixed ghost ring is preserved. The
++# halo region gets "stale" by one cell per step, so only cells at distance >= H
++# from the tile edge are written out -- those are exactly the cells whose H-step
++# dependency cone lies entirely inside the tile.
++#
++# Per-cell arithmetic is the baseline's update (five-point Laplacian, reaction
++# terms, explicit Euler with dt); DU/DV are kept in registers instead of being
++# round-tripped through global memory.
+ 
+ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
++# Tile geometry. Threads are (SX, TY); each thread owns R consecutive rows.
++const H = 4               # timesteps fused per launch (= halo width)
++const SX = 64             # shared tile width  (x, contiguous)
++const SY = 32             # shared tile height (y)
++const R = 4               # rows per thread
++const TY = SY ÷ R         # threads in y
++const OX = SX - 2H        # output tile width
++const OY = SY - 2H        # output tile height
++
++# One explicit Euler step of the baseline update for a single cell.
++# xm/xp/ym/yp are the x-1, x+1, y-1, y+1 neighbours.
++@inline function gs_point(u, v, uxm, uxp, uym, uyp, vxm, vxp, vym, vyp,
++                          Du, Dv, F, Fk, idx, dt)
++    ΔU = ((uxm - 2 * u) + uxp) * idx + ((uym - 2 * u) + uyp) * idx
++    ΔV = ((vxm - 2 * v) + vxp) * idx + ((vym - 2 * v) + vyp) * idx
++    UVV = u * (v * v)
++    DU = (Du * ΔU - UVV) + F * (1 - u)
++    DV = (Dv * ΔV + UVV) - Fk * v
++    return u + DU * dt, v + DV * dt
+ end
+ 
+-function calculate_gs_cuda!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
++@inline function load_cell(A, gx, gy, xin, ny)
++    return (xin && 1 <= gy <= ny) ? (@inbounds A[gx, gy]) : 0.0
++end
+ 
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++function gs_multistep!(Uo, Vo, Ui, Vi, Du, Dv, F, Fk, idx, dt, nx, ny, nsteps)
++    tx = Int(threadIdx().x) - 1           # 0-based local x
++    ty = Int(threadIdx().y) - 1
++    l1 = ty * R                           # 0-based local y of this thread's first row
++    l2 = l1 + 1
++    l3 = l1 + 2
++    l4 = l1 + 3
++
++    gx = 2 + (Int(blockIdx().x) - 1) * OX - H + tx
++    gy1 = 2 + (Int(blockIdx().y) - 1) * OY - H + l1
++    gy2 = gy1 + 1
++    gy3 = gy1 + 2
++    gy4 = gy1 + 3
++
++    sU = CuStaticSharedArray(Float64, (SX, SY))
++    sV = CuStaticSharedArray(Float64, (SX, SY))
++
++    i = tx + 1                            # 1-based shared indices
++    j1 = l1 + 1
++    j2 = l2 + 1
++    j3 = l3 + 1
++    j4 = l4 + 1
++
++    xin = 1 <= gx <= nx
++    xint = 1 < gx < nx
++
++    # Load the tile (cells outside the grid are never read by updated cells).
++    u1 = load_cell(Ui, gx, gy1, xin, ny); v1 = load_cell(Vi, gx, gy1, xin, ny)
++    u2 = load_cell(Ui, gx, gy2, xin, ny); v2 = load_cell(Vi, gx, gy2, xin, ny)
++    u3 = load_cell(Ui, gx, gy3, xin, ny); v3 = load_cell(Vi, gx, gy3, xin, ny)
++    u4 = load_cell(Ui, gx, gy4, xin, ny); v4 = load_cell(Vi, gx, gy4, xin, ny)
++    @inbounds begin
++        sU[i, j1] = u1; sV[i, j1] = v1
++        sU[i, j2] = u2; sV[i, j2] = v2
++        sU[i, j3] = u3; sV[i, j3] = v3
++        sU[i, j4] = u4; sV[i, j4] = v4
+     end
+ 
+-    return
+-end
+-
+-function update_gs_cuda!(U, V, DU, DV, dt, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
++    # Interior (non-ghost) cells of the global grid.
++    a1 = xint && (1 < gy1 < ny)
++    a2 = xint && (1 < gy2 < ny)
++    a3 = xint && (1 < gy3 < ny)
++    a4 = xint && (1 < gy4 < ny)
++
++    sync_threads()
++
++    s = 1
++    while s <= nsteps
++        # Only cells at distance >= s from the tile edge are still exact.
++        xact = (s <= tx) && (tx <= SX - 1 - s)
++        c1 = a1 && xact && (s <= l1) && (l1 <= SY - 1 - s)
++        c2 = a2 && xact && (s <= l2) && (l2 <= SY - 1 - s)
++        c3 = a3 && xact && (s <= l3) && (l3 <= SY - 1 - s)
++        c4 = a4 && xact && (s <= l4) && (l4 <= SY - 1 - s)
++
++        nu1 = u1; nv1 = v1
++        nu2 = u2; nv2 = v2
++        nu3 = u3; nv3 = v3
++        nu4 = u4; nv4 = v4
++        @inbounds begin
++            if c1
++                nu1, nv1 = gs_point(u1, v1,
++                    sU[i-1, j1], sU[i+1, j1], sU[i, j1-1], u2,
++                    sV[i-1, j1], sV[i+1, j1], sV[i, j1-1], v2,
++                    Du, Dv, F, Fk, idx, dt)
++            end
++            if c2
++                nu2, nv2 = gs_point(u2, v2,
++                    sU[i-1, j2], sU[i+1, j2], u1, u3,
++                    sV[i-1, j2], sV[i+1, j2], v1, v3,
++                    Du, Dv, F, Fk, idx, dt)
++            end
++            if c3
++                nu3, nv3 = gs_point(u3, v3,
++                    sU[i-1, j3], sU[i+1, j3], u2, u4,
++                    sV[i-1, j3], sV[i+1, j3], v2, v4,
++                    Du, Dv, F, Fk, idx, dt)
++            end
++            if c4
++                nu4, nv4 = gs_point(u4, v4,
++                    sU[i-1, j4], sU[i+1, j4], u3, sU[i, j4+1],
++                    sV[i-1, j4], sV[i+1, j4], v3, sV[i, j4+1],
++                    Du, Dv, F, Fk, idx, dt)
++            end
++        end
++
++        sync_threads()   # everyone has read step-s-1 values
++
++        @inbounds begin
++            if c1; sU[i, j1] = nu1; sV[i, j1] = nv1; end
++            if c2; sU[i, j2] = nu2; sV[i, j2] = nv2; end
++            if c3; sU[i, j3] = nu3; sV[i, j3] = nv3; end
++            if c4; sU[i, j4] = nu4; sV[i, j4] = nv4; end
++        end
++        u1 = nu1; v1 = nv1
++        u2 = nu2; v2 = nv2
++        u3 = nu3; v3 = nv3
++        u4 = nu4; v4 = nv4
++
++        s += 1
++        if s <= nsteps
++            sync_threads()   # step-s values published
++        end
++    end
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++    # Write back the exact interior of the tile.
++    xout = (H <= tx) && (tx < SX - H)
++    @inbounds begin
++        if xout && a1 && (H <= l1) && (l1 < SY - H)
++            Uo[gx, gy1] = u1; Vo[gx, gy1] = v1
++        end
++        if xout && a2 && (H <= l2) && (l2 < SY - H)
++            Uo[gx, gy2] = u2; Vo[gx, gy2] = v2
++        end
++        if xout && a3 && (H <= l3) && (l3 < SY - H)
++            Uo[gx, gy3] = u3; Vo[gx, gy3] = v3
++        end
++        if xout && a4 && (H <= l4) && (l4 < SY - H)
++            Uo[gx, gy4] = u4; Vo[gx, gy4] = v4
++        end
+     end
+ 
+     return
+ end
+ 
+-struct CandidateState{A}
++mutable struct CandidateState{A}
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    U2::A   # ping-pong buffers; boundary ring copied once and never written
++    V2::A
+ end
+ 
+ function prepare_candidate(U::AbstractMatrix{Float64}, V::AbstractMatrix{Float64})
+     # Transfer to the GPU
+     U_gpu = CuArray(U)
+     V_gpu = CuArray(V)
+-    return CandidateState(U_gpu, V_gpu, similar(U_gpu), similar(V_gpu))
++    return CandidateState(U_gpu, V_gpu, copy(U_gpu), copy(V_gpu))
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    for _ in 1:steps
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) calculate_gs_cuda!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny,
+-        )
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) update_gs_cuda!(
+-            state.U, state.V, state.DU, state.DV, p.dt, nx, ny,
++    Du = Float64(p.D_u)
++    Dv = Float64(p.D_v)
++    F = Float64(p.F)
++    Fk = Float64(p.F + p.k)
++    idx = 1.0 / Float64(p.dx)
++    dt = Float64(p.dt)
++    threads = (SX, TY)
++    blocks = (cld(nx - 2, OX), cld(ny - 2, OY))
++    remaining = steps
++    while remaining > 0
++        n = min(remaining, H)
++        @cuda threads=threads blocks=blocks gs_multistep!(
++            state.U2, state.V2, state.U, state.V, Du, Dv, F, Fk, idx, dt, nx, ny, n,
+         )
++        state.U, state.U2 = state.U2, state.U
++        state.V, state.V2 = state.V2, state.V
++        remaining -= n
+     end
+     return state
+ end

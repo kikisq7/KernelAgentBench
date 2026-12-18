@@ -18,7 +18,6 @@ __pycache__/
 rust/gray_scott_3d/target/
 
 .kernel-agent-bench/
-candidates/
 results/*
 !results/.gitkeep
 # Committed trial records. The harness still writes the live copies under results/.

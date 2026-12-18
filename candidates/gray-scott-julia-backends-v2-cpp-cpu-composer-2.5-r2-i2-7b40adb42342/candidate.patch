@@ -1,0 +1,151 @@
+diff --git a/cpp/gray_scott/cpu/candidate.hpp b/cpp/gray_scott/cpu/candidate.hpp
+index 3cc6742..4670351 100644
+--- a/cpp/gray_scott/cpu/candidate.hpp
++++ b/cpp/gray_scott/cpu/candidate.hpp
+@@ -2,40 +2,123 @@
+ 
+ #include "types.hpp"
+ 
+-// Editable C++ CPU candidate. Starts identical to baseline.hpp.
+-// Keep the Gray-Scott update, five-point stencil, fixed boundaries, and one
+-// step of Jacobi semantics. Timing is host CPU only.
++#include <cstring>
++
++// Editable C++ CPU candidate. Jacobi semantics preserved: interior fully updated,
++// fixed boundaries copied from the current field instead of whole-grid assignment.
+ 
+ namespace gray_scott_cpu_candidate {
+ 
++template <typename T>
++inline void copy_fixed_boundaries_uv(
++    const T* u_src,
++    T* u_dst,
++    const T* v_src,
++    T* v_dst,
++    int height,
++    int width
++) {
++    const std::size_t w = static_cast<std::size_t>(width);
++    const std::size_t row_bytes = w * sizeof(T);
++    std::memcpy(u_dst, u_src, row_bytes);
++    std::memcpy(v_dst, v_src, row_bytes);
++    const std::size_t last_row = (static_cast<std::size_t>(height) - 1) * w;
++    std::memcpy(u_dst + last_row, u_src + last_row, row_bytes);
++    std::memcpy(v_dst + last_row, v_src + last_row, row_bytes);
++    for (int y = 1; y < height - 1; ++y) {
++        const std::size_t row = static_cast<std::size_t>(y) * w;
++        u_dst[row] = u_src[row];
++        u_dst[row + w - 1] = u_src[row + w - 1];
++        v_dst[row] = v_src[row];
++        v_dst[row + w - 1] = v_src[row + w - 1];
++    }
++}
++
++template <typename T>
++inline void update_interior_row(
++    const T* u_above,
++    const T* u_row,
++    const T* u_below,
++    const T* v_above,
++    const T* v_row,
++    const T* v_below,
++    T* u_out,
++    T* v_out,
++    int width,
++    T dt_du,
++    T dt_dv,
++    T neg_dt,
++    T dt_feed,
++    T neg_dt_fk
++) {
++    const int x_end = width - 1;
++    for (int x = 1; x < x_end; ++x) {
++#if defined(__GNUC__) || defined(__clang__)
++        if ((x & 31) == 0) {
++            __builtin_prefetch(u_row + x + 64, 0, 0);
++            __builtin_prefetch(v_row + x + 64, 0, 0);
++        }
++#endif
++        const T u_center = u_row[x];
++        const T v_center = v_row[x];
++        const T lap_u = u_above[x] + u_below[x] + u_row[x - 1] + u_row[x + 1] -
++            (T(4) * u_center);
++        const T lap_v = v_above[x] + v_below[x] + v_row[x - 1] + v_row[x + 1] -
++            (T(4) * v_center);
++        const T reaction = u_center * v_center * v_center;
++        u_out[x] = u_center + dt_du * lap_u - neg_dt * reaction +
++            dt_feed * (T(1) - u_center);
++        v_out[x] = v_center + dt_dv * lap_v + neg_dt * reaction +
++            neg_dt_fk * v_center;
++    }
++}
++
+ template <typename T>
+ inline void run(CpuGrayScottState<T>& state, CpuGrayScottParams<T> params, int steps) {
+     const int height = state.height;
+     const int width = state.width;
++    const std::size_t stride = static_cast<std::size_t>(width);
++
++    const T dt_du = params.dt * params.diffusion_u;
++    const T dt_dv = params.dt * params.diffusion_v;
++    const T neg_dt = params.dt;
++    const T dt_feed = params.dt * params.feed;
++    const T neg_dt_fk = -params.dt * (params.feed + params.kill);
++
+     for (int step = 0; step < steps; ++step) {
+-        state.u_next = state.u;
+-        state.v_next = state.v;
++        const T* u = state.u.data();
++        const T* v = state.v.data();
++        T* u_next = state.u_next.data();
++        T* v_next = state.v_next.data();
++
++        copy_fixed_boundaries_uv(u, u_next, v, v_next, height, width);
++
+         cpu_parallel_rows(1, height - 1, [&](int y_begin, int y_end) {
+             for (int y = y_begin; y < y_end; ++y) {
+-                for (int x = 1; x < width - 1; ++x) {
+-                    const std::size_t index = static_cast<std::size_t>(y * width + x);
+-                    const T u_center = state.u[index];
+-                    const T v_center = state.v[index];
+-                    const T lap_u = state.u[index - static_cast<std::size_t>(width)] +
+-                        state.u[index + static_cast<std::size_t>(width)] +
+-                        state.u[index - 1] + state.u[index + 1] - T(4) * u_center;
+-                    const T lap_v = state.v[index - static_cast<std::size_t>(width)] +
+-                        state.v[index + static_cast<std::size_t>(width)] +
+-                        state.v[index - 1] + state.v[index + 1] - T(4) * v_center;
+-                    const T reaction = u_center * v_center * v_center;
+-                    state.u_next[index] = u_center + params.dt * (
+-                        params.diffusion_u * lap_u - reaction + params.feed * (T(1) - u_center)
+-                    );
+-                    state.v_next[index] = v_center + params.dt * (
+-                        params.diffusion_v * lap_v + reaction -
+-                        (params.feed + params.kill) * v_center
+-                    );
++#if defined(__GNUC__) || defined(__clang__)
++                if (y + 1 < y_end) {
++                    const std::size_t ahead = static_cast<std::size_t>(y + 1) * stride;
++                    __builtin_prefetch(u + ahead, 0, 3);
++                    __builtin_prefetch(v + ahead, 0, 3);
+                 }
++#endif
++                const std::size_t row = static_cast<std::size_t>(y) * stride;
++                update_interior_row(
++                    u + row - stride,
++                    u + row,
++                    u + row + stride,
++                    v + row - stride,
++                    v + row,
++                    v + row + stride,
++                    u_next + row,
++                    v_next + row,
++                    width,
++                    dt_du,
++                    dt_dv,
++                    neg_dt,
++                    dt_feed,
++                    neg_dt_fk
++                );
+             }
+         });
+         state.u.swap(state.u_next);

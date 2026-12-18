@@ -1,0 +1,211 @@
+diff --git a/cpp/gray_scott/candidate_kernel.cl b/cpp/gray_scott/candidate_kernel.cl
+index a896593..aa3ddbc 100644
+--- a/cpp/gray_scott/candidate_kernel.cl
++++ b/cpp/gray_scott/candidate_kernel.cl
+@@ -1,9 +1,52 @@
+ // Agents may edit this OpenCL kernel. Host entry points live in candidate.hpp.
++// Tile geometry must match candidate launch local size (32 x 8).
++#define GS_TILE_W 32
++#define GS_TILE_H 8
++#define GS_STRIDE (GS_TILE_W + 2)
++#define GS_TILE_ELEMS ((GS_TILE_H + 2) * GS_STRIDE)
++#define GS_LOCAL_SIZE (GS_TILE_W * GS_TILE_H)
++
++inline void gs_load_tile(
++    __local float* tile_u,
++    __local float* tile_v,
++    __global const float* restrict u,
++    __global const float* restrict v,
++    const int gx,
++    const int gy,
++    const int lx,
++    const int ly,
++    const int height,
++    const int width
++) {
++    const int tile_w = GS_STRIDE;
++    const int base_x = gx * GS_TILE_W - 1;
++    const int base_y = gy * GS_TILE_H - 1;
++    const int lid = ly * GS_TILE_W + lx;
++
++#pragma unroll
++    for (int idx = lid; idx < GS_TILE_ELEMS; idx += GS_LOCAL_SIZE) {
++        const int ty = idx / tile_w;
++        const int tx = idx - ty * tile_w;
++        const int load_x = base_x + tx;
++        const int load_y = base_y + ty;
++        float u_val = 0.0f;
++        float v_val = 0.0f;
++        if ((uint)load_x < (uint)width && (uint)load_y < (uint)height) {
++            const int gidx = mad24(load_y, width, load_x);
++            u_val = u[gidx];
++            v_val = v[gidx];
++        }
++        tile_u[idx] = u_val;
++        tile_v[idx] = v_val;
++    }
++}
++
++__attribute__((reqd_work_group_size(GS_TILE_W, GS_TILE_H, 1)))
+ __kernel void step_kernel(
+-    __global float* u_next,
+-    __global float* v_next,
+-    __global const float* u,
+-    __global const float* v,
++    __global float* restrict u_next,
++    __global float* restrict v_next,
++    __global const float* restrict u,
++    __global const float* restrict v,
+     const int height,
+     const int width,
+     const float diffusion_u,
+@@ -12,19 +55,42 @@ __kernel void step_kernel(
+     const float kill,
+     const float dt
+ ) {
+-    const int x = (int)get_global_id(0);
+-    const int y = (int)get_global_id(1);
+-    if (y <= 0 || y >= height - 1 || x <= 0 || x >= width - 1) {
++    const int lx = (int)get_local_id(0);
++    const int ly = (int)get_local_id(1);
++    const int gx = (int)get_group_id(0);
++    const int gy = (int)get_group_id(1);
++
++    const int x = mad24(gx, GS_TILE_W, lx);
++    const int y = mad24(gy, GS_TILE_H, ly);
++
++    __local float tile_u[GS_TILE_ELEMS];
++    __local float tile_v[GS_TILE_ELEMS];
++
++    gs_load_tile(tile_u, tile_v, u, v, gx, gy, lx, ly, height, width);
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if ((uint)y <= 0u || (uint)y >= (uint)(height - 1) || (uint)x <= 0u || (uint)x >= (uint)(width - 1)) {
+         return;
+     }
+-    const int index = y * width + x;
+-    const float u_center = u[index];
+-    const float v_center = v[index];
+-    const float lap_u =
+-        u[index - width] + u[index + width] + u[index - 1] + u[index + 1] - 4.0f * u_center;
+-    const float lap_v =
+-        v[index - width] + v[index + width] + v[index - 1] + v[index + 1] - 4.0f * v_center;
++
++    const int center = mad24(ly + 1, GS_STRIDE, lx + 1);
++    const float u_center = tile_u[center];
++    const float v_center = tile_v[center];
++    const float lap_u = fma(
++        -4.0f,
++        u_center,
++        tile_u[center - GS_STRIDE] + tile_u[center + GS_STRIDE] + tile_u[center - 1] +
++            tile_u[center + 1]
++    );
++    const float lap_v = fma(
++        -4.0f,
++        v_center,
++        tile_v[center - GS_STRIDE] + tile_v[center + GS_STRIDE] + tile_v[center - 1] +
++            tile_v[center + 1]
++    );
+     const float reaction = u_center * v_center * v_center;
++
++    const int index = mad24(y, width, x);
+     u_next[index] = u_center + dt *
+         (diffusion_u * lap_u - reaction + feed * (1.0f - u_center));
+     v_next[index] = v_center + dt *
+@@ -33,11 +99,47 @@ __kernel void step_kernel(
+ 
+ #pragma OPENCL EXTENSION cl_khr_fp64 : enable
+ 
++inline void gs_load_tile_f64(
++    __local double* tile_u,
++    __local double* tile_v,
++    __global const double* restrict u,
++    __global const double* restrict v,
++    const int gx,
++    const int gy,
++    const int lx,
++    const int ly,
++    const int height,
++    const int width
++) {
++    const int tile_w = GS_STRIDE;
++    const int base_x = gx * GS_TILE_W - 1;
++    const int base_y = gy * GS_TILE_H - 1;
++    const int lid = ly * GS_TILE_W + lx;
++
++#pragma unroll
++    for (int idx = lid; idx < GS_TILE_ELEMS; idx += GS_LOCAL_SIZE) {
++        const int ty = idx / tile_w;
++        const int tx = idx - ty * tile_w;
++        const int load_x = base_x + tx;
++        const int load_y = base_y + ty;
++        double u_val = 0.0;
++        double v_val = 0.0;
++        if ((uint)load_x < (uint)width && (uint)load_y < (uint)height) {
++            const int gidx = mad24(load_y, width, load_x);
++            u_val = u[gidx];
++            v_val = v[gidx];
++        }
++        tile_u[idx] = u_val;
++        tile_v[idx] = v_val;
++    }
++}
++
++__attribute__((reqd_work_group_size(GS_TILE_W, GS_TILE_H, 1)))
+ __kernel void step_kernel_f64(
+-    __global double* u_next,
+-    __global double* v_next,
+-    __global const double* u,
+-    __global const double* v,
++    __global double* restrict u_next,
++    __global double* restrict v_next,
++    __global const double* restrict u,
++    __global const double* restrict v,
+     const int height,
+     const int width,
+     const double diffusion_u,
+@@ -46,19 +148,34 @@ __kernel void step_kernel_f64(
+     const double kill,
+     const double dt
+ ) {
+-    const int x = (int)get_global_id(0);
+-    const int y = (int)get_global_id(1);
+-    if (y <= 0 || y >= height - 1 || x <= 0 || x >= width - 1) {
++    const int lx = (int)get_local_id(0);
++    const int ly = (int)get_local_id(1);
++    const int gx = (int)get_group_id(0);
++    const int gy = (int)get_group_id(1);
++
++    const int x = mad24(gx, GS_TILE_W, lx);
++    const int y = mad24(gy, GS_TILE_H, ly);
++
++    __local double tile_u[GS_TILE_ELEMS];
++    __local double tile_v[GS_TILE_ELEMS];
++
++    gs_load_tile_f64(tile_u, tile_v, u, v, gx, gy, lx, ly, height, width);
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if ((uint)y <= 0u || (uint)y >= (uint)(height - 1) || (uint)x <= 0u || (uint)x >= (uint)(width - 1)) {
+         return;
+     }
+-    const int index = y * width + x;
+-    const double u_center = u[index];
+-    const double v_center = v[index];
+-    const double lap_u =
+-        u[index - width] + u[index + width] + u[index - 1] + u[index + 1] - 4.0 * u_center;
+-    const double lap_v =
+-        v[index - width] + v[index + width] + v[index - 1] + v[index + 1] - 4.0 * v_center;
++
++    const int center = mad24(ly + 1, GS_STRIDE, lx + 1);
++    const double u_center = tile_u[center];
++    const double v_center = tile_v[center];
++    const double lap_u = tile_u[center - GS_STRIDE] + tile_u[center + GS_STRIDE] +
++        tile_u[center - 1] + tile_u[center + 1] - 4.0 * u_center;
++    const double lap_v = tile_v[center - GS_STRIDE] + tile_v[center + GS_STRIDE] +
++        tile_v[center - 1] + tile_v[center + 1] - 4.0 * v_center;
+     const double reaction = u_center * v_center * v_center;
++
++    const int index = mad24(y, width, x);
+     u_next[index] = u_center + dt *
+         (diffusion_u * lap_u - reaction + feed * (1.0 - u_center));
+     v_next[index] = v_center + dt *

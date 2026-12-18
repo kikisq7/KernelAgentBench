@@ -1,0 +1,183 @@
+diff --git a/qr/optimized/julia/cuda/candidate.jl b/qr/optimized/julia/cuda/candidate.jl
+index 7ef1545..98e3228 100644
+--- a/qr/optimized/julia/cuda/candidate.jl
++++ b/qr/optimized/julia/cuda/candidate.jl
+@@ -1,71 +1,134 @@
+ module HouseholderQRCandidate
+ 
+-# GPU Householder QR on CUDA.jl. It is the supplied KernelAbstractions
+-# routine (qr/base/julia/ka/baseline.jl) with the `@kernel` replaced by a
+-# `@cuda` kernel and nothing else changed: one reflector per column, built with
+-# broadcasts and reductions on the device, and one `apply_householder!` launch
+-# per column with one thread per active column. Reflectors are applied from the
+-# left to the augmented matrix [A | I], so the right block finishes as Qᵀ and
+-# is transposed on the way out.
+-#
+-#   prepare_candidate  uploads [A | I]
+-#   run_candidate!     the k loop             (timed)
+-#   candidate_factors  Array(B), transpose, triu
+-
+ using CUDA
+ using LinearAlgebra
+ 
+ export candidate_factors, prepare_candidate, run_candidate!
+ 
+-function apply_householder!(B, v, k)
+-    j = k - 1 + (blockIdx().x - 1) * blockDim().x + threadIdx().x   # one thread per active column
+-    if j <= size(B, 2)
+-        d = zero(eltype(B))
+-        for i in 1:length(v)
+-            @inbounds d += v[i] * B[k+i-1, j]
++# Per column k: one block builds the reflector in vscratch[1:nk], then many
++# blocks apply it with v cached in dynamic shared memory (baseline does one
++# thread per column but only 64 threads per block and several broadcast passes
++# before each apply).
++
++@inline function block_reduce_add!(shm, off, val, tid, bs)
++    @inbounds shm[off + tid] = val
++    sync_threads()
++    offset = bs ÷ 2
++    while offset > 0
++        if tid <= offset
++            @inbounds shm[off + tid] += shm[off + tid + offset]
+         end
+-        for i in 1:length(v)
+-            @inbounds B[k+i-1, j] -= 2 * d * v[i]
++        sync_threads()
++        offset ÷= 2
++    end
++    @inbounds return shm[off + 1]
++end
++
++function build_reflector!(B::CuDeviceMatrix{T}, v::CuDeviceVector{T}, k::Int, m::Int) where {T<:AbstractFloat}
++    nk = m - k + 1
++    bs = blockDim().x
++    tid = threadIdx().x
++    shm = CUDA.CuDynamicSharedArray(T, (m + bs,))
++
++    if tid <= nk
++        @inbounds shm[tid] = B[k + tid - 1, k]
++    end
++    sync_threads()
++
++    local_sq = zero(T)
++    if tid <= nk
++        @inbounds local_sq = shm[tid] * shm[tid]
++    end
++    ss = block_reduce_add!(shm, m + 1, local_sq, tid, bs)
++
++    if tid == 1
++        s = sqrt(ss)
++        if iszero(s)
++            @inbounds v[m] = one(T)
++        else
++            @inbounds v[m] = zero(T)
++            @inbounds for i in 1:nk
++                v[i] = shm[i] / s
++            end
++            @inbounds v[1] += copysign(one(T), v[1])
++            acc = zero(T)
++            @inbounds for i in 1:nk
++                acc += v[i] * v[i]
++            end
++            s2 = sqrt(acc)
++            @inbounds for i in 1:nk
++                v[i] /= s2
++            end
+         end
+     end
+     return
+ end
+ 
+-function householder_qr_gpu!(B, m, n)
+-    for k in 1:min(m, n)
+-        v = B[k:end, k]                  # independent copy on the GPU
+-        s = norm(v)
+-        iszero(s) && continue
+-
+-        v ./= s
+-        head = @view v[1:1]              # one-element GPU view
+-        head .+= copysign.(one(s), head)
+-        v ./= norm(v)
+-
+-        threads = 64
+-        blocks = cld(size(B, 2) - k + 1, threads)
+-        @cuda threads=threads blocks=blocks apply_householder!(B, v, k)
++function apply_householder!(B::CuDeviceMatrix{T}, v::CuDeviceVector{T}, k::Int, m::Int) where {T<:AbstractFloat}
++    if @inbounds v[m] != zero(T)
++        return
+     end
++    nk = m - k + 1
++    tid = threadIdx().x
++    bs = blockDim().x
++    shv = CUDA.CuDynamicSharedArray(T, (m,))
++    if tid <= nk
++        @inbounds shv[tid] = v[tid]
++    end
++    sync_threads()
+ 
++    j = k + (blockIdx().x - 1) * bs + tid - 1
++    nB = size(B, 2)
++    if j <= nB
++        d = zero(T)
++        @inbounds for i in 1:nk
++            d += shv[i] * B[k + i - 1, j]
++        end
++        @inbounds for i in 1:nk
++            B[k + i - 1, j] -= T(2) * d * shv[i]
++        end
++    end
++    return
++end
++
++const APPLY_THREADS = 256
++
++function householder_qr_gpu!(B, m, n, vscratch)
++    nB = size(B, 2)
++    T = eltype(B)
++    build_shmem = (m + APPLY_THREADS) * sizeof(T)
++    apply_shmem = m * sizeof(T)
++    for k in 1:min(m, n)
++        @cuda threads=APPLY_THREADS blocks=1 shmem=build_shmem build_reflector!(B, vscratch, k, m)
++        ncol = nB - k + 1
++        @cuda threads=APPLY_THREADS blocks=cld(ncol, APPLY_THREADS) shmem=apply_shmem apply_householder!(
++            B,
++            vscratch,
++            k,
++            m,
++        )
++    end
+     CUDA.synchronize()
+     return B
+ end
+ 
+-struct CandidateState{T,D}
++struct CandidateState{T,D,V}
+     m::Int
+     n::Int
+     B::D
++    vscratch::V
+ end
+ 
+ function prepare_candidate(A::AbstractMatrix{T}) where {T<:AbstractFloat}
+     m, n = size(A)
+     B = CuArray(hcat(Matrix{T}(A), Matrix{T}(I, m, m)))
++    vscratch = CUDA.zeros(T, m)
+     CUDA.synchronize()
+-    return CandidateState{T,typeof(B)}(m, n, B)
++    return CandidateState{T,typeof(B),typeof(vscratch)}(m, n, B, vscratch)
+ end
+ 
+ function run_candidate!(state::CandidateState)
+-    householder_qr_gpu!(state.B, state.m, state.n)
++    householder_qr_gpu!(state.B, state.m, state.n, state.vscratch)
+     return state
+ end
+ 
+@@ -75,4 +138,4 @@ function candidate_factors(state::CandidateState)
+     return copy(result[:, n+1:end]'), triu!(result[:, 1:n])
+ end
+ 
+-end
++end
+\ No newline at end of file

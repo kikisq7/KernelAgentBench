@@ -1,0 +1,494 @@
+diff --git a/cpp/gray_scott/cpu/candidate.hpp b/cpp/gray_scott/cpu/candidate.hpp
+index 3cc6742..26535e3 100644
+--- a/cpp/gray_scott/cpu/candidate.hpp
++++ b/cpp/gray_scott/cpu/candidate.hpp
+@@ -2,42 +2,462 @@
+ 
+ #include "types.hpp"
+ 
+-// Editable C++ CPU candidate. Starts identical to baseline.hpp.
+-// Keep the Gray-Scott update, five-point stencil, fixed boundaries, and one
+-// step of Jacobi semantics. Timing is host CPU only.
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <thread>
++#include <utility>
++#include <vector>
++
++// Optimized C++17 CPU candidate. Same Gray-Scott update, five-point stencil,
++// fixed boundaries, and Jacobi step semantics as the baseline. Differences are
++// purely mechanical:
++//  1. No per-step full-field copies: the update rule never writes boundary
++//     cells and the stencil loop rewrites every interior cell, so the "next"
++//     buffers only need their fixed boundary seeded once per run call.
++//  2. Threads are spawned once per run call and kept alive across steps with a
++//     spin barrier, instead of respawning a thread team every step.
++//  3. Rows are scheduled dynamically in both paths so heterogeneous or
++//     partially loaded machines stay balanced. Cache-resident grids advance
++//     one step per pass; grids too large for cache use multi-step temporal
++//     fusion: each grabbed row chunk advances several steps independently
++//     with its halo rows recomputed in a private, cache-resident scratch
++//     window, so the shared fields move to and from memory once per fused
++//     pass instead of once per step. Every cell update performs exactly the
++//     same floating-point operations as the serial reference.
+ 
+ namespace gray_scott_cpu_candidate {
+ 
++namespace detail {
++
++#if defined(_MSC_VER)
++#define GS_CANDIDATE_RESTRICT __restrict
++#elif defined(__clang__) || defined(__GNUC__)
++#define GS_CANDIDATE_RESTRICT __restrict__
++#else
++#define GS_CANDIDATE_RESTRICT
++#endif
++
++inline void cpu_relax() {
++#if defined(__clang__) || defined(__GNUC__)
++#if defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#elif defined(__aarch64__) || defined(__arm__)
++    __asm__ volatile("yield" ::: "memory");
++#endif
++#endif
++}
++
++// Sense-reversing centralized spin barrier (std::barrier is C++20).
++class SpinBarrier {
++public:
++    explicit SpinBarrier(int parties) : parties_(parties) {}
++
++    void arrive_and_wait() {
++        const unsigned generation = generation_.load(std::memory_order_acquire);
++        if (arrived_.fetch_add(1, std::memory_order_acq_rel) == parties_ - 1) {
++            arrived_.store(0, std::memory_order_relaxed);
++            generation_.store(generation + 1, std::memory_order_release);
++            return;
++        }
++        int spins = 0;
++        while (generation_.load(std::memory_order_acquire) == generation) {
++            cpu_relax();
++            if (++spins >= 4096) {
++                std::this_thread::yield();
++                spins = 0;
++            }
++        }
++    }
++
++private:
++    alignas(64) std::atomic<int> arrived_{0};
++    alignas(64) std::atomic<unsigned> generation_{0};
++    const int parties_;
++};
++
++template <typename T>
++struct KernelConsts {
++    T dt;
++    T diffusion_u;
++    T diffusion_v;
++    T feed;
++    T feed_kill;
++};
++
++// One interior row of the Gray-Scott Jacobi update. The per-element arithmetic
++// matches the serial reference exactly.
++template <typename T>
++inline void update_row(const T* GS_CANDIDATE_RESTRICT u_up,
++                       const T* GS_CANDIDATE_RESTRICT u_here,
++                       const T* GS_CANDIDATE_RESTRICT u_down,
++                       const T* GS_CANDIDATE_RESTRICT v_up,
++                       const T* GS_CANDIDATE_RESTRICT v_here,
++                       const T* GS_CANDIDATE_RESTRICT v_down,
++                       T* GS_CANDIDATE_RESTRICT u_out,
++                       T* GS_CANDIDATE_RESTRICT v_out,
++                       int width, const KernelConsts<T> c) {
++    for (int x = 1; x < width - 1; ++x) {
++        const T u_center = u_here[x];
++        const T v_center = v_here[x];
++        const T lap_u = u_up[x] + u_down[x] + u_here[x - 1] + u_here[x + 1] -
++            T(4) * u_center;
++        const T lap_v = v_up[x] + v_down[x] + v_here[x - 1] + v_here[x + 1] -
++            T(4) * v_center;
++        const T reaction = u_center * v_center * v_center;
++        u_out[x] = u_center + c.dt * (
++            c.diffusion_u * lap_u - reaction + c.feed * (T(1) - u_center)
++        );
++        v_out[x] = v_center + c.dt * (
++            c.diffusion_v * lap_v + reaction - c.feed_kill * v_center
++        );
++    }
++}
++
++// One Jacobi step over the row range [y_begin, y_end).
++template <typename T>
++inline void step_rows(const T* u_cur, const T* v_cur, T* u_nxt, T* v_nxt,
++                      int y_begin, int y_end, int width,
++                      const KernelConsts<T> c) {
++    const std::size_t w = static_cast<std::size_t>(width);
++    for (int y = y_begin; y < y_end; ++y) {
++        const std::size_t row = static_cast<std::size_t>(y) * w;
++        update_row(u_cur + (row - w), u_cur + row, u_cur + (row + w),
++                   v_cur + (row - w), v_cur + row, v_cur + (row + w),
++                   u_nxt + row, v_nxt + row, width, c);
++    }
++}
++
++// Advances k Jacobi steps for interior rows [y_begin, y_end), writing the
++// level-k field to u_nxt/v_nxt. Intermediate levels are computed in private
++// scratch buffers over a window that shrinks by one row per side and level;
++// the halo rows are redundant recomputations of values owned by neighboring
++// bands, which is what allows the whole pass to run without synchronization.
++// Every scratch buffer row carries the time-invariant boundary columns, and
++// grid boundary rows inside the window are copied from the current field.
++template <typename T>
++inline void fused_steps(const T* u_cur, const T* v_cur, T* u_nxt, T* v_nxt,
++                        T* GS_CANDIDATE_RESTRICT u_scratch_a,
++                        T* GS_CANDIDATE_RESTRICT v_scratch_a,
++                        T* GS_CANDIDATE_RESTRICT u_scratch_b,
++                        T* GS_CANDIDATE_RESTRICT v_scratch_b,
++                        int y_begin, int y_end, int height, int width, int k,
++                        const KernelConsts<T> c) {
++    const std::size_t w = static_cast<std::size_t>(width);
++    const int base = y_begin - k + 1;  // grid row corresponding to scratch row 0
++    const int window_rows = (y_end - y_begin) + 2 * (k - 1);
++    const auto at = [w, base](T* buffer, int grid_row) {
++        return buffer + static_cast<std::size_t>(grid_row - base) * w;
++    };
++    const auto at_const = [w, base](const T* buffer, int grid_row) {
++        return buffer + static_cast<std::size_t>(grid_row - base) * w;
++    };
++
++    // Seed the time-invariant boundary columns for every scratch row.
++    for (int level_row = 0; level_row < window_rows; ++level_row) {
++        const int grid_row = base + level_row;
++        if (grid_row < 0 || grid_row >= height) {
++            continue;
++        }
++        const T* u_src = u_cur + static_cast<std::size_t>(grid_row) * w;
++        const T* v_src = v_cur + static_cast<std::size_t>(grid_row) * w;
++        T* u_a = u_scratch_a + static_cast<std::size_t>(level_row) * w;
++        T* v_a = v_scratch_a + static_cast<std::size_t>(level_row) * w;
++        u_a[0] = u_src[0];
++        u_a[w - 1] = u_src[w - 1];
++        v_a[0] = v_src[0];
++        v_a[w - 1] = v_src[w - 1];
++        if (u_scratch_b != nullptr) {
++            T* u_b = u_scratch_b + static_cast<std::size_t>(level_row) * w;
++            T* v_b = v_scratch_b + static_cast<std::size_t>(level_row) * w;
++            u_b[0] = u_src[0];
++            u_b[w - 1] = u_src[w - 1];
++            v_b[0] = v_src[0];
++            v_b[w - 1] = v_src[w - 1];
++        }
++    }
++    // Grid boundary rows inside the window are fixed; copy them fully.
++    if (base <= 0 && 0 < base + window_rows) {
++        const T* u_src = u_cur;
++        const T* v_src = v_cur;
++        T* u_a = at(u_scratch_a, 0);
++        T* v_a = at(v_scratch_a, 0);
++        std::copy_n(u_src, w, u_a);
++        std::copy_n(v_src, w, v_a);
++        if (u_scratch_b != nullptr) {
++            std::copy_n(u_src, w, at(u_scratch_b, 0));
++            std::copy_n(v_src, w, at(v_scratch_b, 0));
++        }
++    }
++    if (base + window_rows > height - 1 && height - 1 >= base) {
++        const T* u_src = u_cur + static_cast<std::size_t>(height - 1) * w;
++        const T* v_src = v_cur + static_cast<std::size_t>(height - 1) * w;
++        std::copy_n(u_src, w, at(u_scratch_a, height - 1));
++        std::copy_n(v_src, w, at(v_scratch_a, height - 1));
++        if (u_scratch_b != nullptr) {
++            std::copy_n(u_src, w, at(u_scratch_b, height - 1));
++            std::copy_n(v_src, w, at(v_scratch_b, height - 1));
++        }
++    }
++
++    const T* u_src = u_cur;
++    const T* v_src = v_cur;
++    bool source_is_grid = true;
++    for (int level = 1; level <= k; ++level) {
++        const bool last_level = level == k;
++        const int row_lo = std::max(1, y_begin - k + level);
++        const int row_hi = std::min(height - 1, y_end + k - level);
++        T* u_dst = nullptr;
++        T* v_dst = nullptr;
++        if (!last_level) {
++            const bool use_b = ((level - 1) & 1) == 1;
++            u_dst = use_b ? u_scratch_b : u_scratch_a;
++            v_dst = use_b ? v_scratch_b : v_scratch_a;
++        }
++        for (int y = row_lo; y < row_hi; ++y) {
++            const std::size_t row = static_cast<std::size_t>(y) * w;
++            const T* u_up;
++            const T* u_here;
++            const T* u_down;
++            const T* v_up;
++            const T* v_here;
++            const T* v_down;
++            if (source_is_grid) {
++                u_up = u_src + (row - w);
++                u_here = u_src + row;
++                u_down = u_src + (row + w);
++                v_up = v_src + (row - w);
++                v_here = v_src + row;
++                v_down = v_src + (row + w);
++            } else {
++                u_up = at_const(u_src, y - 1);
++                u_here = at_const(u_src, y);
++                u_down = at_const(u_src, y + 1);
++                v_up = at_const(v_src, y - 1);
++                v_here = at_const(v_src, y);
++                v_down = at_const(v_src, y + 1);
++            }
++            T* u_out = last_level ? (u_nxt + row) : at(u_dst, y);
++            T* v_out = last_level ? (v_nxt + row) : at(v_dst, y);
++            update_row(u_up, u_here, u_down, v_up, v_here, v_down,
++                       u_out, v_out, width, c);
++        }
++        if (last_level) {
++            break;
++        }
++        u_src = u_dst;
++        v_src = v_dst;
++        source_is_grid = false;
++    }
++}
++
++// Copies only the fixed boundary cells (top/bottom rows, left/right columns).
++template <typename T>
++inline void seed_boundaries(const std::vector<T>& source, std::vector<T>& target,
++                            int height, int width) {
++    const std::size_t w = static_cast<std::size_t>(width);
++    const std::size_t h = static_cast<std::size_t>(height);
++    std::copy_n(source.data(), w, target.data());
++    std::copy_n(source.data() + (h - 1) * w, w, target.data() + (h - 1) * w);
++    for (std::size_t y = 1; y + 1 < h; ++y) {
++        target[y * w] = source[y * w];
++        target[y * w + (w - 1)] = source[y * w + (w - 1)];
++    }
++}
++
++}  // namespace detail
++
+ template <typename T>
+ inline void run(CpuGrayScottState<T>& state, CpuGrayScottParams<T> params, int steps) {
++    if (steps <= 0) {
++        return;
++    }
+     const int height = state.height;
+     const int width = state.width;
+-    for (int step = 0; step < steps; ++step) {
+-        state.u_next = state.u;
+-        state.v_next = state.v;
+-        cpu_parallel_rows(1, height - 1, [&](int y_begin, int y_end) {
+-            for (int y = y_begin; y < y_end; ++y) {
+-                for (int x = 1; x < width - 1; ++x) {
+-                    const std::size_t index = static_cast<std::size_t>(y * width + x);
+-                    const T u_center = state.u[index];
+-                    const T v_center = state.v[index];
+-                    const T lap_u = state.u[index - static_cast<std::size_t>(width)] +
+-                        state.u[index + static_cast<std::size_t>(width)] +
+-                        state.u[index - 1] + state.u[index + 1] - T(4) * u_center;
+-                    const T lap_v = state.v[index - static_cast<std::size_t>(width)] +
+-                        state.v[index + static_cast<std::size_t>(width)] +
+-                        state.v[index - 1] + state.v[index + 1] - T(4) * v_center;
+-                    const T reaction = u_center * v_center * v_center;
+-                    state.u_next[index] = u_center + params.dt * (
+-                        params.diffusion_u * lap_u - reaction + params.feed * (T(1) - u_center)
+-                    );
+-                    state.v_next[index] = v_center + params.dt * (
+-                        params.diffusion_v * lap_v + reaction -
+-                        (params.feed + params.kill) * v_center
+-                    );
++    const std::size_t count =
++        static_cast<std::size_t>(height) * static_cast<std::size_t>(width);
++    if (state.u_next.size() != count) {
++        state.u_next.resize(count);
++    }
++    if (state.v_next.size() != count) {
++        state.v_next.resize(count);
++    }
++    // Boundary cells never change under the update rule; seed them once so the
++    // per-step full-field copies of the baseline are unnecessary.
++    detail::seed_boundaries(state.u, state.u_next, height, width);
++    detail::seed_boundaries(state.v, state.v_next, height, width);
++
++    const int first_row = 1;
++    const int rows = height - 2;  // interior rows are [1, height - 1)
++    const unsigned hardware = std::thread::hardware_concurrency();
++    int workers = hardware == 0 ? 1 : static_cast<int>(hardware);
++    workers = std::max(1, std::min(workers, rows));
++
++    const detail::KernelConsts<T> consts{
++        params.dt, params.diffusion_u, params.diffusion_v, params.feed,
++        params.feed + params.kill
++    };
++
++    T* const u_front = state.u.data();
++    T* const v_front = state.v.data();
++    T* const u_back = state.u_next.data();
++    T* const v_back = state.v_next.data();
++
++    // Grids whose four field arrays fit comfortably in cache are compute
++    // bound and benefit from dynamic load balancing; larger grids are memory
++    // bound and benefit from temporal fusion that halves memory traffic.
++    const std::size_t field_bytes = count * sizeof(T) * 4;
++    const bool use_fusion = field_bytes > static_cast<std::size_t>(6) * 1024 * 1024;
++    const int fuse_k = 4;
++
++    detail::SpinBarrier barrier(workers);
++    // Every pass writes its result one buffer over, so the freshest field ends
++    // in the original "next" vectors exactly when the number of passes is odd
++    // (single-step passes for the dynamic path, fused multi-step passes for
++    // the fusion path).
++    bool final_in_back;
++
++    if (use_fusion) {
++        final_in_back = (((steps + fuse_k - 1) / fuse_k) & 1) == 1;
++        // Interior rows are processed in dynamically grabbed chunks so uneven
++        // cores stay balanced; each chunk is fused independently with its halo
++        // rows recomputed in private scratch, which keeps the scratch window
++        // cache resident. Chunk indices increase monotonically across passes,
++        // so no counter resets are needed between passes.
++        // Aim for a few chunks per worker for load balance, keep chunks large
++        // enough that halo recomputation stays a small fraction of useful
++        // work, and never larger than an even static share of the rows.
++        const int balanced = std::max(1, rows / (workers * 4));
++        const int even_share = std::max(1, rows / workers);
++        const int chunk = std::max(1, std::min(std::min(64, std::max(16, balanced)),
++                                               even_share));
++        const int chunks_per_pass = (rows + chunk - 1) / chunk;
++        std::atomic<int> next_chunk{0};
++        const std::size_t scratch_rows =
++            static_cast<std::size_t>(chunk + 2 * (fuse_k - 1));
++        const std::size_t scratch_len = scratch_rows * static_cast<std::size_t>(width);
++        const auto work = [&](int /*worker*/) {
++            std::vector<T> u_scratch_a(scratch_len);
++            std::vector<T> v_scratch_a(scratch_len);
++            std::vector<T> u_scratch_b(fuse_k > 2 ? scratch_len : 0);
++            std::vector<T> v_scratch_b(fuse_k > 2 ? scratch_len : 0);
++            T* u_cur = u_front;
++            T* v_cur = v_front;
++            T* u_nxt = u_back;
++            T* v_nxt = v_back;
++            int pending = -1;
++            int step = 0;
++            int pass = 0;
++            while (step < steps) {
++                const int kp = std::min(fuse_k, steps - step);
++                const int pass_limit = (pass + 1) * chunks_per_pass;
++                for (;;) {
++                    int grabbed = pending;
++                    if (grabbed < 0) {
++                        grabbed = next_chunk.fetch_add(1, std::memory_order_relaxed);
++                    } else {
++                        pending = -1;
++                    }
++                    if (grabbed >= pass_limit) {
++                        pending = grabbed;
++                        break;
++                    }
++                    const int cy_begin = first_row +
++                        (grabbed - pass * chunks_per_pass) * chunk;
++                    const int cy_end = std::min(height - 1, cy_begin + chunk);
++                    if (kp == 1) {
++                        detail::step_rows(u_cur, v_cur, u_nxt, v_nxt,
++                                          cy_begin, cy_end, width, consts);
++                    } else {
++                        detail::fused_steps(
++                            u_cur, v_cur, u_nxt, v_nxt,
++                            u_scratch_a.data(), v_scratch_a.data(),
++                            u_scratch_b.empty() ? nullptr : u_scratch_b.data(),
++                            v_scratch_b.empty() ? nullptr : v_scratch_b.data(),
++                            cy_begin, cy_end, height, width, kp, consts);
++                    }
++                }
++                step += kp;
++                ++pass;
++                if (step < steps) {
++                    barrier.arrive_and_wait();
++                    std::swap(u_cur, u_nxt);
++                    std::swap(v_cur, v_nxt);
+                 }
+             }
+-        });
++        };
++        if (workers > 1) {
++            std::vector<std::thread> pool;
++            pool.reserve(static_cast<std::size_t>(workers - 1));
++            for (int worker = 1; worker < workers; ++worker) {
++                pool.emplace_back(work, worker);
++            }
++            work(0);
++            for (std::thread& thread : pool) {
++                thread.join();
++            }
++        } else {
++            work(0);
++        }
++    } else {
++        // Dynamic row blocks with a monotonic block counter; no resets are
++        // needed between steps because block indices keep increasing and each
++        // step owns a contiguous range of them.
++        final_in_back = (steps & 1) == 1;
++        const int block = std::max(1, rows / (workers * 8));
++        const int blocks_per_step = (rows + block - 1) / block;
++        std::atomic<int> next_block{0};
++        const auto work = [&](int /*worker*/) {
++            T* u_cur = u_front;
++            T* v_cur = v_front;
++            T* u_nxt = u_back;
++            T* v_nxt = v_back;
++            int pending = -1;
++            for (int step = 0; step < steps; ++step) {
++                const int step_limit = (step + 1) * blocks_per_step;
++                for (;;) {
++                    int grabbed = pending;
++                    if (grabbed < 0) {
++                        grabbed = next_block.fetch_add(1, std::memory_order_relaxed);
++                    } else {
++                        pending = -1;
++                    }
++                    if (grabbed >= step_limit) {
++                        pending = grabbed;
++                        break;
++                    }
++                    const int y_begin = first_row +
++                        (grabbed - step * blocks_per_step) * block;
++                    const int y_end = std::min(height - 1, y_begin + block);
++                    detail::step_rows(u_cur, v_cur, u_nxt, v_nxt,
++                                      y_begin, y_end, width, consts);
++                }
++                if (step + 1 < steps) {
++                    barrier.arrive_and_wait();
++                    std::swap(u_cur, u_nxt);
++                    std::swap(v_cur, v_nxt);
++                }
++            }
++        };
++        if (workers > 1) {
++            std::vector<std::thread> pool;
++            pool.reserve(static_cast<std::size_t>(workers - 1));
++            for (int worker = 1; worker < workers; ++worker) {
++                pool.emplace_back(work, worker);
++            }
++            work(0);
++            for (std::thread& thread : pool) {
++                thread.join();
++            }
++        } else {
++            work(0);
++        }
++    }
++
++    // Reproduce the buffer-swap bookkeeping of the baseline: state.u/state.v
++    // must hold the freshest fields.
++    if (final_in_back) {
+         state.u.swap(state.u_next);
+         state.v.swap(state.v_next);
+     }

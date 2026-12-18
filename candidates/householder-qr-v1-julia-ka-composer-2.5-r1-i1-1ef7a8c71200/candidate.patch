@@ -1,0 +1,123 @@
+diff --git a/qr/optimized/julia/ka/candidate.jl b/qr/optimized/julia/ka/candidate.jl
+index c986b0a..7317b35 100644
+--- a/qr/optimized/julia/ka/candidate.jl
++++ b/qr/optimized/julia/ka/candidate.jl
+@@ -1,39 +1,52 @@
+ module HouseholderQRCandidate
+ 
+-# Same unblocked Householder QR as the CPU baseline, on a KernelAbstractions
+-# backend. Reflectors are applied from the left to the augmented matrix
+-# [A | I], so the right block finishes as Qᵀ and is transposed on the way out.
+-#
+-# Three corrections to the submitted kernel:
+-# * `v` is an owning copy. The launch writes column k of B, which is where v
+-#   was read from.
+-# * The column norm is brought back to the host before the zero-column branch.
+-#   A device scalar is not a Julia branch condition.
+-# * The kernel takes the reflector length as an integer. `eachindex` on a
+-#   device vector is not valid in a KernelAbstractions kernel.
+-# * `@index(Global, Linear)` is its own statement. Adding the column offset in
+-#   the same expression is not rewritten by this KernelAbstractions version,
+-#   so every thread would see a missing index.
+-
+ using KernelAbstractions
+ using LinearAlgebra
+ 
+ export candidate_factors, prepare_candidate, run_candidate!
+ 
+-@kernel function apply_householder!(B, v, k, vlen)
+-    # @index must be the whole right-hand side. This KernelAbstractions version
+-    # only rewrites that form, so folding the column offset into the same
+-    # expression drops the thread index on the CPU backend.
++const WG = 256
++const VLOC = 1024
++
++@kernel function init_augmented!(B, A, m, n)
++    t = @index(Global, Linear)
++    if t <= m * n
++        i = (t - 1) % m + 1
++        j = (t - 1) ÷ m + 1
++        B[i, j] = A[i, j]
++    else
++        t2 = t - m * n
++        if t2 <= m * m
++            i = (t2 - 1) % m + 1
++            jloc = (t2 - 1) ÷ m + 1
++            j = n + jloc
++            B[i, j] = ifelse(i == jloc, one(eltype(B)), zero(eltype(B)))
++        end
++    end
++end
++
++@kernel function apply_householder!(B, v, k, vlen, ncol)
++    lid = @index(Local, Linear)
+     j0 = @index(Global, Linear)
+-    j = k - 1 + j0
+ 
+-    d = zero(eltype(B))
+-    for i in 1:vlen
+-        d += v[i] * B[k + i - 1, j]
++    vloc = @localmem eltype(B) VLOC
++    chunk = lid
++    while chunk <= vlen
++        @inbounds vloc[chunk] = v[chunk]
++        chunk += WG
+     end
+-
+-    for i in 1:vlen
+-        B[k + i - 1, j] -= 2 * d * v[i]
++    @synchronize()
++
++    if j0 <= ncol
++        d = zero(eltype(B))
++        col = k - 1 + j0
++        for ii in 1:vlen
++            @inbounds d += vloc[ii] * B[k + ii - 1, col]
++        end
++        two_d = d + d
++        for ii in 1:vlen
++            @inbounds B[k + ii - 1, col] -= two_d * vloc[ii]
++        end
+     end
+ end
+ 
+@@ -51,12 +64,18 @@ end
+ 
+ function householder_qr_gpu(A::Matrix{T}, backend) where {T<:AbstractFloat}
+     m, n = size(A)
+-    B = _to_device(backend, hcat(A, Matrix{T}(I, m, m)))
+-    apply! = apply_householder!(backend, 64)
++    A_dev = _to_device(backend, A)
++    B = KernelAbstractions.allocate(backend, T, m, m + n)
++
++    init! = init_augmented!(backend)
++    apply! = apply_householder!(backend, WG)
++
++    init!(B, A_dev, m, n; ndrange=m * (m + n))
++    KernelAbstractions.synchronize(backend)
+ 
+     for k in 1:min(m, n)
+-        # The previous launch writes B. Finish it before reading column k.
+         KernelAbstractions.synchronize(backend)
++
+         v = copy(B[k:end, k])
+         s = T(_host_scalar(norm(v)))
+         iszero(s) && continue
+@@ -66,7 +85,9 @@ function householder_qr_gpu(A::Matrix{T}, backend) where {T<:AbstractFloat}
+         head .+= copysign.(one(s), head)
+         v ./= T(_host_scalar(norm(v)))
+ 
+-        apply!(B, v, k, length(v); ndrange=size(B, 2) - k + 1)
++        ncol = size(B, 2) - k + 1
++        nlaunch = cld(ncol, WG) * WG
++        apply!(B, v, k, length(v), ncol; ndrange=nlaunch, workgroupsize=WG)
+     end
+ 
+     KernelAbstractions.synchronize(backend)
+@@ -95,4 +116,4 @@ end
+ 
+ candidate_factors(state::CandidateState) = state.Q, state.R
+ 
+-end
++end
+\ No newline at end of file

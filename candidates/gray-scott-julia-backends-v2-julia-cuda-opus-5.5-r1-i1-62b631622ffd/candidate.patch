@@ -1,0 +1,245 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index d04d218..e079b6d 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -5,7 +5,21 @@ using CUDA
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+ # This file is the only source file coding agents may edit for the CUDA.jl backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
++#
++# Optimization: register/warp temporal blocking.
++#
++# Each kernel launch advances the fields by up to `K` timesteps. A thread block
++# owns a tile of (32R) × (W·C) cells: lane `l` of warp `w` keeps an R×C patch
++# (rows l·R+1:l·R+R, columns w·C+1:w·C+C of the tile) in registers. Within a
++# timestep, vertical neighbours come from the thread's own registers or a warp
++# shuffle, horizontal neighbours from the thread's own registers or from a tiny
++# shared-memory exchange of edge columns between adjacent warps. The tile
++# carries a halo of K cells on every side, so after K exact Jacobi steps its
++# inner (32R-2K) × (W·C-2K) region holds exactly the values the step-by-step
++# solver would produce; only that region is written back. Every cell update is
++# the unchanged Gray-Scott formula on the unchanged 5-point stencil, the global
++# boundary cells stay fixed, and all cells of a timestep are still updated in
++# parallel from the previous timestep (Jacobi semantics, double buffering).
+ mutable struct CandidateState{A}
+     u::A
+     v::A
+@@ -18,30 +32,185 @@ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<
+     return CandidateState(u_gpu, v_gpu, copy(u_gpu), copy(v_gpu))
+ end
+ 
+-function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
+-    y = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    x = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-    height, width = size(u)
+-    if 1 < y < height && 1 < x < width
+-        u_center = u[y, x]
+-        v_center = v[y, x]
+-        lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                4 * u_center
+-        lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                4 * v_center
+-        reaction = u_center * v_center * v_center
+-        u_next[y, x] = u_center +
+-                       dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
+-        v_next[y, x] = v_center +
+-                       dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++const FULL_MASK = 0xffffffff
++
++# Value from the lane above / below within the warp (edge lanes get their own).
++@inline shfl_from_prev_lane(x) = shfl_up_sync(FULL_MASK, x, 1)
++@inline shfl_from_next_lane(x) = shfl_down_sync(FULL_MASK, x, 1)
++
++val_param(::Val{N}) where {N} = N
++
++# Tile configuration: (R rows per lane, C columns per lane, W warps per block,
++# K timesteps per launch / halo width). Chosen by element size only so the
++# shared-memory exchange buffer stays well below the 48 KiB static limit.
++tile_config(::Type{T}) where {T} =
++    sizeof(T) <= 4 ? (Val(4), Val(4), Val(8), Val(4)) : (Val(2), Val(4), Val(8), Val(4))
++
++# Output tile extent (rows, columns) for a configuration.
++@inline output_extent(::Val{R}, ::Val{C}, ::Val{W}, ::Val{K}) where {R,C,W,K} =
++    (32 * R - 2 * K, W * C - 2 * K)
++
++# The exact Gray-Scott update of the trusted baseline (same expression and
++# evaluation order).
++@inline function gs_update(uc, vc, u_up, u_dn, u_lf, u_rt, v_up, v_dn, v_lf, v_rt,
++                           diffusion_u, diffusion_v, feed, kill, dt)
++    lap_u = u_up + u_dn + u_lf + u_rt - 4 * uc
++    lap_v = v_up + v_dn + v_lf + v_rt - 4 * vc
++    reaction = uc * vc * vc
++    un = uc + dt * (diffusion_u * lap_u - reaction + feed * (1 - uc))
++    vn = vc + dt * (diffusion_v * lap_v + reaction - (feed + kill) * vc)
++    return un, vn
++end
++
++@inline function load_or_zero(A, y, x, height, width)
++    T = eltype(A)
++    inside = (1 <= y) & (y <= height) & (1 <= x) & (x <= width)
++    return inside ? (@inbounds A[y, x]) : zero(T)
++end
++
++# Patch loads: tuple of C columns, each a tuple of R rows.
++@inline load_patch(A, gy0, gx0, height, width, ::Val{R}, ::Val{C}) where {R,C} =
++    ntuple(@inline(c -> ntuple(@inline(r -> load_or_zero(A, gy0 + r, gx0 + c, height, width)),
++                               Val(R))), Val(C))
++
++# One timestep on a register patch. `up`/`dn` hold, per column, the value just
++# above row 1 / below row R (from neighbouring lanes); `lf`/`rt` hold, per row,
++# the value just left of column 1 / right of column C (from neighbouring warps).
++# Cells that are not interior to the global domain keep their value.
++@inline function patch_step(u, v, u_up, u_dn, v_up, v_dn, u_lf, u_rt, v_lf, v_rt,
++                            row_in, col_in, diffusion_u, diffusion_v, feed, kill, dt,
++                            ::Val{R}, ::Val{C}) where {R,C}
++    cells = ntuple(@inline(c -> ntuple(@inline(r -> begin
++        uc = u[c][r]
++        vc = v[c][r]
++        uU = r == 1 ? u_up[c] : u[c][r - 1]
++        vU = r == 1 ? v_up[c] : v[c][r - 1]
++        uD = r == R ? u_dn[c] : u[c][r + 1]
++        vD = r == R ? v_dn[c] : v[c][r + 1]
++        uL = c == 1 ? u_lf[r] : u[c - 1][r]
++        vL = c == 1 ? v_lf[r] : v[c - 1][r]
++        uR = c == C ? u_rt[r] : u[c + 1][r]
++        vR = c == C ? v_rt[r] : v[c + 1][r]
++        un, vn = gs_update(uc, vc, uU, uD, uL, uR, vU, vD, vL, vR,
++                           diffusion_u, diffusion_v, feed, kill, dt)
++        interior = row_in[r] & col_in[c]
++        (ifelse(interior, un, uc), ifelse(interior, vn, vc))
++    end), Val(R))), Val(C))
++    u_new = ntuple(@inline(c -> ntuple(@inline(r -> cells[c][r][1]), Val(R))), Val(C))
++    v_new = ntuple(@inline(c -> ntuple(@inline(r -> cells[c][r][2]), Val(R))), Val(C))
++    return u_new, v_new
++end
++
++function candidate_kernel!(u_out, v_out, u_in, v_in, diffusion_u, diffusion_v,
++                           feed, kill, dt, nsteps,
++                           vR::Val{R}, vC::Val{C}, vW::Val{W}, vK::Val{K}) where {R,C,W,K}
++    T = eltype(u_in)
++    height, width = size(u_in)
++    lane = Int(threadIdx().x) - 1
++    warp = Int(threadIdx().y) - 1
++    out_rows, out_cols = output_extent(vR, vC, vW, vK)
++
++    # Global index of the tile's first (halo) row / column.
++    tile_y = 2 + (Int(blockIdx().x) - 1) * out_rows - K
++    tile_x = 2 + (Int(blockIdx().y) - 1) * out_cols - K
++    row0 = lane * R            # tile-local (0-based) row of this lane's first row
++    col0 = warp * C            # tile-local (0-based) column of this warp's first column
++    gy0 = tile_y + row0 - 1    # global row of patch row r is gy0 + r
++    gx0 = tile_x + col0 - 1    # global column of patch column c is gx0 + c
++
++    u = load_patch(u_in, gy0, gx0, height, width, vR, vC)
++    v = load_patch(v_in, gy0, gx0, height, width, vR, vC)
++    row_in = ntuple(@inline(r -> (2 <= gy0 + r) & (gy0 + r <= height - 1)), Val(R))
++    col_in = ntuple(@inline(c -> (2 <= gx0 + c) & (gx0 + c <= width - 1)), Val(C))
++
++    # Edge-column exchange buffer: [lane, row-in-patch, warp, kind]
++    # kind 1/2: u first/last column, kind 3/4: v first/last column.
++    shared = CuStaticSharedArray(T, (32, R, W, 4))
++
++    # NOTE: the patch state is only passed through function arguments (never
++    # captured by closures in this scope) so that it stays type-stable and in
++    # registers.
++    step = 0
++    while step < nsteps
++        u, v = timestep(u, v, shared, lane, warp, row_in, col_in,
++                        diffusion_u, diffusion_v, feed, kill, dt, vR, vC, vW)
++        step += 1
+     end
++
++    store_patch!(u_out, v_out, u, v, row0, col0, gy0, gx0, height, width, vR, vC, vW, vK)
+     return
+ end
+ 
++# One exact Jacobi timestep of the register patch, including halo exchange.
++@inline function timestep(u, v, shared, lane, warp, row_in, col_in,
++                          diffusion_u, diffusion_v, feed, kill, dt,
++                          vR::Val{R}, vC::Val{C}, ::Val{W}) where {R,C,W}
++    # Publish this warp's edge columns.
++    ntuple(@inline(r -> begin
++        @inbounds shared[lane + 1, r, warp + 1, 1] = u[1][r]
++        @inbounds shared[lane + 1, r, warp + 1, 2] = u[C][r]
++        @inbounds shared[lane + 1, r, warp + 1, 3] = v[1][r]
++        @inbounds shared[lane + 1, r, warp + 1, 4] = v[C][r]
++        nothing
++    end), Val(R))
++    # Vertical halo from neighbouring lanes (edge lanes get their own value,
++    # which only affects halo cells that are discarded).
++    u_up = ntuple(@inline(c -> shfl_from_prev_lane(u[c][R])), Val(C))
++    v_up = ntuple(@inline(c -> shfl_from_prev_lane(v[c][R])), Val(C))
++    u_dn = ntuple(@inline(c -> shfl_from_next_lane(u[c][1])), Val(C))
++    v_dn = ntuple(@inline(c -> shfl_from_next_lane(v[c][1])), Val(C))
++    sync_threads()
++    # Horizontal halo from neighbouring warps (outermost warps reuse their own
++    # edge values; those cells lie in the discarded halo).
++    has_left = warp > 0
++    has_right = warp < W - 1
++    u_lf = ntuple(@inline(r -> has_left ? (@inbounds shared[lane + 1, r, warp, 2]) : u[1][r]), Val(R))
++    v_lf = ntuple(@inline(r -> has_left ? (@inbounds shared[lane + 1, r, warp, 4]) : v[1][r]), Val(R))
++    u_rt = ntuple(@inline(r -> has_right ? (@inbounds shared[lane + 1, r, warp + 2, 1]) : u[C][r]), Val(R))
++    v_rt = ntuple(@inline(r -> has_right ? (@inbounds shared[lane + 1, r, warp + 2, 3]) : v[C][r]), Val(R))
++    sync_threads()
++    return patch_step(u, v, u_up, u_dn, v_up, v_dn, u_lf, u_rt, v_lf, v_rt,
++                      row_in, col_in, diffusion_u, diffusion_v, feed, kill, dt, vR, vC)
++end
++
++# Write back the inner (non-halo) region; cells outside the domain or on the
++# fixed boundary are skipped (the output buffer already holds the boundary).
++@inline function store_patch!(u_out, v_out, u, v, row0, col0, gy0, gx0, height, width,
++                              ::Val{R}, ::Val{C}, ::Val{W}, ::Val{K}) where {R,C,W,K}
++    ntuple(@inline(c -> begin
++        tc = col0 + c - 1
++        gx = gx0 + c
++        col_ok = (K <= tc) & (tc < W * C - K) & (2 <= gx) & (gx <= width - 1)
++        ntuple(@inline(r -> begin
++            tr = row0 + r - 1
++            gy = gy0 + r
++            if col_ok & (K <= tr) & (tr < 32 * R - K) & (2 <= gy) & (gy <= height - 1)
++                @inbounds u_out[gy, gx] = u[c][r]
++                @inbounds v_out[gy, gx] = v[c][r]
++            end
++            nothing
++        end), Val(R))
++        nothing
++    end), Val(C))
++    return nothing
++end
++
++# Launch geometry: one block per output tile covering the interior 2:h-1 × 2:w-1.
++function launch_geometry(height, width, config)
++    out_rows, out_cols = output_extent(config...)
++    threads = (32, val_param(config[3]))
++    blocks = (cld(height - 2, out_rows), cld(width - 2, out_cols))
++    return threads, blocks
++end
++
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    threads = (16, 16)
+-    blocks = cld.(size(state.u), threads)
+-    for _ in 1:steps
++    T = eltype(state.u)
++    config = tile_config(T)
++    K = val_param(config[4])
++    threads, blocks = launch_geometry(size(state.u)..., config)
++    remaining = steps
++    while remaining > 0
++        nsteps = min(K, remaining)
+         @cuda threads=threads blocks=blocks candidate_kernel!(
+             state.u_next,
+             state.v_next,
+@@ -52,9 +221,12 @@ function run_candidate!(state::CandidateState, p, steps::Int)
+             p.feed,
+             p.kill,
+             p.dt,
++            nsteps,
++            config...,
+         )
+         state.u, state.u_next = state.u_next, state.u
+         state.v, state.v_next = state.v_next, state.v
++        remaining -= nsteps
+     end
+     return state
+ end

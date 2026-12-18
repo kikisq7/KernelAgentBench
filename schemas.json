@@ -755,6 +755,15 @@
             ],
             "title": "Provider",
             "type": "string"
+          },
+          "scaffold": {
+            "default": "",
+            "enum": [
+              "",
+              "kda"
+            ],
+            "title": "Scaffold",
+            "type": "string"
           }
         },
         "required": [

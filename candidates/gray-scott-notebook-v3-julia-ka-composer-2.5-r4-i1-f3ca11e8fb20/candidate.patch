@@ -1,0 +1,136 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index 7ae570d..017ac62 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -9,45 +9,48 @@ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
+-end
+-
+-@kernel function calculate_gs_ka!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x, y = @index(Global, NTuple)
+-
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
+-
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
+-    end
+-end
++const WORKGROUP = (32, 8)
+ 
+-@kernel function update_gs_ka!(U, V, DU, DV, dt, nx, ny)
++@kernel function gray_scott_step!(
++    @Const(Uin),
++    @Const(Vin),
++    Uout,
++    Vout,
++    D_u,
++    D_v,
++    F,
++    k,
++    dx,
++    dt,
++    nx,
++    ny,
++)
+     x, y = @index(Global, NTuple)
+-
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++    @inbounds if 1 < x < nx && 1 < y < ny
++        u_c = Uin[x, y]
++        v_c = Vin[x, y]
++        ΔU =
++            (Uin[x - 1, y] + Uin[x + 1, y] + Uin[x, y - 1] + Uin[x, y + 1] - 4 * u_c) /
++            dx
++        ΔV =
++            (Vin[x - 1, y] + Vin[x + 1, y] + Vin[x, y - 1] + Vin[x, y + 1] - 4 * v_c) /
++            dx
++        UVV = u_c * (v_c ^ 2)
++        Uout[x, y] = u_c + (D_u * ΔU - UVV + F * (1 - u_c)) * dt
++        Vout[x, y] = v_c + (D_v * ΔV + UVV - (F + k) * v_c) * dt
++    elseif 1 <= x <= nx && 1 <= y <= ny
++        Uout[x, y] = Uin[x, y]
++        Vout[x, y] = Vin[x, y]
+     end
+ end
+ 
+-struct CandidateState{B,A}
++struct CandidateState{B,A,K}
+     backend::B
+     U::A
+     V::A
+     DU::A
+     DV::A
++    step!::K
+ end
+ 
+ function prepare_candidate(
+@@ -55,30 +58,40 @@ function prepare_candidate(
+     V::AbstractMatrix{Float64};
+     backend=select_backend(),
+ )
+-    # Transfer to the GPU
+     U_gpu = to_device(backend, U)
+     V_gpu = to_device(backend, V)
+-    DU = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    DV = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    return CandidateState(backend, U_gpu, V_gpu, DU, DV)
++    DU = to_device(backend, U)
++    DV = to_device(backend, V)
++    step! = gray_scott_step!(backend, WORKGROUP)
++    return CandidateState(backend, U_gpu, V_gpu, DU, DV, step!)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    # Compile KA kernels
+-    calculate! = calculate_gs_ka!(state.backend, (16, 16))
+-    update! = update_gs_ka!(state.backend, (16, 16))
++    srcU, srcV = state.U, state.V
++    dstU, dstV = state.DU, state.DV
+     for _ in 1:steps
+-        calculate!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny;
++        state.step!(
++            srcU,
++            srcV,
++            dstU,
++            dstV,
++            p.D_u,
++            p.D_v,
++            p.F,
++            p.k,
++            p.dx,
++            p.dt,
++            nx,
++            ny;
+             ndrange=(nx, ny),
+         )
+-        update!(state.U, state.V, state.DU, state.DV, p.dt, nx, ny; ndrange=(nx, ny))
++        srcU, srcV, dstU, dstV = dstU, dstV, srcU, srcV
+     end
+     KernelAbstractions.synchronize(state.backend)
+-    return state
++    return CandidateState(state.backend, srcU, srcV, dstU, dstV, state.step!)
+ end
+ 
+ candidate_fields(state::CandidateState) = (state.U, state.V)
+ 
+-end
++end
+\ No newline at end of file

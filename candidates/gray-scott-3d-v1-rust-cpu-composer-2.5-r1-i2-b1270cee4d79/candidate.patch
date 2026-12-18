@@ -1,0 +1,333 @@
+diff --git a/rust/gray_scott_3d/src/candidate.rs b/rust/gray_scott_3d/src/candidate.rs
+index a28f605..21a2247 100644
+--- a/rust/gray_scott_3d/src/candidate.rs
++++ b/rust/gray_scott_3d/src/candidate.rs
+@@ -1,18 +1,18 @@
+ use rayon::prelude::*;
+ 
+-use crate::{index, set_threads, Fields, Params, Scalar};
++use crate::{set_threads, Scalar};
+ 
+-fn laplacian<T: Scalar>(a: &[T], x: usize, y: usize, z: usize, nx: usize, ny: usize, dx: T) -> T {
+-    let two = T::from_f64(2.0);
+-    let center = a[index(x, y, z, nx, ny)];
+-    let d_ax = (a[index(x - 1, y, z, nx, ny)] - (two * center) + a[index(x + 1, y, z, nx, ny)]) / dx;
+-    let d_ay = (a[index(x, y - 1, z, nx, ny)] - (two * center) + a[index(x, y + 1, z, nx, ny)]) / dx;
+-    let d_az = (a[index(x, y, z - 1, nx, ny)] - (two * center) + a[index(x, y, z + 1, nx, ny)]) / dx;
+-    (d_ax + d_ay) + d_az
+-}
+-
+-pub fn run(fields: &mut Fields, params: &Params, steps: usize, threads: usize) {
+-    run_slice(&mut fields.u, &mut fields.v, fields.nx, fields.ny, fields.nz, params, steps, threads);
++pub fn run(fields: &mut crate::Fields, params: &crate::Params, steps: usize, threads: usize) {
++    run_slice(
++        &mut fields.u,
++        &mut fields.v,
++        fields.nx,
++        fields.ny,
++        fields.nz,
++        params,
++        steps,
++        threads,
++    );
+ }
+ 
+ pub fn run_slice<T: Scalar>(
+@@ -21,24 +21,47 @@ pub fn run_slice<T: Scalar>(
+     nx: usize,
+     ny: usize,
+     nz: usize,
+-    params: &Params,
++    params: &crate::Params,
+     steps: usize,
+     threads: usize,
+ ) {
++    if threads > 0 {
++        set_threads(threads);
++    }
+     let d_u = T::from_f64(params.d_u);
+     let d_v = T::from_f64(params.d_v);
+     let feed = T::from_f64(params.f);
+     let kill = T::from_f64(params.k);
+     let dt = T::from_f64(params.dt);
+     let dx = T::from_f64(params.dx);
++    let len = u.len();
++    let mut du = vec![T::from_f64(0.0); len];
++    let mut dv = vec![T::from_f64(0.0); len];
+     for _ in 0..steps {
+-        step(u, v, nx, ny, nz, d_u, d_v, feed, kill, dt, dx, threads);
++        step(
++            u,
++            v,
++            &mut du,
++            &mut dv,
++            nx,
++            ny,
++            nz,
++            d_u,
++            d_v,
++            feed,
++            kill,
++            dt,
++            dx,
++        );
+     }
+ }
+ 
++#[inline(always)]
+ fn step<T: Scalar>(
+     u: &mut [T],
+     v: &mut [T],
++    du: &mut [T],
++    dv: &mut [T],
+     nx: usize,
+     ny: usize,
+     nz: usize,
+@@ -48,55 +71,206 @@ fn step<T: Scalar>(
+     kill: T,
+     dt: T,
+     dx: T,
+-    threads: usize,
+ ) {
+-    if threads > 0 {
+-        set_threads(threads);
+-    }
+     let plane = nx * ny;
++    let two = T::from_f64(2.0);
+     let one = T::from_f64(1.0);
+-    let mut du = vec![T::from_f64(0.0); u.len()];
+-    let mut dv = vec![T::from_f64(0.0); v.len()];
+-    {
+-        let u = u.as_ref();
+-        let v = v.as_ref();
+-        du.par_chunks_mut(plane)
+-            .zip(dv.par_chunks_mut(plane))
+-            .enumerate()
+-            .for_each(|(z, (du_slab, dv_slab))| {
+-                if z == 0 || z + 1 == nz {
+-                    return;
+-                }
+-                for y in 1..ny - 1 {
+-                    for x in 1..nx - 1 {
+-                        let local = x + nx * y;
+-                        let lap_u = laplacian(u, x, y, z, nx, ny, dx);
+-                        let lap_v = laplacian(v, x, y, z, nx, ny, dx);
+-                        let cell_u = u[index(x, y, z, nx, ny)];
+-                        let cell_v = v[index(x, y, z, nx, ny)];
+-                        let uvv = cell_u * (cell_v * cell_v);
+-                        du_slab[local] = d_u * lap_u - uvv + feed * (one - cell_u);
+-                        dv_slab[local] = d_v * lap_v + uvv - (feed + kill) * cell_v;
+-                    }
+-                }
+-            });
+-    }
+-    let du = du.as_slice();
+-    let dv = dv.as_slice();
++    let fk = feed + kill;
++    let u_ro = &*u;
++    let v_ro = &*v;
++
++    du.par_chunks_mut(plane)
++        .zip(dv.par_chunks_mut(plane))
++        .enumerate()
++        .for_each(|(z, (du_slab, dv_slab))| {
++            if z == 0 || z + 1 == nz {
++                return;
++            }
++            let z_base = z * plane;
++            let y_end = ny - 1;
++            let x_end = nx - 1;
++            for y in 1..y_end {
++                stencil_row_x(
++                    u_ro,
++                    v_ro,
++                    du_slab,
++                    dv_slab,
++                    z_base,
++                    y,
++                    nx,
++                    plane,
++                    x_end,
++                    two,
++                    one,
++                    d_u,
++                    d_v,
++                    feed,
++                    fk,
++                    dx,
++                );
++            }
++        });
++
++    let y_end = ny - 1;
++    let x_end = nx - 1;
++
+     u.par_chunks_mut(plane)
+         .zip(v.par_chunks_mut(plane))
++        .zip(du.par_chunks(plane))
++        .zip(dv.par_chunks(plane))
+         .enumerate()
+-        .for_each(|(z, (u_slab, v_slab))| {
++        .for_each(|(z, (((u_slab, v_slab), du_slab), dv_slab))| {
+             if z == 0 || z + 1 == nz {
+                 return;
+             }
+-            for y in 1..ny - 1 {
+-                for x in 1..nx - 1 {
+-                    let local = x + nx * y;
+-                    let global = z * plane + local;
+-                    u_slab[local] = u_slab[local] + du[global] * dt;
+-                    v_slab[local] = v_slab[local] + dv[global] * dt;
+-                }
++            for y in 1..y_end {
++                apply_row(u_slab, v_slab, du_slab, dv_slab, y, nx, x_end, dt);
+             }
+         });
+ }
++
++#[inline(always)]
++fn stencil_row_x<T: Scalar>(
++    u_ro: &[T],
++    v_ro: &[T],
++    du_slab: &mut [T],
++    dv_slab: &mut [T],
++    z_base: usize,
++    y: usize,
++    nx: usize,
++    plane: usize,
++    x_end: usize,
++    two: T,
++    one: T,
++    d_u: T,
++    d_v: T,
++    feed: T,
++    fk: T,
++    dx: T,
++) {
++    let row_y = y * nx;
++    let mut i = z_base + row_y + 1;
++    let mut du_i = row_y + 1;
++    unsafe {
++        let u_ptr = u_ro.as_ptr();
++        let v_ptr = v_ro.as_ptr();
++        let mut um = *u_ptr.add(i - 1);
++        let mut uc = *u_ptr.add(i);
++        let mut up = *u_ptr.add(i + 1);
++        let mut vm = *v_ptr.add(i - 1);
++        let mut vc = *v_ptr.add(i);
++        let mut vp = *v_ptr.add(i + 1);
++        let mut uym = *u_ptr.add(i - nx);
++        let mut uyp = *u_ptr.add(i + nx);
++        let mut uym_a = *u_ptr.add(i + 1 - nx);
++        let mut uyp_a = *u_ptr.add(i + 1 + nx);
++        let mut uzm = *u_ptr.add(i - plane);
++        let mut uzp = *u_ptr.add(i + plane);
++        let mut uzm_a = *u_ptr.add(i + 1 - plane);
++        let mut uzp_a = *u_ptr.add(i + 1 + plane);
++        let mut vym = *v_ptr.add(i - nx);
++        let mut vyp = *v_ptr.add(i + nx);
++        let mut vym_a = *v_ptr.add(i + 1 - nx);
++        let mut vyp_a = *v_ptr.add(i + 1 + nx);
++        let mut vzm = *v_ptr.add(i - plane);
++        let mut vzp = *v_ptr.add(i + plane);
++        let mut vzm_a = *v_ptr.add(i + 1 - plane);
++        let mut vzp_a = *v_ptr.add(i + 1 + plane);
++        let out_u = du_slab.as_mut_ptr();
++        let out_v = dv_slab.as_mut_ptr();
++        for _ in 1..x_end {
++            let d_ax_u = (um - (two * uc) + up) / dx;
++            let d_ay_u = (uym - (two * uc) + uyp) / dx;
++            let d_az_u = (uzm - (two * uc) + uzp) / dx;
++            let lap_u = (d_ax_u + d_ay_u) + d_az_u;
++
++            let d_ax_v = (vm - (two * vc) + vp) / dx;
++            let d_ay_v = (vym - (two * vc) + vyp) / dx;
++            let d_az_v = (vzm - (two * vc) + vzp) / dx;
++            let lap_v = (d_ax_v + d_ay_v) + d_az_v;
++
++            let uvv = uc * (vc * vc);
++            *out_u.add(du_i) = d_u * lap_u - uvv + feed * (one - uc);
++            *out_v.add(du_i) = d_v * lap_v + uvv - fk * vc;
++
++            i += 1;
++            du_i += 1;
++            um = uc;
++            uc = up;
++            up = *u_ptr.add(i + 1);
++            vm = vc;
++            vc = vp;
++            vp = *v_ptr.add(i + 1);
++            uym = uym_a;
++            uyp = uyp_a;
++            uzm = uzm_a;
++            uzp = uzp_a;
++            vym = vym_a;
++            vyp = vyp_a;
++            vzm = vzm_a;
++            vzp = vzp_a;
++            uym_a = *u_ptr.add(i + 1 - nx);
++            uyp_a = *u_ptr.add(i + 1 + nx);
++            uzm_a = *u_ptr.add(i + 1 - plane);
++            uzp_a = *u_ptr.add(i + 1 + plane);
++            vym_a = *v_ptr.add(i + 1 - nx);
++            vyp_a = *v_ptr.add(i + 1 + nx);
++            vzm_a = *v_ptr.add(i + 1 - plane);
++            vzp_a = *v_ptr.add(i + 1 + plane);
++        }
++    }
++}
++
++#[inline(always)]
++fn apply_row<T: Scalar>(
++    u_slab: &mut [T],
++    v_slab: &mut [T],
++    du_slab: &[T],
++    dv_slab: &[T],
++    y: usize,
++    nx: usize,
++    x_end: usize,
++    dt: T,
++) {
++    let row_y = y * nx;
++    let x_lo = row_y + 1;
++    let x_hi = row_y + x_end;
++    unsafe {
++        let u_ptr = u_slab.as_mut_ptr();
++        let v_ptr = v_slab.as_mut_ptr();
++        let du_ptr = du_slab.as_ptr();
++        let dv_ptr = dv_slab.as_ptr();
++        let mut local = x_lo;
++        while local + 8 <= x_hi {
++            *u_ptr.add(local) = *u_ptr.add(local) + *du_ptr.add(local) * dt;
++            *v_ptr.add(local) = *v_ptr.add(local) + *dv_ptr.add(local) * dt;
++            local += 1;
++            *u_ptr.add(local) = *u_ptr.add(local) + *du_ptr.add(local) * dt;
++            *v_ptr.add(local) = *v_ptr.add(local) + *dv_ptr.add(local) * dt;
++            local += 1;
++            *u_ptr.add(local) = *u_ptr.add(local) + *du_ptr.add(local) * dt;
++            *v_ptr.add(local) = *v_ptr.add(local) + *dv_ptr.add(local) * dt;
++            local += 1;
++            *u_ptr.add(local) = *u_ptr.add(local) + *du_ptr.add(local) * dt;
++            *v_ptr.add(local) = *v_ptr.add(local) + *dv_ptr.add(local) * dt;
++            local += 1;
++            *u_ptr.add(local) = *u_ptr.add(local) + *du_ptr.add(local) * dt;
++            *v_ptr.add(local) = *v_ptr.add(local) + *dv_ptr.add(local) * dt;
++            local += 1;
++            *u_ptr.add(local) = *u_ptr.add(local) + *du_ptr.add(local) * dt;
++            *v_ptr.add(local) = *v_ptr.add(local) + *dv_ptr.add(local) * dt;
++            local += 1;
++            *u_ptr.add(local) = *u_ptr.add(local) + *du_ptr.add(local) * dt;
++            *v_ptr.add(local) = *v_ptr.add(local) + *dv_ptr.add(local) * dt;
++            local += 1;
++            *u_ptr.add(local) = *u_ptr.add(local) + *du_ptr.add(local) * dt;
++            *v_ptr.add(local) = *v_ptr.add(local) + *dv_ptr.add(local) * dt;
++            local += 1;
++        }
++        while local < x_hi {
++            *u_ptr.add(local) = *u_ptr.add(local) + *du_ptr.add(local) * dt;
++            *v_ptr.add(local) = *v_ptr.add(local) + *dv_ptr.add(local) * dt;
++            local += 1;
++        }
++    }
++}
+\ No newline at end of file

@@ -1,0 +1,78 @@
+{
+  "baseline_commit": "e6c71c480758db50e90037b2011005e5f4a034d9",
+  "candidate_id": "gray-scott-3d-v1-python-triton-composer-2.5-r1-i1-65bea8c6e122",
+  "created_at": "2026-11-29T07:00:17.624078Z",
+  "evaluation": {
+    "atol": 1e-10,
+    "correctness_dtypes": [
+      "Float32",
+      "Float64"
+    ],
+    "correctness_shapes": [
+      [
+        17,
+        19,
+        23
+      ],
+      [
+        31,
+        29,
+        27
+      ],
+      [
+        32,
+        16,
+        24
+      ],
+      [
+        18,
+        20,
+        21
+      ]
+    ],
+    "correctness_steps": [
+      1,
+      5,
+      7,
+      50
+    ],
+    "cpu_threads": 0,
+    "dtype": "Float64",
+    "float64_atol": 1e-10,
+    "float64_rtol": 1e-08,
+    "max_regression_fraction": 0.03,
+    "min_relative_improvement": 0.05,
+    "performance_shapes": [
+      [
+        128,
+        128,
+        128
+      ],
+      [
+        256,
+        256,
+        256
+      ],
+      [
+        512,
+        512,
+        512
+      ]
+    ],
+    "repetitions": 3,
+    "rtol": 1e-08,
+    "steps": 200,
+    "warmups": 1
+  },
+  "iteration": 1,
+  "kernel_family": "gray_scott_3d",
+  "language": "python-triton",
+  "parent_candidate_id": null,
+  "patch_file": "candidate.patch",
+  "patch_sha256": "65bea8c6e1223b07121255304b6a292d452cc567872af0c72f7535655f48fef0",
+  "prompt_sha256": "48a96343e46c5383c32f6e51d88ef0908a3c3369365b03d3c7f71737a9f48b85",
+  "schema_version": "3.0",
+  "study_hash": "f4e156c6d011d1c2a1c2562b0d918a3d201d6780b84c018dec9a01543e5de379",
+  "task_version": "gray-scott-3d-v1",
+  "trial_id": "gray-scott-3d-v1-python-triton-composer-2.5-r1"
+}

@@ -1,0 +1,730 @@
+diff --git a/cpp/gray_scott/cpu/candidate.hpp b/cpp/gray_scott/cpu/candidate.hpp
+index 3cc6742..2aa3a17 100644
+--- a/cpp/gray_scott/cpu/candidate.hpp
++++ b/cpp/gray_scott/cpu/candidate.hpp
+@@ -2,42 +2,698 @@
+ 
+ #include "types.hpp"
+ 
+-// Editable C++ CPU candidate. Starts identical to baseline.hpp.
+-// Keep the Gray-Scott update, five-point stencil, fixed boundaries, and one
+-// step of Jacobi semantics. Timing is host CPU only.
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <thread>
++#include <type_traits>
++#include <utility>
++#include <vector>
++
++// Optimized C++17 CPU candidate. Same Gray-Scott update, five-point stencil,
++// fixed boundaries, and Jacobi step semantics as the baseline. Differences are
++// purely mechanical:
++//  1. No per-step full-field copies: the update rule never writes boundary
++//     cells and the stencil loop rewrites every interior cell, so the "next"
++//     buffers only need their fixed boundary seeded once per run call.
++//  2. Threads are spawned once per run call and kept alive across steps with a
++//     spin barrier, instead of respawning a thread team every step.
++//  3. Rows are scheduled dynamically in both paths so heterogeneous or
++//     partially loaded machines stay balanced. Cache-resident grids advance
++//     one step per pass; grids too large for cache use multi-step temporal
++//     fusion: each grabbed row chunk advances several steps independently
++//     with its halo rows recomputed in a private, cache-resident scratch
++//     window (one arena allocation per worker), so the shared fields move to
++//     and from memory once per fused pass instead of once per step.
++//  4. On x86 hosts with AVX2, float rows are updated with an explicit 8-wide
++//     SIMD kernel (runtime dispatched, scalar fallback otherwise). Every
++//     statement is a single IEEE operation whose association order matches
++//     the scalar reference, and the kernel is compiled without FMA, so
++//     results are bitwise identical to the generic path. Fused passes that
++//     stream their output to DRAM use non-temporal stores for the final
++//     level, avoiding read-for-ownership traffic; an sfence before the
++//     barrier publishes them.
++// Every cell update performs exactly the same floating-point operations as
++// the serial reference; the double-precision path always uses the generic
++// scalar kernel.
++
++#if (defined(__x86_64__) || defined(_M_X64)) && \
++    (defined(__GNUC__) || defined(__clang__))
++#define GS_VEC8 1
++#include <immintrin.h>
++#define GS_VEC8_TARGET __attribute__((target("avx2")))
++#elif defined(GS_FORCE_VEC8)
++// Test hook: builds the 8-wide kernel for the host target (used to validate
++// its lane-wise semantics on non-x86 hosts).
++#define GS_VEC8 1
++#define GS_VEC8_TARGET
++#define GS_VEC8_PORTABLE_STORES 1
++#define GS_VEC8_FORCED 1
++#else
++#define GS_VEC8 0
++#endif
+ 
+ namespace gray_scott_cpu_candidate {
+ 
++namespace detail {
++
++#if defined(_MSC_VER)
++#define GS_CANDIDATE_RESTRICT __restrict
++#elif defined(__clang__) || defined(__GNUC__)
++#define GS_CANDIDATE_RESTRICT __restrict__
++#else
++#define GS_CANDIDATE_RESTRICT
++#endif
++
++inline void cpu_relax() {
++#if defined(__clang__) || defined(__GNUC__)
++#if defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#elif defined(__aarch64__) || defined(__arm__)
++    __asm__ volatile("yield" ::: "memory");
++#endif
++#endif
++}
++
++// Sense-reversing centralized spin barrier (std::barrier is C++20).
++class SpinBarrier {
++public:
++    explicit SpinBarrier(int parties) : parties_(parties) {}
++
++    void arrive_and_wait() {
++        const unsigned generation = generation_.load(std::memory_order_acquire);
++        if (arrived_.fetch_add(1, std::memory_order_acq_rel) == parties_ - 1) {
++            arrived_.store(0, std::memory_order_relaxed);
++            generation_.store(generation + 1, std::memory_order_release);
++            return;
++        }
++        int spins = 0;
++        while (generation_.load(std::memory_order_acquire) == generation) {
++            cpu_relax();
++            if (++spins >= 4096) {
++                std::this_thread::yield();
++                spins = 0;
++            }
++        }
++    }
++
++private:
++    alignas(64) std::atomic<int> arrived_{0};
++    alignas(64) std::atomic<unsigned> generation_{0};
++    const int parties_;
++};
++
++template <typename T>
++struct KernelConsts {
++    T dt;
++    T diffusion_u;
++    T diffusion_v;
++    T feed;
++    T feed_kill;
++};
++
++#if GS_VEC8
++// 8-lane float vector. Arithmetic on this type maps to single IEEE ops per
++// lane; under an AVX2 target attribute it compiles to true 8-wide SIMD.
++typedef float gs_v8f __attribute__((vector_size(32)));
++
++GS_VEC8_TARGET
++inline gs_v8f gs_load8(const float* p) {
++#if defined(GS_VEC8_PORTABLE_STORES)
++    typedef float gs_v8f_u __attribute__((vector_size(32), aligned(4),
++                                         __may_alias__));
++    return *reinterpret_cast<const gs_v8f_u*>(p);
++#else
++    return (gs_v8f)_mm256_loadu_ps(p);
++#endif
++}
++
++GS_VEC8_TARGET
++inline void gs_store8(float* p, gs_v8f value) {
++#if defined(GS_VEC8_PORTABLE_STORES)
++    typedef float gs_v8f_u __attribute__((vector_size(32), aligned(4),
++                                         __may_alias__));
++    *reinterpret_cast<gs_v8f_u*>(p) = value;
++#else
++    _mm256_storeu_ps(p, (__m256)value);
++#endif
++}
++
++// Scalar reference update for one cell; shared by the vector kernels' head
++// and tail spans so every lane performs identical operations.
++inline void gray_scott_cell(const float* u_up, const float* u_here,
++                            const float* u_down, const float* v_up,
++                            const float* v_here, const float* v_down, int x,
++                            float* u_out, float* v_out,
++                            const KernelConsts<float> c) {
++    const float u_center = u_here[x];
++    const float v_center = v_here[x];
++    const float lap_u = u_up[x] + u_down[x] + u_here[x - 1] + u_here[x + 1] -
++        4.0f * u_center;
++    const float lap_v = v_up[x] + v_down[x] + v_here[x - 1] + v_here[x + 1] -
++        4.0f * v_center;
++    const float reaction = u_center * v_center * v_center;
++    u_out[x] = u_center + c.dt * (
++        c.diffusion_u * lap_u - reaction + c.feed * (1.0f - u_center)
++    );
++    v_out[x] = v_center + c.dt * (
++        c.diffusion_v * lap_v + reaction - c.feed_kill * v_center
++    );
++}
++
++#if defined(GS_VEC8_PORTABLE_STORES)
++#define GS_STREAM8(p, v) gs_store8(p, v)
++#else
++#define GS_STREAM8(p, v) _mm256_stream_ps(p, (__m256)(v))
++#endif
++
++// 8-wide Gray-Scott update over the column span [x_begin, x_end). Every
++// statement is a single IEEE operation whose association order matches the
++// scalar reference exactly, and separate statements cannot be contracted into
++// fused operations, so results are bitwise identical to the scalar kernel.
++// nt_store selects non-temporal stores for the 8-wide groups (destination
++// must stay out of cache); callers must issue an sfence afterwards.
++GS_VEC8_TARGET
++inline void update_span_vec8(const float* GS_CANDIDATE_RESTRICT u_up,
++                             const float* GS_CANDIDATE_RESTRICT u_here,
++                             const float* GS_CANDIDATE_RESTRICT u_down,
++                             const float* GS_CANDIDATE_RESTRICT v_up,
++                             const float* GS_CANDIDATE_RESTRICT v_here,
++                             const float* GS_CANDIDATE_RESTRICT v_down,
++                             float* GS_CANDIDATE_RESTRICT u_out,
++                             float* GS_CANDIDATE_RESTRICT v_out,
++                             int x_begin, int x_end, bool nt_store,
++                             const KernelConsts<float> c) {
++    int x = x_begin;
++    if (nt_store) {
++        // Streaming stores need 32-byte aligned addresses shared by u_out and
++        // v_out; if the destinations disagree on alignment phase, fall back
++        // to an all-scalar row (regular stores would split the stream).
++        const std::uintptr_t u_addr = reinterpret_cast<std::uintptr_t>(u_out);
++        const std::uintptr_t v_addr = reinterpret_cast<std::uintptr_t>(v_out);
++        const int u_off = static_cast<int>((32 - (u_addr % 32)) % 32) / 4;
++        const int v_off = static_cast<int>((32 - (v_addr % 32)) % 32) / 4;
++        if (u_off == v_off) {
++            const int x_aligned = u_off == 0 ? 8 : u_off;
++            for (; x < x_aligned && x < x_end; ++x) {
++                gray_scott_cell(u_up, u_here, u_down, v_up, v_here, v_down, x,
++                                u_out, v_out, c);
++            }
++            for (; x + 8 <= x_end; x += 8) {
++                const gs_v8f u_center = gs_load8(u_here + x);
++                const gs_v8f v_center = gs_load8(v_here + x);
++                gs_v8f lap_u = gs_load8(u_up + x) + gs_load8(u_down + x);
++                lap_u = lap_u + gs_load8(u_here + x - 1);
++                lap_u = lap_u + gs_load8(u_here + x + 1);
++                const gs_v8f four_u = 4.0f * u_center;
++                lap_u = lap_u - four_u;
++                gs_v8f lap_v = gs_load8(v_up + x) + gs_load8(v_down + x);
++                lap_v = lap_v + gs_load8(v_here + x - 1);
++                lap_v = lap_v + gs_load8(v_here + x + 1);
++                const gs_v8f four_v = 4.0f * v_center;
++                lap_v = lap_v - four_v;
++                gs_v8f reaction = u_center * v_center;
++                reaction = reaction * v_center;
++                gs_v8f u_delta = c.diffusion_u * lap_u;
++                u_delta = u_delta - reaction;
++                const gs_v8f feed_term = c.feed * (1.0f - u_center);
++                u_delta = u_delta + feed_term;
++                u_delta = c.dt * u_delta;
++                const gs_v8f u_new = u_center + u_delta;
++                gs_v8f v_delta = c.diffusion_v * lap_v;
++                v_delta = v_delta + reaction;
++                const gs_v8f kill_term = c.feed_kill * v_center;
++                v_delta = v_delta - kill_term;
++                v_delta = c.dt * v_delta;
++                const gs_v8f v_new = v_center + v_delta;
++                GS_STREAM8(u_out + x, u_new);
++                GS_STREAM8(v_out + x, v_new);
++            }
++        }
++    } else {
++        for (; x + 8 <= x_end; x += 8) {
++            const gs_v8f u_center = gs_load8(u_here + x);
++            const gs_v8f v_center = gs_load8(v_here + x);
++            gs_v8f lap_u = gs_load8(u_up + x) + gs_load8(u_down + x);
++            lap_u = lap_u + gs_load8(u_here + x - 1);
++            lap_u = lap_u + gs_load8(u_here + x + 1);
++            const gs_v8f four_u = 4.0f * u_center;
++            lap_u = lap_u - four_u;
++            gs_v8f lap_v = gs_load8(v_up + x) + gs_load8(v_down + x);
++            lap_v = lap_v + gs_load8(v_here + x - 1);
++            lap_v = lap_v + gs_load8(v_here + x + 1);
++            const gs_v8f four_v = 4.0f * v_center;
++            lap_v = lap_v - four_v;
++            gs_v8f reaction = u_center * v_center;
++            reaction = reaction * v_center;
++            gs_v8f u_delta = c.diffusion_u * lap_u;
++            u_delta = u_delta - reaction;
++            const gs_v8f feed_term = c.feed * (1.0f - u_center);
++            u_delta = u_delta + feed_term;
++            u_delta = c.dt * u_delta;
++            const gs_v8f u_new = u_center + u_delta;
++            gs_v8f v_delta = c.diffusion_v * lap_v;
++            v_delta = v_delta + reaction;
++            const gs_v8f kill_term = c.feed_kill * v_center;
++            v_delta = v_delta - kill_term;
++            v_delta = c.dt * v_delta;
++            const gs_v8f v_new = v_center + v_delta;
++            gs_store8(u_out + x, u_new);
++            gs_store8(v_out + x, v_new);
++        }
++    }
++    for (; x < x_end; ++x) {
++        gray_scott_cell(u_up, u_here, u_down, v_up, v_here, v_down, x,
++                        u_out, v_out, c);
++    }
++}
++
++inline bool cpu_has_avx2() {
++#if defined(GS_VEC8_FORCED)
++    return true;
++#else
++    static const bool has = __builtin_cpu_supports("avx2") != 0;
++    return has;
++#endif
++}
++#endif  // GS_VEC8
++
++// One interior row of the Gray-Scott Jacobi update. The per-element arithmetic
++// matches the serial reference exactly.
++template <typename T>
++inline void update_row(const T* GS_CANDIDATE_RESTRICT u_up,
++                       const T* GS_CANDIDATE_RESTRICT u_here,
++                       const T* GS_CANDIDATE_RESTRICT u_down,
++                       const T* GS_CANDIDATE_RESTRICT v_up,
++                       const T* GS_CANDIDATE_RESTRICT v_here,
++                       const T* GS_CANDIDATE_RESTRICT v_down,
++                       T* GS_CANDIDATE_RESTRICT u_out,
++                       T* GS_CANDIDATE_RESTRICT v_out,
++                       int width, const KernelConsts<T> c) {
++    for (int x = 1; x < width - 1; ++x) {
++        const T u_center = u_here[x];
++        const T v_center = v_here[x];
++        const T lap_u = u_up[x] + u_down[x] + u_here[x - 1] + u_here[x + 1] -
++            T(4) * u_center;
++        const T lap_v = v_up[x] + v_down[x] + v_here[x - 1] + v_here[x + 1] -
++            T(4) * v_center;
++        const T reaction = u_center * v_center * v_center;
++        u_out[x] = u_center + c.dt * (
++            c.diffusion_u * lap_u - reaction + c.feed * (T(1) - u_center)
++        );
++        v_out[x] = v_center + c.dt * (
++            c.diffusion_v * lap_v + reaction - c.feed_kill * v_center
++        );
++    }
++}
++
++// Row update with SIMD dispatch for float; generic loop otherwise. nt_store
++// requests non-temporal stores for the row (only honored for float/AVX2).
++template <typename T>
++inline void update_row_dispatch(const T* u_up, const T* u_here, const T* u_down,
++                                const T* v_up, const T* v_here, const T* v_down,
++                                T* u_out, T* v_out, int width, bool nt_store,
++                                const KernelConsts<T> c) {
++    (void)nt_store;
++    update_row(u_up, u_here, u_down, v_up, v_here, v_down, u_out, v_out, width, c);
++}
++
++#if GS_VEC8
++inline void update_row_dispatch(const float* u_up, const float* u_here,
++                                const float* u_down, const float* v_up,
++                                const float* v_here, const float* v_down,
++                                float* u_out, float* v_out, int width,
++                                bool nt_store, const KernelConsts<float> c) {
++    if (cpu_has_avx2()) {
++        update_span_vec8(u_up, u_here, u_down, v_up, v_here, v_down,
++                         u_out, v_out, 1, width - 1, nt_store, c);
++    } else {
++        update_row(u_up, u_here, u_down, v_up, v_here, v_down, u_out, v_out,
++                   width, c);
++    }
++}
++#endif
++
++// One Jacobi step over the row range [y_begin, y_end).
++template <typename T>
++inline void step_rows(const T* u_cur, const T* v_cur, T* u_nxt, T* v_nxt,
++                      int y_begin, int y_end, int width,
++                      const KernelConsts<T> c) {
++    const std::size_t w = static_cast<std::size_t>(width);
++    for (int y = y_begin; y < y_end; ++y) {
++        const std::size_t row = static_cast<std::size_t>(y) * w;
++        update_row_dispatch(u_cur + (row - w), u_cur + row, u_cur + (row + w),
++                            v_cur + (row - w), v_cur + row, v_cur + (row + w),
++                            u_nxt + row, v_nxt + row, width, false, c);
++    }
++}
++
++// Advances k Jacobi steps for interior rows [y_begin, y_end), writing the
++// level-k field to u_nxt/v_nxt. Intermediate levels are computed in private
++// scratch buffers over a window that shrinks by one row per side and level;
++// the halo rows are redundant recomputations of values owned by neighboring
++// bands, which is what allows the whole pass to run without synchronization.
++// Every scratch buffer row carries the time-invariant boundary columns, and
++// grid boundary rows inside the window are copied from the current field.
++// When nt_out is true (and float/AVX2 are active) the final level is written
++// with non-temporal stores because the destination is DRAM-bound.
++template <typename T>
++inline void fused_steps(const T* u_cur, const T* v_cur, T* u_nxt, T* v_nxt,
++                        T* GS_CANDIDATE_RESTRICT u_scratch_a,
++                        T* GS_CANDIDATE_RESTRICT v_scratch_a,
++                        T* GS_CANDIDATE_RESTRICT u_scratch_b,
++                        T* GS_CANDIDATE_RESTRICT v_scratch_b,
++                        int y_begin, int y_end, int height, int width, int k,
++                        const KernelConsts<T> c, bool nt_out) {
++    const std::size_t w = static_cast<std::size_t>(width);
++    const int base = y_begin - k + 1;  // grid row corresponding to scratch row 0
++    const int window_rows = (y_end - y_begin) + 2 * (k - 1);
++    const auto at = [w, base](T* buffer, int grid_row) {
++        return buffer + static_cast<std::size_t>(grid_row - base) * w;
++    };
++    const auto at_const = [w, base](const T* buffer, int grid_row) {
++        return buffer + static_cast<std::size_t>(grid_row - base) * w;
++    };
++
++    // Seed the time-invariant boundary columns for every scratch row.
++    for (int level_row = 0; level_row < window_rows; ++level_row) {
++        const int grid_row = base + level_row;
++        if (grid_row < 0 || grid_row >= height) {
++            continue;
++        }
++        const T* u_src = u_cur + static_cast<std::size_t>(grid_row) * w;
++        const T* v_src = v_cur + static_cast<std::size_t>(grid_row) * w;
++        T* u_a = u_scratch_a + static_cast<std::size_t>(level_row) * w;
++        T* v_a = v_scratch_a + static_cast<std::size_t>(level_row) * w;
++        u_a[0] = u_src[0];
++        u_a[w - 1] = u_src[w - 1];
++        v_a[0] = v_src[0];
++        v_a[w - 1] = v_src[w - 1];
++        if (u_scratch_b != nullptr) {
++            T* u_b = u_scratch_b + static_cast<std::size_t>(level_row) * w;
++            T* v_b = v_scratch_b + static_cast<std::size_t>(level_row) * w;
++            u_b[0] = u_src[0];
++            u_b[w - 1] = u_src[w - 1];
++            v_b[0] = v_src[0];
++            v_b[w - 1] = v_src[w - 1];
++        }
++    }
++    // Grid boundary rows inside the window are fixed; copy them fully.
++    if (base <= 0 && 0 < base + window_rows) {
++        const T* u_src = u_cur;
++        const T* v_src = v_cur;
++        T* u_a = at(u_scratch_a, 0);
++        T* v_a = at(v_scratch_a, 0);
++        std::copy_n(u_src, w, u_a);
++        std::copy_n(v_src, w, v_a);
++        if (u_scratch_b != nullptr) {
++            std::copy_n(u_src, w, at(u_scratch_b, 0));
++            std::copy_n(v_src, w, at(v_scratch_b, 0));
++        }
++    }
++    if (base + window_rows > height - 1 && height - 1 >= base) {
++        const T* u_src = u_cur + static_cast<std::size_t>(height - 1) * w;
++        const T* v_src = v_cur + static_cast<std::size_t>(height - 1) * w;
++        std::copy_n(u_src, w, at(u_scratch_a, height - 1));
++        std::copy_n(v_src, w, at(v_scratch_a, height - 1));
++        if (u_scratch_b != nullptr) {
++            std::copy_n(u_src, w, at(u_scratch_b, height - 1));
++            std::copy_n(v_src, w, at(v_scratch_b, height - 1));
++        }
++    }
++
++    const T* u_src = u_cur;
++    const T* v_src = v_cur;
++    bool source_is_grid = true;
++    for (int level = 1; level <= k; ++level) {
++        const bool last_level = level == k;
++        const int row_lo = std::max(1, y_begin - k + level);
++        const int row_hi = std::min(height - 1, y_end + k - level);
++        T* u_dst = nullptr;
++        T* v_dst = nullptr;
++        if (!last_level) {
++            const bool use_b = ((level - 1) & 1) == 1;
++            u_dst = use_b ? u_scratch_b : u_scratch_a;
++            v_dst = use_b ? v_scratch_b : v_scratch_a;
++        }
++        for (int y = row_lo; y < row_hi; ++y) {
++            const std::size_t row = static_cast<std::size_t>(y) * w;
++            const T* u_up;
++            const T* u_here;
++            const T* u_down;
++            const T* v_up;
++            const T* v_here;
++            const T* v_down;
++            if (source_is_grid) {
++                u_up = u_src + (row - w);
++                u_here = u_src + row;
++                u_down = u_src + (row + w);
++                v_up = v_src + (row - w);
++                v_here = v_src + row;
++                v_down = v_src + (row + w);
++            } else {
++                u_up = at_const(u_src, y - 1);
++                u_here = at_const(u_src, y);
++                u_down = at_const(u_src, y + 1);
++                v_up = at_const(v_src, y - 1);
++                v_here = at_const(v_src, y);
++                v_down = at_const(v_src, y + 1);
++            }
++            T* u_out = last_level ? (u_nxt + row) : at(u_dst, y);
++            T* v_out = last_level ? (v_nxt + row) : at(v_dst, y);
++            update_row_dispatch(u_up, u_here, u_down, v_up, v_here, v_down,
++                                u_out, v_out, width, last_level && nt_out, c);
++        }
++        if (last_level) {
++            break;
++        }
++        u_src = u_dst;
++        v_src = v_dst;
++        source_is_grid = false;
++    }
++}
++
++// Copies only the fixed boundary cells (top/bottom rows, left/right columns).
++template <typename T>
++inline void seed_boundaries(const std::vector<T>& source, std::vector<T>& target,
++                            int height, int width) {
++    const std::size_t w = static_cast<std::size_t>(width);
++    const std::size_t h = static_cast<std::size_t>(height);
++    std::copy_n(source.data(), w, target.data());
++    std::copy_n(source.data() + (h - 1) * w, w, target.data() + (h - 1) * w);
++    for (std::size_t y = 1; y + 1 < h; ++y) {
++        target[y * w] = source[y * w];
++        target[y * w + (w - 1)] = source[y * w + (w - 1)];
++    }
++}
++
++// Publishes non-temporal stores (no-op on hosts without them).
++inline void store_fence() {
++#if GS_VEC8 && !defined(GS_VEC8_PORTABLE_STORES)
++    _mm_sfence();
++#endif
++}
++
++}  // namespace detail
++
+ template <typename T>
+ inline void run(CpuGrayScottState<T>& state, CpuGrayScottParams<T> params, int steps) {
++    if (steps <= 0) {
++        return;
++    }
+     const int height = state.height;
+     const int width = state.width;
+-    for (int step = 0; step < steps; ++step) {
+-        state.u_next = state.u;
+-        state.v_next = state.v;
+-        cpu_parallel_rows(1, height - 1, [&](int y_begin, int y_end) {
+-            for (int y = y_begin; y < y_end; ++y) {
+-                for (int x = 1; x < width - 1; ++x) {
+-                    const std::size_t index = static_cast<std::size_t>(y * width + x);
+-                    const T u_center = state.u[index];
+-                    const T v_center = state.v[index];
+-                    const T lap_u = state.u[index - static_cast<std::size_t>(width)] +
+-                        state.u[index + static_cast<std::size_t>(width)] +
+-                        state.u[index - 1] + state.u[index + 1] - T(4) * u_center;
+-                    const T lap_v = state.v[index - static_cast<std::size_t>(width)] +
+-                        state.v[index + static_cast<std::size_t>(width)] +
+-                        state.v[index - 1] + state.v[index + 1] - T(4) * v_center;
+-                    const T reaction = u_center * v_center * v_center;
+-                    state.u_next[index] = u_center + params.dt * (
+-                        params.diffusion_u * lap_u - reaction + params.feed * (T(1) - u_center)
+-                    );
+-                    state.v_next[index] = v_center + params.dt * (
+-                        params.diffusion_v * lap_v + reaction -
+-                        (params.feed + params.kill) * v_center
+-                    );
++    const std::size_t count =
++        static_cast<std::size_t>(height) * static_cast<std::size_t>(width);
++    if (state.u_next.size() != count) {
++        state.u_next.resize(count);
++    }
++    if (state.v_next.size() != count) {
++        state.v_next.resize(count);
++    }
++    // Boundary cells never change under the update rule; seed them once so the
++    // per-step full-field copies of the baseline are unnecessary.
++    detail::seed_boundaries(state.u, state.u_next, height, width);
++    detail::seed_boundaries(state.v, state.v_next, height, width);
++
++    const int first_row = 1;
++    const int rows = height - 2;  // interior rows are [1, height - 1)
++    const unsigned hardware = std::thread::hardware_concurrency();
++    int workers = hardware == 0 ? 1 : static_cast<int>(hardware);
++    workers = std::max(1, std::min(workers, rows));
++
++    const detail::KernelConsts<T> consts{
++        params.dt, params.diffusion_u, params.diffusion_v, params.feed,
++        params.feed + params.kill
++    };
++
++    T* const u_front = state.u.data();
++    T* const v_front = state.v.data();
++    T* const u_back = state.u_next.data();
++    T* const v_back = state.v_next.data();
++
++    // Grids whose four field arrays fit comfortably in cache are compute
++    // bound and benefit from dynamic load balancing; larger grids are memory
++    // bound and benefit from temporal fusion that reduces memory traffic.
++    const std::size_t field_bytes = count * sizeof(T) * 4;
++    const bool use_fusion =
++        field_bytes > static_cast<std::size_t>(6) * 1024 * 1024;
++    const int fuse_k = 8;
++    const bool nt_out = use_fusion;
++
++    detail::SpinBarrier barrier(workers);
++    // Every pass writes its result one buffer over, so the freshest field ends
++    // in the original "next" vectors exactly when the number of passes is odd
++    // (single-step passes for the dynamic path, fused multi-step passes for
++    // the fusion path).
++    bool final_in_back;
++
++    if (use_fusion) {
++        final_in_back = (((steps + fuse_k - 1) / fuse_k) & 1) == 1;
++        // Interior rows are processed in dynamically grabbed chunks so uneven
++        // cores stay balanced; each chunk is fused independently with its halo
++        // rows recomputed in private scratch, which keeps the scratch window
++        // cache resident. Chunk indices increase monotonically across passes,
++        // so no counter resets are needed between passes.
++        // Aim for about three chunks per worker for load balance, keep chunks
++        // large enough that halo recomputation ((fuse_k - 1) / chunk) stays a
++        // modest fraction of useful work, and never larger than an even
++        // static share of the rows.
++        const int balanced = std::max(1, rows / (workers * 3));
++        const int even_share = std::max(1, rows / workers);
++        const int chunk = std::max(
++            1, std::min(std::min(7 * fuse_k, std::max(2 * fuse_k, balanced)),
++                        even_share));
++        const int chunks_per_pass = (rows + chunk - 1) / chunk;
++        std::atomic<int> next_chunk{0};
++        const std::size_t scratch_rows =
++            static_cast<std::size_t>(chunk + 2 * (fuse_k - 1));
++        const std::size_t scratch_len = scratch_rows * static_cast<std::size_t>(width);
++        const auto work = [&](int /*worker*/) {
++            // One arena allocation per worker; the four scratch buffers are
++            // slices of it, which avoids repeated large heap mappings.
++            std::vector<T> arena(scratch_len * (fuse_k > 2 ? 4 : 2));
++            T* u_scratch_a = arena.data();
++            T* v_scratch_a = u_scratch_a + scratch_len;
++            T* u_scratch_b = fuse_k > 2 ? v_scratch_a + scratch_len : nullptr;
++            T* v_scratch_b = fuse_k > 2 ? u_scratch_b + scratch_len : nullptr;
++            T* u_cur = u_front;
++            T* v_cur = v_front;
++            T* u_nxt = u_back;
++            T* v_nxt = v_back;
++            int pending = -1;
++            int step = 0;
++            int pass = 0;
++            while (step < steps) {
++                const int kp = std::min(fuse_k, steps - step);
++                const int pass_limit = (pass + 1) * chunks_per_pass;
++                for (;;) {
++                    int grabbed = pending;
++                    if (grabbed < 0) {
++                        grabbed = next_chunk.fetch_add(1, std::memory_order_relaxed);
++                    } else {
++                        pending = -1;
++                    }
++                    if (grabbed >= pass_limit) {
++                        pending = grabbed;
++                        break;
++                    }
++                    const int cy_begin = first_row +
++                        (grabbed - pass * chunks_per_pass) * chunk;
++                    const int cy_end = std::min(height - 1, cy_begin + chunk);
++                    if (kp == 1) {
++                        detail::step_rows(u_cur, v_cur, u_nxt, v_nxt,
++                                          cy_begin, cy_end, width, consts);
++                    } else {
++                        detail::fused_steps(
++                            u_cur, v_cur, u_nxt, v_nxt,
++                            u_scratch_a, v_scratch_a, u_scratch_b, v_scratch_b,
++                            cy_begin, cy_end, height, width, kp, consts,
++                            nt_out);
++                    }
++                }
++                detail::store_fence();
++                step += kp;
++                ++pass;
++                if (step < steps) {
++                    barrier.arrive_and_wait();
++                    std::swap(u_cur, u_nxt);
++                    std::swap(v_cur, v_nxt);
+                 }
+             }
+-        });
++        };
++        if (workers > 1) {
++            std::vector<std::thread> pool;
++            pool.reserve(static_cast<std::size_t>(workers - 1));
++            for (int worker = 1; worker < workers; ++worker) {
++                pool.emplace_back(work, worker);
++            }
++            work(0);
++            for (std::thread& thread : pool) {
++                thread.join();
++            }
++        } else {
++            work(0);
++        }
++    } else {
++        // Dynamic row blocks with a monotonic block counter; no resets are
++        // needed between steps because block indices keep increasing and each
++        // step owns a contiguous range of them.
++        final_in_back = (steps & 1) == 1;
++        const int block = std::max(1, rows / (workers * 8));
++        const int blocks_per_step = (rows + block - 1) / block;
++        std::atomic<int> next_block{0};
++        const auto work = [&](int /*worker*/) {
++            T* u_cur = u_front;
++            T* v_cur = v_front;
++            T* u_nxt = u_back;
++            T* v_nxt = v_back;
++            int pending = -1;
++            for (int step = 0; step < steps; ++step) {
++                const int step_limit = (step + 1) * blocks_per_step;
++                for (;;) {
++                    int grabbed = pending;
++                    if (grabbed < 0) {
++                        grabbed = next_block.fetch_add(1, std::memory_order_relaxed);
++                    } else {
++                        pending = -1;
++                    }
++                    if (grabbed >= step_limit) {
++                        pending = grabbed;
++                        break;
++                    }
++                    const int y_begin = first_row +
++                        (grabbed - step * blocks_per_step) * block;
++                    const int y_end = std::min(height - 1, y_begin + block);
++                    detail::step_rows(u_cur, v_cur, u_nxt, v_nxt,
++                                      y_begin, y_end, width, consts);
++                }
++                if (step + 1 < steps) {
++                    barrier.arrive_and_wait();
++                    std::swap(u_cur, u_nxt);
++                    std::swap(v_cur, v_nxt);
++                }
++            }
++        };
++        if (workers > 1) {
++            std::vector<std::thread> pool;
++            pool.reserve(static_cast<std::size_t>(workers - 1));
++            for (int worker = 1; worker < workers; ++worker) {
++                pool.emplace_back(work, worker);
++            }
++            work(0);
++            for (std::thread& thread : pool) {
++                thread.join();
++            }
++        } else {
++            work(0);
++        }
++    }
++
++    // Reproduce the buffer-swap bookkeeping of the baseline: state.u/state.v
++    // must hold the freshest fields.
++    if (final_in_back) {
+         state.u.swap(state.u_next);
+         state.v.swap(state.v_next);
+     }

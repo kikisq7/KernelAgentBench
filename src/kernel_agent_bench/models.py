@@ -56,7 +56,9 @@ def resolve_configured_models(
         resolved.update(resolve_model_ids(cursor_selectors, available_ids))
     if len(resolved) != len(selected):
         raise ValueError(f"model selectors were not all resolved: {resolved}")
-    if len(set(resolved.values())) != len(resolved):
+    # One model may appear twice when a scaffold sets the arms apart (opus vs kda-opus).
+    arms = {(resolved[selector.alias], selector.scaffold) for selector in selected}
+    if len(arms) != len(resolved):
         raise ValueError(f"model selectors resolved to duplicate IDs: {resolved}")
     return resolved
 
@@ -301,6 +303,7 @@ def run_anthropic_agent(
     prompt: str,
     *,
     effort: str = "high",
+    scaffold: str = "",
 ) -> AgentRun:
     """Run one coding-agent turn with the Claude Agent SDK, not Cursor."""
     import asyncio
@@ -316,6 +319,7 @@ def run_anthropic_agent(
             api_key=api_key,
             effort=selected_effort,
             auth_mode=mode,
+            scaffold=scaffold,
         )
     )
 
@@ -328,8 +332,11 @@ async def _anthropic_query(
     api_key: str,
     effort: str,
     auth_mode: AnthropicAuthMode,
+    scaffold: str = "",
 ) -> AgentRun:
     from claude_agent_sdk import ClaudeAgentOptions, ResultError, ResultMessage, query
+
+    from .scaffolds import KDA_SKILLS
 
     stderr_lines: list[str] = []
 
@@ -348,9 +355,17 @@ async def _anthropic_query(
             # One unattended edit-and-test turn inside the temp workspace.
             permission_mode="bypassPermissions",
             max_turns=40,
-            tools=["Read", "Edit", "Write", "Bash", "Glob", "Grep"],
+            # `tools` is the whole tool set: a scaffold's skills need the Skill tool in it.
+            tools=[
+                "Read", "Edit", "Write", "Bash", "Glob", "Grep",
+                *(["Skill"] if scaffold else []),
+            ],
             disallowed_tools=["WebSearch", "WebFetch", "Task", "Agent"],
-            setting_sources=[],
+            # A scaffold loads only the workspace's .claude/skills (project settings);
+            # plain arms load no filesystem settings at all.
+            setting_sources=["project"] if scaffold else [],
+            # None keeps plain arms exactly as configured in earlier trials.
+            skills=list(KDA_SKILLS) if scaffold == "kda" else None,
             strict_mcp_config=True,
             fallback_model=None,
             env=anthropic_child_env(model_id, auth_mode, api_key, config_dir),
@@ -394,6 +409,7 @@ async def _anthropic_query(
             "auth": auth_mode,
             "model_id": model_id,
             "effort": effort,
+            "scaffold": scaffold or None,
             "total_tokens": tokens.total_tokens,
             "raw_cost_cents": cents,
             "charged_cents": cents,
@@ -581,9 +597,13 @@ def run_openai_agent(
     )
 
 
-def run_coding_agent(model_id: str, workspace: Path, prompt: str) -> AgentRun:
+def run_coding_agent(
+    model_id: str, workspace: Path, prompt: str, *, scaffold: str = ""
+) -> AgentRun:
     if uses_anthropic(model_id):
-        return run_anthropic_agent(model_id, workspace, prompt)
+        return run_anthropic_agent(model_id, workspace, prompt, scaffold=scaffold)
+    if scaffold:
+        raise ValueError(f"scaffold {scaffold!r} runs on Claude only, not {model_id}")
     if uses_openai(model_id):
         return run_openai_agent(model_id, workspace, prompt)
     return run_cursor_agent(model_id, workspace, prompt)

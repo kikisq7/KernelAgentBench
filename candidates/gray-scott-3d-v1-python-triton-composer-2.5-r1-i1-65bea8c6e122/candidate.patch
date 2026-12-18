@@ -1,0 +1,181 @@
+diff --git a/python/gray_scott_3d/gpu/candidate.py b/python/gray_scott_3d/gpu/candidate.py
+index 5730f59..0bf273f 100644
+--- a/python/gray_scott_3d/gpu/candidate.py
++++ b/python/gray_scott_3d/gpu/candidate.py
+@@ -5,6 +5,9 @@ the update is not in place. The parameter tensor matches the field dtype; Triton
+ would otherwise pass a Python float as Float32. BLOCK is 8 because 8*8*8 = 512
+ threads, under the 1024-thread block limit. x is the contiguous axis of a
+ (nz, ny, nx) tensor.
++
++calculate_gs stages each tile plus a one-cell halo in shared memory so the
++seven-point Laplacian reads neighbors from SRAM instead of repeated global loads.
+ """
+ 
+ from __future__ import annotations
+@@ -19,54 +22,117 @@ import triton.language as tl
+ BLOCK = 8
+ 
+ 
+-@triton.jit
+-def _laplacian(a, x, y, z, dx, nx, ny, mask):
+-    base = x + nx * y + nx * ny * z
+-    center = tl.load(a + base, mask=mask)
+-    d_ax = (tl.load(a + base - 1, mask=mask) - (2.0 * center) + tl.load(a + base + 1, mask=mask)) / dx
+-    d_ay = (
+-        tl.load(a + base - nx, mask=mask) - (2.0 * center) + tl.load(a + base + nx, mask=mask)
+-    ) / dx
+-    stride_z = nx * ny
+-    d_az = (
+-        tl.load(a + base - stride_z, mask=mask)
+-        - (2.0 * center)
+-        + tl.load(a + base + stride_z, mask=mask)
+-    ) / dx
+-    return (d_ax + d_ay) + d_az
+-
+-
+ @triton.jit
+ def calculate_gs(du, dv, u, v, p, nx, ny, nz, BLOCK: tl.constexpr):
+-    x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[None, None, :]
+-    y = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[None, :, None]
+-    z = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)[:, None, None]
++    TILE: tl.constexpr = BLOCK + 2
++    SH_SIZE: tl.constexpr = TILE * TILE * TILE
++    NT: tl.constexpr = BLOCK * BLOCK * BLOCK
++    LOAD_ROUNDS: tl.constexpr = (SH_SIZE + NT - 1) // NT
++    STRIDE_Y: tl.constexpr = TILE
++    STRIDE_Z: tl.constexpr = TILE * TILE
++
+     d_u = tl.load(p + 0)
+     d_v = tl.load(p + 1)
+     f = tl.load(p + 2)
+     k = tl.load(p + 3)
+-    dx = tl.load(p + 5)
++    inv_dx = 1.0 / tl.load(p + 5)
++
++    bx = tl.program_id(0) * BLOCK
++    by = tl.program_id(1) * BLOCK
++    bz = tl.program_id(2) * BLOCK
++
++    tx = tl.arange(0, BLOCK)[None, None, :]
++    ty = tl.arange(0, BLOCK)[None, :, None]
++    tz = tl.arange(0, BLOCK)[:, None, None]
++    tidx = tx + BLOCK * ty + BLOCK * BLOCK * tz
++
++    sh_u = tl.zeros((SH_SIZE,), dtype=u.dtype.element_ty)
++    sh_v = tl.zeros((SH_SIZE,), dtype=v.dtype.element_ty)
++
++    for rnd in tl.static_range(LOAD_ROUNDS):
++        load_idx = tidx + rnd * NT
++        mask_ld = load_idx < SH_SIZE
++        ti = load_idx % TILE
++        tj = (load_idx // TILE) % TILE
++        tk = load_idx // STRIDE_Z
++        gx = bx - 1 + ti
++        gy = by - 1 + tj
++        gz = bz - 1 + tk
++        gmask = (0 <= gx) & (gx < nx) & (0 <= gy) & (gy < ny) & (0 <= gz) & (gz < nz)
++        base_g = gx + nx * gy + nx * ny * gz
++        tl.store(
++            sh_u + load_idx,
++            tl.load(u + base_g, mask=gmask, other=0.0, eviction_policy="evict_last"),
++            mask=mask_ld,
++        )
++        tl.store(
++            sh_v + load_idx,
++            tl.load(v + base_g, mask=gmask, other=0.0, eviction_policy="evict_last"),
++            mask=mask_ld,
++        )
++
++    tl.debug_barrier()
++
++    ix = tx + 1
++    iy = ty + 1
++    iz = tz + 1
++    x = bx + tx
++    y = by + ty
++    z = bz + tz
+     mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1) & (0 < z) & (z < nz - 1)
++
++    flat = iz * STRIDE_Z + iy * STRIDE_Y + ix
++    center_u = tl.load(sh_u + flat)
++    center_v = tl.load(sh_v + flat)
++
++    d_ax_u = (
++        tl.load(sh_u + flat - 1) - (2.0 * center_u) + tl.load(sh_u + flat + 1)
++    ) * inv_dx
++    d_ay_u = (
++        tl.load(sh_u + flat - STRIDE_Y) - (2.0 * center_u) + tl.load(sh_u + flat + STRIDE_Y)
++    ) * inv_dx
++    d_az_u = (
++        tl.load(sh_u + flat - STRIDE_Z) - (2.0 * center_u) + tl.load(sh_u + flat + STRIDE_Z)
++    ) * inv_dx
++    lap_u = (d_ax_u + d_ay_u) + d_az_u
++
++    d_ax_v = (
++        tl.load(sh_v + flat - 1) - (2.0 * center_v) + tl.load(sh_v + flat + 1)
++    ) * inv_dx
++    d_ay_v = (
++        tl.load(sh_v + flat - STRIDE_Y) - (2.0 * center_v) + tl.load(sh_v + flat + STRIDE_Y)
++    ) * inv_dx
++    d_az_v = (
++        tl.load(sh_v + flat - STRIDE_Z) - (2.0 * center_v) + tl.load(sh_v + flat + STRIDE_Z)
++    ) * inv_dx
++    lap_v = (d_ax_v + d_ay_v) + d_az_v
++
++    uvv = center_u * (center_v * center_v)
+     base = x + nx * y + nx * ny * z
+-    lap_u = _laplacian(u, x, y, z, dx, nx, ny, mask)
+-    lap_v = _laplacian(v, x, y, z, dx, nx, ny, mask)
+-    cell_u = tl.load(u + base, mask=mask)
+-    cell_v = tl.load(v + base, mask=mask)
+-    uvv = cell_u * (cell_v * cell_v)
+-    tl.store(du + base, d_u * lap_u - uvv + f * (1.0 - cell_u), mask=mask)
+-    tl.store(dv + base, d_v * lap_v + uvv - (f + k) * cell_v, mask=mask)
++    tl.store(du + base, d_u * lap_u - uvv + f * (1.0 - center_u), mask=mask)
++    tl.store(dv + base, d_v * lap_v + uvv - (f + k) * center_v, mask=mask)
+ 
+ 
+ @triton.jit
+ def update_gs(u, v, du, dv, p, nx, ny, nz, BLOCK: tl.constexpr):
++    dt = tl.load(p + 4)
+     x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[None, None, :]
+     y = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[None, :, None]
+     z = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)[:, None, None]
+-    dt = tl.load(p + 4)
+     mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1) & (0 < z) & (z < nz - 1)
+     base = x + nx * y + nx * ny * z
+-    tl.store(u + base, tl.load(u + base, mask=mask) + tl.load(du + base, mask=mask) * dt, mask=mask)
+-    tl.store(v + base, tl.load(v + base, mask=mask) + tl.load(dv + base, mask=mask) * dt, mask=mask)
++    du_val = tl.load(du + base, mask=mask, eviction_policy="evict_last")
++    dv_val = tl.load(dv + base, mask=mask, eviction_policy="evict_last")
++    tl.store(
++        u + base,
++        tl.load(u + base, mask=mask, eviction_policy="evict_last") + du_val * dt,
++        mask=mask,
++    )
++    tl.store(
++        v + base,
++        tl.load(v + base, mask=mask, eviction_policy="evict_last") + dv_val * dt,
++        mask=mask,
++    )
+ 
+ 
+ @dataclass
+@@ -90,11 +156,13 @@ def run_candidate(state: CandidateState, p, steps: int) -> CandidateState:
+         [p.D_u, p.D_v, p.F, p.k, p.dt, p.dx], dtype=state.U.dtype, device=state.U.device
+     )
+     grid = (triton.cdiv(nx, BLOCK), triton.cdiv(ny, BLOCK), triton.cdiv(nz, BLOCK))
++    calc_kw = dict(BLOCK=BLOCK, num_warps=16, num_stages=4)
++    upd_kw = dict(BLOCK=BLOCK, num_warps=16, num_stages=2)
+     for _ in range(steps):
+-        calculate_gs[grid](state.DU, state.DV, state.U, state.V, params, nx, ny, nz, BLOCK=BLOCK, num_warps=16)
+-        update_gs[grid](state.U, state.V, state.DU, state.DV, params, nx, ny, nz, BLOCK=BLOCK, num_warps=16)
++        calculate_gs[grid](state.DU, state.DV, state.U, state.V, params, nx, ny, nz, **calc_kw)
++        update_gs[grid](state.U, state.V, state.DU, state.DV, params, nx, ny, nz, **upd_kw)
+     return state
+ 
+ 
+ def candidate_fields(state: CandidateState) -> tuple[np.ndarray, np.ndarray]:
+-    return state.U.detach().cpu().numpy(), state.V.detach().cpu().numpy()
++    return state.U.detach().cpu().numpy(), state.V.detach().cpu().numpy()
+\ No newline at end of file

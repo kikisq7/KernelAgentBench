@@ -1,0 +1,525 @@
+diff --git a/rust/gray_scott_3d/src/candidate.rs b/rust/gray_scott_3d/src/candidate.rs
+index a28f605..648a8df 100644
+--- a/rust/gray_scott_3d/src/candidate.rs
++++ b/rust/gray_scott_3d/src/candidate.rs
+@@ -1,20 +1,249 @@
+-use rayon::prelude::*;
++//! Optimized 3D Gray-Scott candidate.
++//!
++//! * Per-cell arithmetic is exactly the baseline's (same operation order, no
++//!   FMA contraction), so results are bit-identical; the row kernel is
++//!   written so it vectorizes without runtime alias checks.
++//! * Out-of-place ping-pong buffers: level `L` lives in buffer `L % 2`.
++//!   Ghosts are present in both buffers and never written.
++//! * Barrier-free dataflow wavefront. A task is (level L, plane z, y-chunk c).
++//!   It may run once (L-1) is complete on planes z-1..z+1 and chunks c-1..c+1;
++//!   that RAW condition also guarantees that every reader of the level L-2
++//!   values it overwrites has finished. Tasks are handed out from one ticket
++//!   counter in skewed order s = z + 2*(L - L0) over bands of `B` levels, so
++//!   every dependency has a smaller ticket (no deadlock), there is no
++//!   redundant halo work, the active window is ~2B+3 planes (L2-resident),
++//!   and main memory is streamed once per band instead of once per step.
+ 
+-use crate::{index, set_threads, Fields, Params, Scalar};
++use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+ 
+-fn laplacian<T: Scalar>(a: &[T], x: usize, y: usize, z: usize, nx: usize, ny: usize, dx: T) -> T {
+-    let two = T::from_f64(2.0);
+-    let center = a[index(x, y, z, nx, ny)];
+-    let d_ax = (a[index(x - 1, y, z, nx, ny)] - (two * center) + a[index(x + 1, y, z, nx, ny)]) / dx;
+-    let d_ay = (a[index(x, y - 1, z, nx, ny)] - (two * center) + a[index(x, y + 1, z, nx, ny)]) / dx;
+-    let d_az = (a[index(x, y, z - 1, nx, ny)] - (two * center) + a[index(x, y, z + 1, nx, ny)]) / dx;
+-    (d_ax + d_ay) + d_az
+-}
++use crate::{set_threads, Fields, Params, Scalar};
+ 
+ pub fn run(fields: &mut Fields, params: &Params, steps: usize, threads: usize) {
+     run_slice(&mut fields.u, &mut fields.v, fields.nx, fields.ny, fields.nz, params, steps, threads);
+ }
+ 
++#[derive(Clone, Copy)]
++struct Coef<T> {
++    d_u: T,
++    d_v: T,
++    feed: T,
++    fk: T,
++    dt: T,
++    dx: T,
++    one: T,
++    two: T,
++}
++
++impl<T: Scalar> Coef<T> {
++    fn new(p: &Params) -> Self {
++        let feed = T::from_f64(p.f);
++        Coef {
++            d_u: T::from_f64(p.d_u),
++            d_v: T::from_f64(p.d_v),
++            feed,
++            fk: feed + T::from_f64(p.k),
++            dt: T::from_f64(p.dt),
++            dx: T::from_f64(p.dx),
++            one: T::from_f64(1.0),
++            two: T::from_f64(2.0),
++        }
++    }
++}
++
++/// Row inputs: center, y-1, y+1, z-1, z+1 (each `nx` valid elements).
++#[derive(Clone, Copy)]
++struct Rows<T> {
++    c: *const T,
++    s: *const T,
++    n: *const T,
++    b: *const T,
++    t: *const T,
++}
++
++/// One cell, in exactly the baseline's operation order. With `UNIT`
++/// (dx == 1 and dt == 1) the divisions by dx and multiplication by dt are
++/// skipped; both are exact identities in IEEE arithmetic.
++#[inline(always)]
++unsafe fn cell<T: Scalar, const UNIT: bool>(k: &Coef<T>, u: &Rows<T>, v: &Rows<T>, x: usize) -> (T, T) {
++    let cu = *u.c.add(x);
++    let cv = *v.c.add(x);
++    let cu2 = k.two * cu;
++    let cv2 = k.two * cv;
++    let (lu, lv) = if UNIT {
++        (
++            (((*u.c.add(x - 1) - cu2) + *u.c.add(x + 1)) + ((*u.s.add(x) - cu2) + *u.n.add(x)))
++                + ((*u.b.add(x) - cu2) + *u.t.add(x)),
++            (((*v.c.add(x - 1) - cv2) + *v.c.add(x + 1)) + ((*v.s.add(x) - cv2) + *v.n.add(x)))
++                + ((*v.b.add(x) - cv2) + *v.t.add(x)),
++        )
++    } else {
++        let dx = k.dx;
++        (
++            (((*u.c.add(x - 1) - cu2) + *u.c.add(x + 1)) / dx + ((*u.s.add(x) - cu2) + *u.n.add(x)) / dx)
++                + ((*u.b.add(x) - cu2) + *u.t.add(x)) / dx,
++            (((*v.c.add(x - 1) - cv2) + *v.c.add(x + 1)) / dx + ((*v.s.add(x) - cv2) + *v.n.add(x)) / dx)
++                + ((*v.b.add(x) - cv2) + *v.t.add(x)) / dx,
++        )
++    };
++    let uvv = cu * (cv * cv);
++    let du = k.d_u * lu - uvv + k.feed * (k.one - cu);
++    let dv = k.d_v * lv + uvv - k.fk * cv;
++    if UNIT {
++        (cu + du, cv + dv)
++    } else {
++        (cu + du * k.dt, cv + dv * k.dt)
++    }
++}
++
++/// Update interior cells x in [1, nx-1) of one row.
++///
++/// SAFETY: every input pointer addresses `nx` readable elements, outputs
++/// address `nx` writable elements, outputs do not overlap any input.
++#[inline(always)]
++unsafe fn row<T: Scalar, const UNIT: bool>(k: &Coef<T>, u: Rows<T>, v: Rows<T>, ou: *mut T, ov: *mut T, nx: usize) {
++    let sl = |p: *const T| std::slice::from_raw_parts(p, nx);
++    row_kernel::<T, UNIT>(
++        k,
++        [sl(u.c), sl(u.s), sl(u.n), sl(u.b), sl(u.t)],
++        [sl(v.c), sl(v.s), sl(v.n), sl(v.b), sl(v.t)],
++        std::slice::from_raw_parts_mut(ou, nx),
++        std::slice::from_raw_parts_mut(ov, nx),
++    );
++}
++
++/// Out-of-line so the `&mut` outputs carry `noalias`: the loop then
++/// vectorizes without runtime overlap checks.
++#[inline(never)]
++fn row_kernel<T: Scalar, const UNIT: bool>(k: &Coef<T>, u: [&[T]; 5], v: [&[T]; 5], ou: &mut [T], ov: &mut [T]) {
++    let nx = ou.len();
++    assert!(nx >= 3 && ov.len() == nx);
++    for r in u.iter().chain(v.iter()) {
++        assert!(r.len() == nx);
++    }
++    let ur = Rows { c: u[0].as_ptr(), s: u[1].as_ptr(), n: u[2].as_ptr(), b: u[3].as_ptr(), t: u[4].as_ptr() };
++    let vr = Rows { c: v[0].as_ptr(), s: v[1].as_ptr(), n: v[2].as_ptr(), b: v[3].as_ptr(), t: v[4].as_ptr() };
++    let (pu, pv) = (ou.as_mut_ptr(), ov.as_mut_ptr());
++    for x in 1..nx - 1 {
++        // SAFETY: x-1, x, x+1 < nx for every row (asserted above).
++        unsafe {
++            let (a, b) = cell::<T, UNIT>(k, &ur, &vr, x);
++            *pu.add(x) = a;
++            *pv.add(x) = b;
++        }
++    }
++}
++
++
++/// True only for `f64` itself (size and name both match).
++fn is_f64<T>() -> bool {
++    std::mem::size_of::<T>() == 8 && std::any::type_name::<T>() == "f64"
++}
++
++#[cfg(target_arch = "aarch64")]
++mod neon {
++    use super::Coef;
++    use std::arch::aarch64::*;
++
++    #[derive(Clone, Copy)]
++    struct C {
++        two: float64x2_t,
++        one: float64x2_t,
++        d_u: float64x2_t,
++        d_v: float64x2_t,
++        feed: float64x2_t,
++        fk: float64x2_t,
++    }
++
++    /// Stage 1 for cells x, x+1: centre values and both Laplacians.
++    #[inline(always)]
++    unsafe fn lap2(k: C, su: *const f64, sv: *const f64, o: usize, nx: usize, plane: usize) -> [float64x2_t; 4] {
++        let cu = vld1q_f64(su.add(o));
++        let cv = vld1q_f64(sv.add(o));
++        let cu2 = vmulq_f64(k.two, cu);
++        let cv2 = vmulq_f64(k.two, cv);
++        let ux = vaddq_f64(vsubq_f64(vld1q_f64(su.add(o - 1)), cu2), vld1q_f64(su.add(o + 1)));
++        let uy = vaddq_f64(vsubq_f64(vld1q_f64(su.add(o - nx)), cu2), vld1q_f64(su.add(o + nx)));
++        let uz = vaddq_f64(vsubq_f64(vld1q_f64(su.add(o - plane)), cu2), vld1q_f64(su.add(o + plane)));
++        let vx = vaddq_f64(vsubq_f64(vld1q_f64(sv.add(o - 1)), cv2), vld1q_f64(sv.add(o + 1)));
++        let vy = vaddq_f64(vsubq_f64(vld1q_f64(sv.add(o - nx)), cv2), vld1q_f64(sv.add(o + nx)));
++        let vz = vaddq_f64(vsubq_f64(vld1q_f64(sv.add(o - plane)), cv2), vld1q_f64(sv.add(o + plane)));
++        [cu, cv, vaddq_f64(vaddq_f64(ux, uy), uz), vaddq_f64(vaddq_f64(vx, vy), vz)]
++    }
++
++    /// Stage 2: reaction and update, in the baseline's operation order
++    /// (dx == dt == 1, so those identities are dropped).
++    #[inline(always)]
++    unsafe fn react2(k: C, s: [float64x2_t; 4], du: *mut f64, dv: *mut f64, o: usize) {
++        let [cu, cv, lu, lv] = s;
++        let uvv = vmulq_f64(cu, vmulq_f64(cv, cv));
++        let ddu = vaddq_f64(vsubq_f64(vmulq_f64(k.d_u, lu), uvv), vmulq_f64(k.feed, vsubq_f64(k.one, cu)));
++        let ddv = vsubq_f64(vaddq_f64(vmulq_f64(k.d_v, lv), uvv), vmulq_f64(k.fk, cv));
++        vst1q_f64(du.add(o), vaddq_f64(cu, ddu));
++        vst1q_f64(dv.add(o), vaddq_f64(cv, ddv));
++    }
++
++    /// Update interior cells of `rows` consecutive rows starting at linear
++    /// offset `o0` (which is x = 0 of the first row).
++    ///
++    /// SAFETY: requires nx >= 4; all rows are interior rows of an interior
++    /// plane; destinations do not overlap sources.
++    #[allow(clippy::too_many_arguments)]
++    #[inline(never)]
++    pub unsafe fn block(
++        k: &Coef<f64>,
++        su: *const f64,
++        sv: *const f64,
++        du: *mut f64,
++        dv: *mut f64,
++        o0: usize,
++        rows: usize,
++        nx: usize,
++        plane: usize,
++    ) {
++        let k = C {
++            two: vdupq_n_f64(k.two),
++            one: vdupq_n_f64(k.one),
++            d_u: vdupq_n_f64(k.d_u),
++            d_v: vdupq_n_f64(k.d_v),
++            feed: vdupq_n_f64(k.feed),
++            fk: vdupq_n_f64(k.fk),
++        };
++        let end = nx - 1; // exclusive end of interior x
++        // Pairs start at 1, 3, 5, ...; an odd interior count recomputes the
++        // overlapping pair ending at end-1 (same inputs, same values; outputs
++        // never alias inputs).
++        let np = (end - 1).div_ceil(2);
++        let at = |i: usize| (1 + 2 * i).min(end - 2);
++        for r in 0..rows {
++            let base = o0 + r * nx;
++            // Software pipeline: Laplacians of pair i+1 overlap the reaction
++            // of pair i, shortening the dependency chain seen by the core.
++            let mut prev = lap2(k, su, sv, base + at(0), nx, plane);
++            let mut i = 1;
++            while i + 2 <= np {
++                let a = lap2(k, su, sv, base + at(i), nx, plane);
++                react2(k, prev, du, dv, base + at(i - 1));
++                let b = lap2(k, su, sv, base + at(i + 1), nx, plane);
++                react2(k, a, du, dv, base + at(i));
++                prev = b;
++                i += 2;
++            }
++            if i < np {
++                let a = lap2(k, su, sv, base + at(i), nx, plane);
++                react2(k, prev, du, dv, base + at(i - 1));
++                prev = a;
++                i += 1;
++            }
++            react2(k, prev, du, dv, base + at(i - 1));
++        }
++    }
++}
++
++struct SendPtr<T>(*mut T);
++unsafe impl<T> Send for SendPtr<T> {}
++unsafe impl<T> Sync for SendPtr<T> {}
++
++#[allow(clippy::too_many_arguments)]
+ pub fn run_slice<T: Scalar>(
+     u: &mut [T],
+     v: &mut [T],
+@@ -25,78 +254,201 @@ pub fn run_slice<T: Scalar>(
+     steps: usize,
+     threads: usize,
+ ) {
+-    let d_u = T::from_f64(params.d_u);
+-    let d_v = T::from_f64(params.d_v);
+-    let feed = T::from_f64(params.f);
+-    let kill = T::from_f64(params.k);
+-    let dt = T::from_f64(params.dt);
+-    let dx = T::from_f64(params.dx);
+-    for _ in 0..steps {
+-        step(u, v, nx, ny, nz, d_u, d_v, feed, kill, dt, dx, threads);
++    if threads > 0 {
++        set_threads(threads);
++    }
++    let len = nx * ny * nz;
++    assert!(u.len() >= len && v.len() >= len);
++    if steps == 0 || nx < 3 || ny < 3 || nz < 3 {
++        return;
+     }
++    let (u, v) = (&mut u[..len], &mut v[..len]);
++    if params.dx == 1.0 && params.dt == 1.0 {
++        solve::<T, true>(u, v, nx, ny, nz, params, steps);
++    } else {
++        solve::<T, false>(u, v, nx, ny, nz, params, steps);
++    }
++}
++
++/// One "levels completed" counter per (plane, chunk), padded to its own
++/// cache line (128 B on Apple cores).
++#[repr(align(128))]
++struct Done(AtomicU32);
++
++#[derive(Clone, Copy)]
++struct Task {
++    level: u32,
++    z: u32,
++    c: u32,
+ }
+ 
+-fn step<T: Scalar>(
++fn env_or(name: &str, default: usize) -> usize {
++    std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
++}
++
++/// Copy the ghost cells of `src` (all six faces) into `dst`.
++fn copy_ghosts<T: Copy>(src: &[T], dst: &mut [T], nx: usize, ny: usize, nz: usize) {
++    let plane = nx * ny;
++    dst[..plane].copy_from_slice(&src[..plane]);
++    dst[(nz - 1) * plane..].copy_from_slice(&src[(nz - 1) * plane..]);
++    for z in 1..nz - 1 {
++        let p = z * plane;
++        dst[p..p + nx].copy_from_slice(&src[p..p + nx]);
++        let q = p + (ny - 1) * nx;
++        dst[q..q + nx].copy_from_slice(&src[q..q + nx]);
++        for y in 1..ny - 1 {
++            let r = p + y * nx;
++            dst[r] = src[r];
++            dst[r + nx - 1] = src[r + nx - 1];
++        }
++    }
++}
++
++fn solve<T: Scalar, const UNIT: bool>(
+     u: &mut [T],
+     v: &mut [T],
+     nx: usize,
+     ny: usize,
+     nz: usize,
+-    d_u: T,
+-    d_v: T,
+-    feed: T,
+-    kill: T,
+-    dt: T,
+-    dx: T,
+-    threads: usize,
++    params: &Params,
++    steps: usize,
+ ) {
+-    if threads > 0 {
+-        set_threads(threads);
+-    }
++    let k = Coef::<T>::new(params);
++    // Hand-vectorized NEON path for f64 with dx == dt == 1 (same operation
++    // order as the baseline, so still bit-identical).
++    #[cfg(target_arch = "aarch64")]
++    let use_neon = UNIT && is_f64::<T>() && nx >= 4;
++    #[cfg(target_arch = "aarch64")]
++    let kn = Coef::<f64>::new(params);
++    let len = nx * ny * nz;
+     let plane = nx * ny;
+-    let one = T::from_f64(1.0);
+-    let mut du = vec![T::from_f64(0.0); u.len()];
+-    let mut dv = vec![T::from_f64(0.0); v.len()];
+-    {
+-        let u = u.as_ref();
+-        let v = v.as_ref();
+-        du.par_chunks_mut(plane)
+-            .zip(dv.par_chunks_mut(plane))
+-            .enumerate()
+-            .for_each(|(z, (du_slab, dv_slab))| {
+-                if z == 0 || z + 1 == nz {
+-                    return;
++    let (iy, iz) = (ny - 2, nz - 2);
++
++    // y-chunks per plane: enough tasks per wavefront for 4 workers without
++    // making tasks tiny.
++    let nch = env_or("GS_NC", (iy * nx).div_ceil(4096).clamp(1, 4)).clamp(1, iy);
++    let rows_per = iy.div_ceil(nch);
++    let nch = iy.div_ceil(rows_per);
++
++    // Band depth: keep the active window (~2B+3 planes of 4 arrays) within
++    // a few MB of the shared L2.
++    let plane_bytes = 4 * plane * std::mem::size_of::<T>();
++    let auto_b = ((6usize << 20) / plane_bytes.max(1)).saturating_sub(3) / 2;
++    let band = env_or("GS_B", auto_b.clamp(2, 16)).clamp(1, steps);
++
++    // Ticket order: bands of `band` levels; within a band, waves s = z' + 2j
++    // (z' = z - 1, j = level offset), then level offset, then chunk.
++    let mut tasks: Vec<Task> = Vec::with_capacity(steps * iz * nch);
++    let mut l0 = 1;
++    while l0 <= steps {
++        let bl = band.min(steps + 1 - l0);
++        for s in 0..iz + 2 * (bl - 1) {
++            for j in 0..bl {
++                if s < 2 * j || s - 2 * j >= iz {
++                    continue;
+                 }
+-                for y in 1..ny - 1 {
+-                    for x in 1..nx - 1 {
+-                        let local = x + nx * y;
+-                        let lap_u = laplacian(u, x, y, z, nx, ny, dx);
+-                        let lap_v = laplacian(v, x, y, z, nx, ny, dx);
+-                        let cell_u = u[index(x, y, z, nx, ny)];
+-                        let cell_v = v[index(x, y, z, nx, ny)];
+-                        let uvv = cell_u * (cell_v * cell_v);
+-                        du_slab[local] = d_u * lap_u - uvv + feed * (one - cell_u);
+-                        dv_slab[local] = d_v * lap_v + uvv - (feed + kill) * cell_v;
+-                    }
++                let z = (s - 2 * j + 1) as u32;
++                for c in 0..nch {
++                    tasks.push(Task { level: (l0 + j) as u32, z, c: c as u32 });
+                 }
+-            });
+-    }
+-    let du = du.as_slice();
+-    let dv = dv.as_slice();
+-    u.par_chunks_mut(plane)
+-        .zip(v.par_chunks_mut(plane))
+-        .enumerate()
+-        .for_each(|(z, (u_slab, v_slab))| {
+-            if z == 0 || z + 1 == nz {
+-                return;
+             }
+-            for y in 1..ny - 1 {
+-                for x in 1..nx - 1 {
+-                    let local = x + nx * y;
+-                    let global = z * plane + local;
+-                    u_slab[local] = u_slab[local] + du[global] * dt;
+-                    v_slab[local] = v_slab[local] + dv[global] * dt;
++        }
++        l0 += bl;
++    }
++    debug_assert_eq!(tasks.len(), steps * iz * nch);
++
++    // Second buffer: only ghosts need initializing; every interior cell of
++    // level L is written before it is read.
++    let mut u2 = vec![k.dt - k.dt; len];
++    let mut v2 = vec![k.dt - k.dt; len];
++    copy_ghosts(u, &mut u2, nx, ny, nz);
++    copy_ghosts(v, &mut v2, nx, ny, nz);
++    let bufs = [
++        (SendPtr(u.as_mut_ptr()), SendPtr(v.as_mut_ptr())),
++        (SendPtr(u2.as_mut_ptr()), SendPtr(v2.as_mut_ptr())),
++    ];
++
++    // done[z * nch + c] = number of levels completed on (z, c).
++    let done: Vec<Done> = (0..nz * nch).map(|_| Done(AtomicU32::new(0))).collect();
++    let ticket = AtomicUsize::new(0);
++    let tasks = &tasks[..];
++    let done = &done[..];
++    let bufs = &bufs;
++
++    let stats = std::env::var("GS_STATS").is_ok();
++    let st: Vec<(f64,f64,usize)> = rayon::broadcast(|_ctx| { let t0=std::time::Instant::now(); let mut waitt=0.0f64; let mut ntask=0usize; loop {
++        let t = ticket.fetch_add(1, Ordering::Relaxed);
++        if t >= tasks.len() {
++            break;
++        }
++        ntask+=1; let tw=std::time::Instant::now();
++        let Task { level, z, c } = tasks[t];
++        let (z, c) = (z as usize, c as usize);
++        let need = level - 1;
++        // Wait for (level-1) on planes z-1..z+1 (interior only; ghost planes
++        // are constant) and chunks c-1..c+1.
++        let zlo = z.saturating_sub(1).max(1);
++        let zhi = (z + 1).min(nz - 2);
++        let clo = c.saturating_sub(1);
++        let chi = (c + 1).min(nch - 1);
++        for zz in zlo..=zhi {
++            for cc in clo..=chi {
++                let d = &done[zz * nch + cc].0;
++                let mut spins = 0u32;
++                while d.load(Ordering::Acquire) < need {
++                    if spins < 1 << 14 {
++                        std::hint::spin_loop();
++                        spins += 1;
++                    } else {
++                        std::thread::yield_now();
++                    }
+                 }
+             }
+-        });
++        }
++        waitt += tw.elapsed().as_secs_f64();
++        let (src, dst) = (&bufs[(need & 1) as usize], &bufs[(level & 1) as usize]);
++        let y0 = 1 + c * rows_per;
++        let y1 = (y0 + rows_per).min(ny - 1);
++        // SAFETY: the dependency wait above orders this task after all
++        // writers of the rows it reads and after all readers of the rows it
++        // overwrites; other tasks write disjoint rows concurrently.
++        unsafe {
++            let (su, sv) = (src.0 .0 as *const T, src.1 .0 as *const T);
++            let o0 = z * plane + y0 * nx;
++            #[cfg(target_arch = "aarch64")]
++            if use_neon {
++                neon::block(
++                    &kn,
++                    su as *const f64,
++                    sv as *const f64,
++                    dst.0 .0 as *mut f64,
++                    dst.1 .0 as *mut f64,
++                    o0,
++                    y1 - y0,
++                    nx,
++                    plane,
++                );
++                done[z * nch + c].0.store(level, Ordering::Release);
++                continue;
++            }
++            for y in y0..y1 {
++                let o = z * plane + y * nx;
++                row::<T, UNIT>(
++                    &k,
++                    Rows { c: su.add(o), s: su.add(o - nx), n: su.add(o + nx), b: su.add(o - plane), t: su.add(o + plane) },
++                    Rows { c: sv.add(o), s: sv.add(o - nx), n: sv.add(o + nx), b: sv.add(o - plane), t: sv.add(o + plane) },
++                    dst.0 .0.add(o),
++                    dst.1 .0.add(o),
++                    nx,
++                );
++            }
++        }
++        done[z * nch + c].0.store(level, Ordering::Release);
++    } (t0.elapsed().as_secs_f64(), waitt, ntask) });
++    if stats { eprintln!("{:?}", st.iter().map(|x| format!("tot {:.0} wait {:.0} n {}", x.0*1e3, x.1*1e3, x.2)).collect::<Vec<_>>()); }
++
++    if steps % 2 == 1 {
++        u.copy_from_slice(&u2);
++        v.copy_from_slice(&v2);
++    }
+ }

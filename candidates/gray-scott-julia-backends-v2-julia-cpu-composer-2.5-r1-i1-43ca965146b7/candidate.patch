@@ -1,0 +1,92 @@
+diff --git a/kernels/gray_scott/cpu/candidate.jl b/kernels/gray_scott/cpu/candidate.jl
+index 8848be3..73f8a3e 100644
+--- a/kernels/gray_scott/cpu/candidate.jl
++++ b/kernels/gray_scott/cpu/candidate.jl
+@@ -4,31 +4,59 @@ using Polyester
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# This file is the only source file coding agents may edit for the CPU backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
+-mutable struct CandidateState{A}
+-    u::A
+-    v::A
+-    u_next::A
+-    v_next::A
++mutable struct CandidateState{T}
++    u::Matrix{T}
++    v::Matrix{T}
++    u_next::Matrix{T}
++    v_next::Matrix{T}
+ end
+ 
+ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<:AbstractFloat}
+-    return CandidateState(copy(u), copy(v), copy(u), copy(v))
++    u = Matrix(u)
++    v = Matrix(v)
++    return CandidateState{T}(u, v, similar(u), similar(v))
++end
++
++@inline function copy_boundaries!(
++    u_next::Matrix{T},
++    v_next::Matrix{T},
++    u::Matrix{T},
++    v::Matrix{T},
++) where {T<:AbstractFloat}
++    height, width = size(u)
++    @inbounds for x in 1:width
++        u_next[1, x] = u[1, x]
++        u_next[height, x] = u[height, x]
++        v_next[1, x] = v[1, x]
++        v_next[height, x] = v[height, x]
++    end
++    @inbounds for y in 2:height - 1
++        u_next[y, 1] = u[y, 1]
++        u_next[y, width] = u[y, width]
++        v_next[y, 1] = v[y, 1]
++        v_next[y, width] = v[y, width]
++    end
++    return nothing
+ end
+ 
+ function step!(
+-    u_next::AbstractMatrix{T},
+-    v_next::AbstractMatrix{T},
+-    u::AbstractMatrix{T},
+-    v::AbstractMatrix{T},
++    u_next::Matrix{T},
++    v_next::Matrix{T},
++    u::Matrix{T},
++    v::Matrix{T},
+     p,
+ ) where {T<:AbstractFloat}
+-    copyto!(u_next, u)
+-    copyto!(v_next, v)
++    copy_boundaries!(u_next, v_next, u, v)
+     height, width = size(u)
+-    @batch for x in 2:width-1
+-        for y in 2:height-1
++    dt = p.dt
++    diffusion_u = p.diffusion_u
++    diffusion_v = p.diffusion_v
++    feed = p.feed
++    kill_p_feed = p.feed + p.kill
++    y_lo = 2
++    y_hi = height - 1
++    @inbounds @batch for x in 2:width - 1
++        @simd for y in y_lo:y_hi
+             u_center = u[y, x]
+             v_center = v[y, x]
+             lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+@@ -37,9 +65,9 @@ function step!(
+                     T(4) * v_center
+             reaction = u_center * v_center * v_center
+             u_next[y, x] = u_center +
+-                           p.dt * (p.diffusion_u * lap_u - reaction + p.feed * (one(T) - u_center))
++                           dt * (diffusion_u * lap_u - reaction + feed * (one(T) - u_center))
+             v_next[y, x] = v_center +
+-                           p.dt * (p.diffusion_v * lap_v + reaction - (p.feed + p.kill) * v_center)
++                           dt * (diffusion_v * lap_v + reaction - kill_p_feed * v_center)
+         end
+     end
+     return nothing

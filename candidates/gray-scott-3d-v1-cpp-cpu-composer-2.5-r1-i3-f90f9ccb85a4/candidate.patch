@@ -1,0 +1,156 @@
+diff --git a/cpp/gray_scott_3d/cpu/candidate.hpp b/cpp/gray_scott_3d/cpu/candidate.hpp
+index d202da5..58cb50c 100644
+--- a/cpp/gray_scott_3d/cpu/candidate.hpp
++++ b/cpp/gray_scott_3d/cpu/candidate.hpp
+@@ -10,17 +10,71 @@
+ namespace gray_scott_cpu_candidate {
+ 
+ template <typename Real>
+-inline Real laplacian(const Real* a, int x, int y, int z, Real dx, int nx, int ny) {
+-    const auto at = [&](int i, int j, int k) { return a[field_index(i, j, k, nx, ny)]; };
++inline void step_xy_row(
++    Real* __restrict__ pu,
++    Real* __restrict__ pv,
++    Real* __restrict__ pdu,
++    Real* __restrict__ pdv,
++    int nx,
++    int nxy,
++    Real d_u,
++    Real d_v,
++    Real feed,
++    Real feed_kill,
++    Real inv_dx
++) {
++    const int len = nx - 2;
+     const Real two = static_cast<Real>(2);
+-    const Real d_ax = (at(x - 1, y, z) - (two * at(x, y, z)) + at(x + 1, y, z)) / dx;
+-    const Real d_ay = (at(x, y - 1, z) - (two * at(x, y, z)) + at(x, y + 1, z)) / dx;
+-    const Real d_az = (at(x, y, z - 1) - (two * at(x, y, z)) + at(x, y, z + 1)) / dx;
+-    return (d_ax + d_ay) + d_az;
++    const Real one = static_cast<Real>(1);
++
++#pragma GCC ivdep
++#pragma clang loop vectorize(enable) interleave(enable)
++    for (int j = 0; j < len; ++j) {
++        const Real ui = pu[j];
++        const Real vi = pv[j];
++        const Real d_ux = (pu[j - 1] - (two * ui) + pu[j + 1]) * inv_dx;
++        const Real d_uy = (pu[j - nx] - (two * ui) + pu[j + nx]) * inv_dx;
++        const Real d_uz = (pu[j - nxy] - (two * ui) + pu[j + nxy]) * inv_dx;
++        const Real lap_u = (d_ux + d_uy) + d_uz;
++        const Real d_vx = (pv[j - 1] - (two * vi) + pv[j + 1]) * inv_dx;
++        const Real d_vy = (pv[j - nx] - (two * vi) + pv[j + nx]) * inv_dx;
++        const Real d_vz = (pv[j - nxy] - (two * vi) + pv[j + nxy]) * inv_dx;
++        const Real lap_v = (d_vx + d_vy) + d_vz;
++        const Real uvv = ui * (vi * vi);
++        pdu[j] = d_u * lap_u - uvv + feed * (one - ui);
++        pdv[j] = d_v * lap_v + uvv - feed_kill * vi;
++    }
++}
++
++template <typename Real>
++inline void update_xy_row(
++    Real* __restrict__ pu,
++    Real* __restrict__ pv,
++    const Real* __restrict__ pdu,
++    const Real* __restrict__ pdv,
++    int nx,
++    Real dt
++) {
++    const int len = nx - 2;
++#pragma GCC ivdep
++#pragma clang loop vectorize(enable) interleave(enable)
++    for (int j = 0; j < len; ++j) {
++        pu[j] += pdu[j] * dt;
++        pv[j] += pdv[j] * dt;
++    }
+ }
+ 
+ template <typename Real>
+-inline void calculate(Real* u, Real* v, const GrayScottParams& p, int nx, int ny, int nz) {
++inline void calculate(
++    Real* __restrict__ u,
++    Real* __restrict__ v,
++    Real* __restrict__ du,
++    Real* __restrict__ dv,
++    const GrayScottParams& p,
++    int nx,
++    int ny,
++    int nz
++) {
+     const Real d_u = static_cast<Real>(p.D_u);
+     const Real d_v = static_cast<Real>(p.D_v);
+     const Real feed = static_cast<Real>(p.F);
+@@ -28,36 +82,48 @@ inline void calculate(Real* u, Real* v, const GrayScottParams& p, int nx, int ny
+     const Real dt = static_cast<Real>(p.dt);
+     const Real dx = static_cast<Real>(p.dx);
+     const Real one = static_cast<Real>(1);
+-    const std::size_t count = static_cast<std::size_t>(nx) * ny * nz;
+-    std::unique_ptr<Real[]> du(new Real[count]);
+-    std::unique_ptr<Real[]> dv(new Real[count]);
++    const Real inv_dx = one / dx;
++    const Real feed_kill = feed + kill;
++
++    const int nxy = nx * ny;
++
+     threads_for(1, nz - 1, [&](int z) {
++        const int z_nxy = z * nxy;
+         for (int y = 1; y < ny - 1; ++y) {
+-            for (int x = 1; x < nx - 1; ++x) {
+-                const std::size_t i = field_index(x, y, z, nx, ny);
+-                const Real lap_u = laplacian(u, x, y, z, dx, nx, ny);
+-                const Real lap_v = laplacian(v, x, y, z, dx, nx, ny);
+-                const Real uvv = u[i] * (v[i] * v[i]);
+-                du[i] = d_u * lap_u - uvv + feed * (one - u[i]);
+-                dv[i] = d_v * lap_v + uvv - (feed + kill) * v[i];
+-            }
++            const int row = z_nxy + y * nx;
++            step_xy_row(
++                u + row + 1,
++                v + row + 1,
++                du + row + 1,
++                dv + row + 1,
++                nx,
++                nxy,
++                d_u,
++                d_v,
++                feed,
++                feed_kill,
++                inv_dx
++            );
+         }
+     });
++
+     threads_for(1, nz - 1, [&](int z) {
++        const int z_nxy = z * nxy;
+         for (int y = 1; y < ny - 1; ++y) {
+-            for (int x = 1; x < nx - 1; ++x) {
+-                const std::size_t i = field_index(x, y, z, nx, ny);
+-                u[i] += du[i] * dt;
+-                v[i] += dv[i] * dt;
+-            }
++            const int row = z_nxy + y * nx;
++            update_xy_row(u + row + 1, v + row + 1, du + row + 1, dv + row + 1, nx, dt);
+         }
+     });
+ }
+ 
+ template <typename Real>
+ inline void run_buffer(Real* u, Real* v, int nx, int ny, int nz, const GrayScottParams& p, int steps) {
++    const std::size_t count = static_cast<std::size_t>(nx) * ny * nz;
++    std::unique_ptr<Real[]> delta(new Real[2 * count]);
++    Real* du = delta.get();
++    Real* dv = delta.get() + count;
+     for (int step = 0; step < steps; ++step) {
+-        calculate(u, v, p, nx, ny, nz);
++        calculate(u, v, du, dv, p, nx, ny, nz);
+     }
+ }
+ 
+@@ -65,4 +131,4 @@ inline void run(GrayScottFields& fields, const GrayScottParams& p, int steps) {
+     run_buffer(fields.U.data(), fields.V.data(), fields.nx, fields.ny, fields.nz, p, steps);
+ }
+ 
+-}  // namespace gray_scott_cpu_candidate
++}  // namespace gray_scott_cpu_candidate
+\ No newline at end of file

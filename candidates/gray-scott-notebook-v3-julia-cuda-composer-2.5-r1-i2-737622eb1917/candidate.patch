@@ -1,0 +1,110 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index ca326d5..64a9a50 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -8,46 +8,35 @@ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
+-end
+-
+-function calculate_gs_cuda!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
++const TX = 32
++const TY = 8
+ 
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
+-    end
+-
+-    return
+-end
+-
+-function update_gs_cuda!(U, V, DU, DV, dt, nx, ny)
++function step_gs_cuda!(U, V, Un, Vn, D_u, D_v, F, k, dx, dt, nx, ny)
+     x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+     y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
++    (x > nx || y > ny) && return
+ 
+-    # Skip ghost cells on the boundaries
+     if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++        @inbounds u = U[x, y]
++        @inbounds v = V[x, y]
++        @inbounds ΔU =
++            (U[x - 1, y] - (2 * u) + U[x + 1, y] + U[x, y - 1] - (2 * u) + U[x, y + 1]) / dx
++        @inbounds ΔV =
++            (V[x - 1, y] - (2 * v) + V[x + 1, y] + V[x, y - 1] - (2 * v) + V[x, y + 1]) / dx
++        @inbounds uvv = u * (v ^ 2)
++        du = D_u * ΔU - uvv + F * (1 - u)
++        dv = D_v * ΔV + uvv - (F + k) * v
++        @inbounds Un[x, y] = u + du * dt
++        @inbounds Vn[x, y] = v + dv * dt
++    else
++        @inbounds Un[x, y] = U[x, y]
++        @inbounds Vn[x, y] = V[x, y]
+     end
+ 
+     return
+ end
+ 
+-struct CandidateState{A}
++mutable struct CandidateState{A}
+     U::A
+     V::A
+     DU::A
+@@ -55,7 +44,6 @@ struct CandidateState{A}
+ end
+ 
+ function prepare_candidate(U::AbstractMatrix{Float64}, V::AbstractMatrix{Float64})
+-    # Transfer to the GPU
+     U_gpu = CuArray(U)
+     V_gpu = CuArray(V)
+     return CandidateState(U_gpu, V_gpu, similar(U_gpu), similar(V_gpu))
+@@ -63,13 +51,26 @@ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
++    blocks = (cld(nx, TX), cld(ny, TY))
++    threads = (TX, TY)
++    dt = p.dt
+     for _ in 1:steps
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) calculate_gs_cuda!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny,
+-        )
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) update_gs_cuda!(
+-            state.U, state.V, state.DU, state.DV, p.dt, nx, ny,
++        @cuda threads=threads blocks=blocks step_gs_cuda!(
++            state.U,
++            state.V,
++            state.DU,
++            state.DV,
++            p.D_u,
++            p.D_v,
++            p.F,
++            p.k,
++            p.dx,
++            dt,
++            nx,
++            ny,
+         )
++        state.U, state.DU = state.DU, state.U
++        state.V, state.DV = state.DV, state.V
+     end
+     return state
+ end

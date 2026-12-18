@@ -1,0 +1,159 @@
+diff --git a/cpp/gray_scott/cpu/candidate.hpp b/cpp/gray_scott/cpu/candidate.hpp
+index 7e4073a..e3fcc09 100644
+--- a/cpp/gray_scott/cpu/candidate.hpp
++++ b/cpp/gray_scott/cpu/candidate.hpp
+@@ -3,7 +3,9 @@
+ #include "types.hpp"
+ 
+ #include <cstddef>
+-#include <memory>
++#include <cstring>
++#include <utility>
++#include <vector>
+ 
+ // Editable C++ CPU candidate. It starts identical to baseline.hpp, which is the
+ // scored reference for both speed and correctness. Keep
+@@ -11,53 +13,110 @@
+ 
+ namespace gray_scott_cpu_candidate {
+ 
+-inline double laplacian(const double* A, int x, int y, double dx, int nx) {
+-    const auto at = [A, nx](int i, int j) { return A[i + static_cast<std::size_t>(nx) * j]; };
+-    const double DAx = (at(x - 1, y) - (2 * at(x, y)) + at(x + 1, y)) / dx;
+-    const double DAy = (at(x, y - 1) - (2 * at(x, y)) + at(x, y + 1)) / dx;
+-    return DAx + DAy;
++inline void copy_fixed_boundary(
++    const double* U,
++    const double* V,
++    double* Un,
++    double* Vn,
++    int nx,
++    int ny
++) {
++    const std::size_t ncols = static_cast<std::size_t>(nx);
++    const std::size_t row_bytes = ncols * sizeof(double);
++    const std::size_t last_row = ncols * static_cast<std::size_t>(ny - 1);
++    std::memcpy(Un, U, row_bytes);
++    std::memcpy(Vn, V, row_bytes);
++    std::memcpy(Un + last_row, U + last_row, row_bytes);
++    std::memcpy(Vn + last_row, V + last_row, row_bytes);
++    for (int y = 1; y < ny - 1; ++y) {
++        const std::size_t row = ncols * static_cast<std::size_t>(y);
++        const std::size_t right = row + ncols - 1;
++        Un[row] = U[row];
++        Vn[row] = V[row];
++        Un[right] = U[right];
++        Vn[right] = V[right];
++    }
+ }
+ 
+-inline void calculate_gs_cpu_mt(
+-    double* U, double* V, double D_u, double D_v, double F, double k, double dt, double dx,
+-    int nx, int ny
++#if defined(__GNUC__) || defined(__clang__)
++#define GS_RESTRICT __restrict__
++#elif defined(_MSC_VER)
++#define GS_RESTRICT __restrict
++#else
++#define GS_RESTRICT
++#endif
++
++inline void step_gray_scott(
++    const double* GS_RESTRICT U,
++    const double* GS_RESTRICT V,
++    double* GS_RESTRICT Un,
++    double* GS_RESTRICT Vn,
++    double D_u,
++    double D_v,
++    double F,
++    double Fpk,
++    double dt,
++    double inv_dx,
++    int nx,
++    int ny
+ ) {
+-    const std::size_t count = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+-    // Allocate U and V temporaries for updates
+-    std::unique_ptr<double[]> DU(new double[count]);
+-    std::unique_ptr<double[]> DV(new double[count]);
++    copy_fixed_boundary(U, V, Un, Vn, nx, ny);
+ 
+-    // Compute diffusion and concentration fields changes
+     threads_for(1, ny - 1, [&](int y) {
+-        for (int x = 1; x < nx - 1; ++x) {
+-            const std::size_t i = x + static_cast<std::size_t>(nx) * y;
+-            // Compute diffusion
+-            const double DeltaU = laplacian(U, x, y, dx, nx);
+-            const double DeltaV = laplacian(V, x, y, dx, nx);
+-
+-            // Compute concentration fields changes
+-            const double UVV = U[i] * (V[i] * V[i]);
+-            DU[i] = D_u * DeltaU - UVV + F * (1 - U[i]);
+-            DV[i] = D_v * DeltaV + UVV - (F + k) * V[i];
+-        }
+-    });
++        const int row = nx * y;
++        const double* GS_RESTRICT U_row = U + row;
++        const double* GS_RESTRICT V_row = V + row;
++        const double* GS_RESTRICT U_n = U_row - nx;
++        const double* GS_RESTRICT U_s = U_row + nx;
++        const double* GS_RESTRICT V_n = V_row - nx;
++        const double* GS_RESTRICT V_s = V_row + nx;
++        double* GS_RESTRICT Un_row = Un + row;
++        double* GS_RESTRICT Vn_row = Vn + row;
+ 
+-    // Update concentration fields
+-    threads_for(1, ny - 1, [&](int y) {
+         for (int x = 1; x < nx - 1; ++x) {
+-            const std::size_t i = x + static_cast<std::size_t>(nx) * y;
+-            U[i] += DU[i] * dt;
+-            V[i] += DV[i] * dt;
++            const double u = U_row[x];
++            const double v = V_row[x];
++            const double lapU = (U_row[x - 1] + U_row[x + 1] + U_n[x] + U_s[x] - (4 * u)) * inv_dx;
++            const double lapV = (V_row[x - 1] + V_row[x + 1] + V_n[x] + V_s[x] - (4 * v)) * inv_dx;
++
++            const double UVV = u * (v * v);
++            Un_row[x] = u + (D_u * lapU - UVV + F * (1 - u)) * dt;
++            Vn_row[x] = v + (D_v * lapV + UVV - Fpk * v) * dt;
+         }
+     });
+ }
+ 
+ inline void run(CpuGrayScottState& state, const GrayScottParams& p, int steps) {
++    const int nx = state.nx;
++    const int ny = state.ny;
++
++    static std::vector<double> scratch_u;
++    static std::vector<double> scratch_v;
++    const std::size_t count = state.U.size();
++    if (scratch_u.size() != count) {
++        scratch_u.resize(count);
++        scratch_v.resize(count);
++    }
++
++    double* u_cur = state.U.data();
++    double* v_cur = state.V.data();
++    double* u_nxt = scratch_u.data();
++    double* v_nxt = scratch_v.data();
++
++    const double inv_dx = 1.0 / p.dx;
++    const double Fpk = p.F + p.k;
++
+     for (int step = 0; step < steps; ++step) {
+-        calculate_gs_cpu_mt(
+-            state.U.data(), state.V.data(), p.D_u, p.D_v, p.F, p.k, p.dt, p.dx,
+-            state.nx, state.ny
++        step_gray_scott(
++            u_cur, v_cur, u_nxt, v_nxt, p.D_u, p.D_v, p.F, Fpk, p.dt, inv_dx, nx, ny
+         );
++        std::swap(u_cur, u_nxt);
++        std::swap(v_cur, v_nxt);
++    }
++
++    if (u_cur != state.U.data()) {
++        state.U.swap(scratch_u);
++        state.V.swap(scratch_v);
+     }
+ }
+ 

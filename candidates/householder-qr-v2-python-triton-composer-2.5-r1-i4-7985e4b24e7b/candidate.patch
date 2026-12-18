@@ -1,0 +1,108 @@
+diff --git a/qr/optimized/python/gpu/candidate.py b/qr/optimized/python/gpu/candidate.py
+index 58a813b..9fbc794 100644
+--- a/qr/optimized/python/gpu/candidate.py
++++ b/qr/optimized/python/gpu/candidate.py
+@@ -26,30 +26,49 @@ import torch
+ import triton
+ import triton.language as tl
+ 
+-BLOCK = 64
+ 
++def _torch_dtype(np_dtype) -> torch.dtype:
++    return torch.float32 if np_dtype == np.float32 else torch.float64
+ 
++
++def _grid_apply(args: dict) -> tuple[int]:
++    return (triton.cdiv(args["ncol"] - args["k"], args["BLOCK"]),)
++
++
++@triton.autotune(
++    configs=[
++        triton.Config({"BLOCK": 64}, num_warps=2, num_stages=2),
++        triton.Config({"BLOCK": 128}, num_warps=4, num_stages=3),
++        triton.Config({"BLOCK": 256}, num_warps=8, num_stages=4),
++        triton.Config({"BLOCK": 512}, num_warps=8, num_stages=4),
++    ],
++    key=["length"],
++)
+ @triton.jit
+-def apply_householder(B, v, ld, ncols, k, length, BLOCK: tl.constexpr):
+-    j = k + tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)       # one lane per active column
+-    mask = j < ncols
++def apply_householder(B, v, ld, ncol, k, length, BLOCK: tl.constexpr):
++    j = k + tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = j < ncol
+     d = tl.zeros([BLOCK], dtype=B.dtype.element_ty)
+     for i in range(0, length):
+-        d += tl.load(v + i) * tl.load(B + (k + i) * ld + j, mask=mask, other=0.0)
++        vi = tl.load(v + i)
++        d += vi * tl.load(B + (k + i) * ld + j, mask=mask, other=0.0)
++    two_d = 2.0 * d
+     for i in range(0, length):
++        vi = tl.load(v + i)
+         cell = B + (k + i) * ld + j
+-        tl.store(cell, tl.load(cell, mask=mask, other=0.0) - 2 * d * tl.load(v + i), mask=mask)
++        tl.store(cell, tl.load(cell, mask=mask, other=0.0) - two_d * vi, mask=mask)
+ 
+ 
+-def reflector(column: torch.Tensor) -> torch.Tensor:
+-    """Unit reflector for the active column; all zeros when the column is zero."""
+-    s = torch.linalg.vector_norm(column)
++def reflector_into(v: torch.Tensor, column: torch.Tensor) -> None:
++    """Identical math to baseline ``reflector``; writes into preallocated ``v``."""
++    v.copy_(column)
++    s = torch.linalg.vector_norm(v)
+     nonzero = s > 0
+     one = torch.ones_like(s)
+-    v = column / torch.where(nonzero, s, one)
+-    v[0] += torch.copysign(one, v[0])               # avoid cancellation
+-    v = v / torch.linalg.vector_norm(v)
+-    return torch.where(nonzero, v, torch.zeros_like(v))
++    v.div_(torch.where(nonzero, s, one))
++    v[0].add_(torch.copysign(one, v[0]))
++    v.div_(torch.linalg.vector_norm(v))
++    v.copy_(torch.where(nonzero, v, torch.zeros_like(v)))
+ 
+ 
+ @dataclass
+@@ -57,6 +76,7 @@ class CandidateState:
+     m: int
+     n: int
+     B: torch.Tensor
++    v: torch.Tensor
+ 
+ 
+ def prepare_candidate(A: np.ndarray) -> CandidateState:
+@@ -64,17 +84,20 @@ def prepare_candidate(A: np.ndarray) -> CandidateState:
+     m, n = A.shape
+     augmented = np.concatenate([np.ascontiguousarray(A, dtype=dtype), np.eye(m, dtype=dtype)], axis=1)
+     B = torch.from_numpy(np.ascontiguousarray(augmented)).to("cuda")
++    v = torch.empty(m, dtype=_torch_dtype(dtype), device="cuda")
+     torch.cuda.synchronize()
+-    return CandidateState(m, n, B)
++    return CandidateState(m, n, B, v)
+ 
+ 
+ def run_candidate(state: CandidateState) -> CandidateState:
+     B = state.B
++    vbuf = state.v
+     ld = B.shape[1]
+-    for k in range(min(state.m, state.n)):
+-        v = reflector(B[k:, k].clone())             # independent copy on the GPU
+-        grid = (triton.cdiv(ld - k, BLOCK),)
+-        apply_householder[grid](B, v, ld, ld, k, state.m - k, BLOCK=BLOCK, num_warps=2)
++    limit = min(state.m, state.n)
++    for k in range(limit):
++        length = state.m - k
++        reflector_into(vbuf[:length], B[k : k + length, k])
++        apply_householder[_grid_apply](B, vbuf, ld, ld, k, length)
+     torch.cuda.synchronize()
+     return state
+ 
+@@ -82,4 +105,4 @@ def run_candidate(state: CandidateState) -> CandidateState:
+ def candidate_factors(state: CandidateState) -> tuple[np.ndarray, np.ndarray]:
+     result = state.B.detach().cpu().numpy()
+     n = state.n
+-    return np.ascontiguousarray(result[:, n:].T), np.triu(result[:, :n])
++    return np.ascontiguousarray(result[:, n:].T), np.triu(result[:, :n])
+\ No newline at end of file

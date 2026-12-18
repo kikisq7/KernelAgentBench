@@ -1,0 +1,107 @@
+diff --git a/python/gray_scott_3d/cpu/candidate.py b/python/gray_scott_3d/cpu/candidate.py
+index 768270e..02acc55 100644
+--- a/python/gray_scott_3d/cpu/candidate.py
++++ b/python/gray_scott_3d/cpu/candidate.py
+@@ -12,29 +12,30 @@ import numpy as np
+ from numba import njit, prange
+ 
+ 
+-@njit(fastmath=False)
+-def _laplacian(a, x, y, z, dx):
+-    # Integer 2 stays in the array dtype. A Python 2.0 would promote Float32 to Float64.
+-    center = a[z, y, x]
+-    d_ax = (a[z, y, x - 1] - (2 * center) + a[z, y, x + 1]) / dx
+-    d_ay = (a[z, y - 1, x] - (2 * center) + a[z, y + 1, x]) / dx
+-    d_az = (a[z - 1, y, x] - (2 * center) + a[z + 1, y, x]) / dx
+-    return (d_ax + d_ay) + d_az
+-
+-
+-@njit(parallel=True, fastmath=False)
+-def _calculate(u, v, d_u, d_v, f, k, dt, dx):
++@njit(parallel=True, fastmath=False, cache=True, boundscheck=False, nogil=True)
++def _reaction(u, v, du, dv, d_u, d_v, f, fk, dx):
+     nz, ny, nx = u.shape
+-    du = np.empty(u.shape, u.dtype)
+-    dv = np.empty(u.shape, u.dtype)
+     for z in prange(1, nz - 1):
+         for y in range(1, ny - 1):
+             for x in range(1, nx - 1):
+-                lap_u = _laplacian(u, x, y, z, dx)
+-                lap_v = _laplacian(v, x, y, z, dx)
+-                uvv = u[z, y, x] * (v[z, y, x] * v[z, y, x])
+-                du[z, y, x] = d_u * lap_u - uvv + f * (1 - u[z, y, x])
+-                dv[z, y, x] = d_v * lap_v + uvv - (f + k) * v[z, y, x]
++                u_c = u[z, y, x]
++                v_c = v[z, y, x]
++                d_ax_u = (u[z, y, x - 1] - (2 * u_c) + u[z, y, x + 1]) / dx
++                d_ay_u = (u[z, y - 1, x] - (2 * u_c) + u[z, y + 1, x]) / dx
++                d_az_u = (u[z - 1, y, x] - (2 * u_c) + u[z + 1, y, x]) / dx
++                lap_u = (d_ax_u + d_ay_u) + d_az_u
++                d_ax_v = (v[z, y, x - 1] - (2 * v_c) + v[z, y, x + 1]) / dx
++                d_ay_v = (v[z, y - 1, x] - (2 * v_c) + v[z, y + 1, x]) / dx
++                d_az_v = (v[z - 1, y, x] - (2 * v_c) + v[z + 1, y, x]) / dx
++                lap_v = (d_ax_v + d_ay_v) + d_az_v
++                uvv = u_c * (v_c * v_c)
++                du[z, y, x] = d_u * lap_u - uvv + f * (1 - u_c)
++                dv[z, y, x] = d_v * lap_v + uvv - fk * v_c
++
++
++@njit(parallel=True, fastmath=False, cache=True, boundscheck=False, nogil=True)
++def _apply(u, v, du, dv, dt):
++    nz, ny, nx = u.shape
+     for z in prange(1, nz - 1):
+         for y in range(1, ny - 1):
+             for x in range(1, nx - 1):
+@@ -42,25 +43,45 @@ def _calculate(u, v, d_u, d_v, f, k, dt, dx):
+                 v[z, y, x] += dv[z, y, x] * dt
+ 
+ 
++@njit(fastmath=False, cache=True, boundscheck=False, nogil=True)
++def _advance(u, v, du, dv, d_u, d_v, f, k, dt, dx, steps):
++    fk = f + k
++    for _ in range(steps):
++        _reaction(u, v, du, dv, d_u, d_v, f, fk, dx)
++        _apply(u, v, du, dv, dt)
++
++
+ @dataclass
+ class CandidateState:
+     U: np.ndarray
+     V: np.ndarray
++    DU: np.ndarray
++    DV: np.ndarray
+ 
+ 
+ def prepare_candidate(u: np.ndarray, v: np.ndarray) -> CandidateState:
+     dtype = np.float32 if u.dtype == np.float32 else np.float64
+-    return CandidateState(np.array(u, dtype=dtype, copy=True), np.array(v, dtype=dtype, copy=True))
++    u_arr = np.ascontiguousarray(np.array(u, dtype=dtype, copy=True))
++    v_arr = np.ascontiguousarray(np.array(v, dtype=dtype, copy=True))
++    return CandidateState(
++        u_arr,
++        v_arr,
++        np.empty_like(u_arr),
++        np.empty_like(v_arr),
++    )
+ 
+ 
+ def run_candidate(state: CandidateState, p, steps: int) -> CandidateState:
+     cast = state.U.dtype.type
+-    for _ in range(steps):
+-        _calculate(
+-            state.U, state.V, cast(p.D_u), cast(p.D_v), cast(p.F), cast(p.k), cast(p.dt), cast(p.dx)
+-        )
++    d_u = cast(p.D_u)
++    d_v = cast(p.D_v)
++    f = cast(p.F)
++    k = cast(p.k)
++    dt = cast(p.dt)
++    dx = cast(p.dx)
++    _advance(state.U, state.V, state.DU, state.DV, d_u, d_v, f, k, dt, dx, steps)
+     return state
+ 
+ 
+ def candidate_fields(state: CandidateState) -> tuple[np.ndarray, np.ndarray]:
+-    return state.U, state.V
++    return state.U, state.V
+\ No newline at end of file

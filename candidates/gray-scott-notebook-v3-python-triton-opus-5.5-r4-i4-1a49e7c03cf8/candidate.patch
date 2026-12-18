@@ -1,0 +1,865 @@
+diff --git a/python/gray_scott/gpu/candidate.py b/python/gray_scott/gpu/candidate.py
+index 0ca0edf..9f79ed2 100644
+--- a/python/gray_scott/gpu/candidate.py
++++ b/python/gray_scott/gpu/candidate.py
+@@ -1,98 +1,803 @@
+ """Editable candidate. It starts identical to baseline.py, which is the scored
+ reference for both speed and correctness. Keep prepare_candidate, run_candidate,
+ and candidate_fields.
++
++Optimizations relative to the two-pass notebook baseline:
++
++1. Fused, out-of-place (Jacobi / ping-pong) update: no DU/DV round trip through
++   memory. Every step-(n+1) value is computed from step-n values only; ghost
++   cells are copied unchanged.
++2. Cheaper (algebraically identical) update. With constants folded on the host
++   in float64,
++       u' = (1 - 4 dt D_u/dx - dt F) u + dt F + (dt D_u/dx) (u_l + u_r + u_d + u_t) - dt u v^2
++       v' = (1 - 4 dt D_v/dx - dt (F + k)) v + (dt D_v/dx) (v_l + v_r + v_d + v_t) + dt u v^2
++   which is exactly the notebook's u + dt (D_u Lap(u)/dx - u v^2 + F (1 - u)) etc.
++   with the five-point Laplacian, only with the floating-point operations
++   reordered (and fused into FMAs): 14 FP64 instructions per cell update
++   instead of ~27. The kernels were FP64-throughput bound, so this matters.
++3. Temporal blocking by row streaming ("2.5D" blocking without shared memory).
++   A program owns a strip of BLOCK_X columns and a chunk of CHUNK_Y rows and
++   walks down the rows. Each newly loaded step-n row is kept in registers (at
++   the few x-shifts that the later levels need) and pushed through T = 2 (or 3)
++   levels of the update: level t of row r is computed from level t-1 of rows
++   r-1, r, r+1 once those are available. Only the x-shifted neighbours are
++   recomputed (T^2 updates per cell per T steps instead of the 2D diamond's
++   much larger recompute), and DRAM traffic is 32/T bytes per cell per step.
++   The next row's centre values are prefetched one iteration ahead.
++4. Fields live in padded work buffers (ROW0 rows above, 16 columns to the left
++   and slack to the right/bottom), so every stencil load is unmasked and x = 0
++   is 128-byte aligned. Cells outside the grid are never stored.
++5. The step loop replays cached CUDA graphs (built once per grid shape on the
++   persistent work buffers) instead of issuing Python launches per step.
++6. Per grid shape, every kernel's tile shape / num_warps is autotuned and the
++   fastest of the multi-step kernels (stream-3, stream-2, 2D two-step) is chosen
++   by timing it on the work buffers (before the caller's fields are copied in).
+ """
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ 
+ import numpy as np
+ import torch
+ import triton
+ import triton.language as tl
+ 
+-BLOCK = 16
++# Padding of the work buffers (in cells).
++ROW0 = 4  # rows above y = 0 (>= 3: stream-3 reads rows down to y0 - 3)
++COL0 = 16  # columns left of x = 0 (>= 3; 16 doubles keeps x = 0 128-byte aligned)
++MAX_BLOCK_X = 512  # upper bound on any tile width used below
++MAX_BLOCK_Y = 64  # upper bound on any 2D tile height used below
++ROW_SLACK = 8  # extra rows below the grid (stream kernels read up to row ny + 3)
++
++# Single-step kernel (odd remainders) and copy kernels.
++ONE_BLOCK_X = 64
++ONE_BLOCK_Y = 16
++ONE_NUM_WARPS = 8
++COPY_BLOCK_X = 128
++COPY_BLOCK_Y = 8
++
++# CUDA graphs: each "unit" is two launches of the chosen kernel (A -> B -> A).
++GRAPH_UNIT_SIZES = (1, 2, 4, 8, 16, 32, 64)
++
++_GRAPHS_ENABLED = True
++
++# Index of each folded constant in the parameter tensor P (float64 on device).
++# P = [cu0, cu1, cDu, cv1, cDv, dt, -dt]
++
++
++@triton.jit
++def _cell(uc, ul, ur, ud, ut, vc, vl, vr, vd, vt, m,
++          cu0, cu1, cDu, cv1, cDv, dt, ndt):
++    """One Gray-Scott step at a cell (masked: ghost / outside cells keep uc, vc)."""
++    su = (ul + ur) + (ud + ut)
++    sv = (vl + vr) + (vd + vt)
++    uvv = (uc * vc) * vc
++    un = tl.fma(uc, cu1, cu0)
++    un = tl.fma(su, cDu, un)
++    un = tl.fma(uvv, ndt, un)
++    vn = vc * cv1
++    vn = tl.fma(sv, cDv, vn)
++    vn = tl.fma(uvv, dt, vn)
++    return tl.where(m, un, uc), tl.where(m, vn, vc)
++
++
++# ---------------------------------------------------------------------------
++# Row-streaming, two steps per launch.
++# ---------------------------------------------------------------------------
++@triton.autotune(
++    configs=[
++        # One element per thread (BLOCK_X = 32 * num_warps) keeps every shifted
++        # load in the same register layout; one 2-per-thread config for ILP.
++        triton.Config({"BLOCK_X": 64, "CHUNK_Y": 16}, num_warps=2, num_stages=1),
++        triton.Config({"BLOCK_X": 64, "CHUNK_Y": 32}, num_warps=2, num_stages=1),
++        triton.Config({"BLOCK_X": 64, "CHUNK_Y": 64}, num_warps=2, num_stages=1),
++        triton.Config({"BLOCK_X": 128, "CHUNK_Y": 16}, num_warps=4, num_stages=1),
++        triton.Config({"BLOCK_X": 128, "CHUNK_Y": 32}, num_warps=4, num_stages=1),
++        triton.Config({"BLOCK_X": 128, "CHUNK_Y": 64}, num_warps=4, num_stages=1),
++        triton.Config({"BLOCK_X": 256, "CHUNK_Y": 64}, num_warps=8, num_stages=1),
++        triton.Config({"BLOCK_X": 256, "CHUNK_Y": 128}, num_warps=8, num_stages=1),
++        triton.Config({"BLOCK_X": 256, "CHUNK_Y": 64}, num_warps=4, num_stages=1),
++    ],
++    key=["nx", "ny"],
++)
++@triton.jit
++def gs_stream2_kernel(U_in, V_in, U_out, V_out, P, nx, ny, pitch,
++                      ROW0: tl.constexpr, COL0: tl.constexpr,
++                      BLOCK_X: tl.constexpr, CHUNK_Y: tl.constexpr):
++    xs = tl.program_id(0) * BLOCK_X + tl.arange(0, BLOCK_X)
++    y0 = tl.program_id(1) * CHUNK_Y
++    y_end = tl.minimum(y0 + CHUNK_Y, ny)
++
++    cu0 = tl.load(P + 0)
++    cu1 = tl.load(P + 1)
++    cDu = tl.load(P + 2)
++    cv1 = tl.load(P + 3)
++    cDv = tl.load(P + 4)
++    dt = tl.load(P + 5)
++    ndt = tl.load(P + 6)
++
++    # Interior predicates of columns x - 1, x, x + 1.
++    cm_m1 = (xs >= 2) & (xs < nx)
++    cm_0 = (xs >= 1) & (xs < nx - 1)
++    cm_p1 = xs < nx - 2
++    xmask = xs < nx
++
++    col = xs + COL0
++    pu = U_in + col
++    pv = V_in + col
++    qu = U_out + col
++    qv = V_out + col
++
++    zero = tl.zeros([BLOCK_X], dtype=tl.float64)
++    # Level 0 (step n), row r-1 at shifts -2..2 and row r-2 at shifts -1..1.
++    a_um2 = zero
++    a_um1 = zero
++    a_u0 = zero
++    a_up1 = zero
++    a_up2 = zero
++    a_vm2 = zero
++    a_vm1 = zero
++    a_v0 = zero
++    a_vp1 = zero
++    a_vp2 = zero
++    b_um1 = zero
++    b_u0 = zero
++    b_up1 = zero
++    b_vm1 = zero
++    b_v0 = zero
++    b_vp1 = zero
++    # Level 1 (step n+1), row r-2 at shifts -1..1 and row r-3 at shift 0.
++    e_um1 = zero
++    e_u0 = zero
++    e_up1 = zero
++    e_vm1 = zero
++    e_v0 = zero
++    e_vp1 = zero
++    f_u0 = zero
++    f_v0 = zero
++
++    # Prefetch the centre of the first row.
++    nxt_u = tl.load(pu + (y0 - 2 + ROW0) * pitch)
++    nxt_v = tl.load(pv + (y0 - 2 + ROW0) * pitch)
++
++    for r in range(y0 - 2, y_end + 2):
++        base = (r + ROW0) * pitch
++        n_u0 = nxt_u
++        n_v0 = nxt_v
++        nxt_u = tl.load(pu + (base + pitch))
++        nxt_v = tl.load(pv + (base + pitch))
++        n_um2 = tl.load(pu + (base - 2))
++        n_um1 = tl.load(pu + (base - 1))
++        n_up1 = tl.load(pu + (base + 1))
++        n_up2 = tl.load(pu + (base + 2))
++        n_vm2 = tl.load(pv + (base - 2))
++        n_vm1 = tl.load(pv + (base - 1))
++        n_vp1 = tl.load(pv + (base + 1))
++        n_vp2 = tl.load(pv + (base + 2))
++
++        # Level 1 at row r-1 (centre row a, above b, below n).
++        ok1 = (r >= 2) & (r < ny)
++        l_um1, l_vm1 = _cell(a_um1, a_um2, a_u0, b_um1, n_um1,
++                             a_vm1, a_vm2, a_v0, b_vm1, n_vm1, cm_m1 & ok1,
++                             cu0, cu1, cDu, cv1, cDv, dt, ndt)
++        l_u0, l_v0 = _cell(a_u0, a_um1, a_up1, b_u0, n_u0,
++                           a_v0, a_vm1, a_vp1, b_v0, n_v0, cm_0 & ok1,
++                           cu0, cu1, cDu, cv1, cDv, dt, ndt)
++        l_up1, l_vp1 = _cell(a_up1, a_u0, a_up2, b_up1, n_up1,
++                             a_vp1, a_v0, a_vp2, b_vp1, n_vp1, cm_p1 & ok1,
++                             cu0, cu1, cDu, cv1, cDv, dt, ndt)
++
++        # Level 2 at row r-2 (centre row e, above f, below the new level-1 row).
++        ok2 = (r >= 3) & (r < ny + 1)
++        o_u, o_v = _cell(e_u0, e_um1, e_up1, f_u0, l_u0,
++                         e_v0, e_vm1, e_vp1, f_v0, l_v0, cm_0 & ok2,
++                         cu0, cu1, cDu, cv1, cDv, dt, ndt)
++        st = xmask & (r >= y0 + 2)
++        out = base - 2 * pitch
++        tl.store(qu + out, o_u, mask=st)
++        tl.store(qv + out, o_v, mask=st)
++
++        # Rotate the row pipeline.
++        f_u0 = e_u0
++        f_v0 = e_v0
++        e_um1 = l_um1
++        e_u0 = l_u0
++        e_up1 = l_up1
++        e_vm1 = l_vm1
++        e_v0 = l_v0
++        e_vp1 = l_vp1
++        b_um1 = a_um1
++        b_u0 = a_u0
++        b_up1 = a_up1
++        b_vm1 = a_vm1
++        b_v0 = a_v0
++        b_vp1 = a_vp1
++        a_um2 = n_um2
++        a_um1 = n_um1
++        a_u0 = n_u0
++        a_up1 = n_up1
++        a_up2 = n_up2
++        a_vm2 = n_vm2
++        a_vm1 = n_vm1
++        a_v0 = n_v0
++        a_vp1 = n_vp1
++        a_vp2 = n_vp2
++
++
++# ---------------------------------------------------------------------------
++# Row-streaming, three steps per launch.
++# ---------------------------------------------------------------------------
++@triton.autotune(
++    configs=[
++        triton.Config({"BLOCK_X": 64, "CHUNK_Y": 32}, num_warps=2, num_stages=1),
++        triton.Config({"BLOCK_X": 64, "CHUNK_Y": 64}, num_warps=2, num_stages=1),
++        triton.Config({"BLOCK_X": 128, "CHUNK_Y": 32}, num_warps=4, num_stages=1),
++        triton.Config({"BLOCK_X": 128, "CHUNK_Y": 64}, num_warps=4, num_stages=1),
++        triton.Config({"BLOCK_X": 128, "CHUNK_Y": 128}, num_warps=4, num_stages=1),
++        triton.Config({"BLOCK_X": 256, "CHUNK_Y": 64}, num_warps=8, num_stages=1),
++        triton.Config({"BLOCK_X": 256, "CHUNK_Y": 128}, num_warps=8, num_stages=1),
++    ],
++    key=["nx", "ny"],
++)
++@triton.jit
++def gs_stream3_kernel(U_in, V_in, U_out, V_out, P, nx, ny, pitch,
++                      ROW0: tl.constexpr, COL0: tl.constexpr,
++                      BLOCK_X: tl.constexpr, CHUNK_Y: tl.constexpr):
++    xs = tl.program_id(0) * BLOCK_X + tl.arange(0, BLOCK_X)
++    y0 = tl.program_id(1) * CHUNK_Y
++    y_end = tl.minimum(y0 + CHUNK_Y, ny)
++
++    cu0 = tl.load(P + 0)
++    cu1 = tl.load(P + 1)
++    cDu = tl.load(P + 2)
++    cv1 = tl.load(P + 3)
++    cDv = tl.load(P + 4)
++    dt = tl.load(P + 5)
++    ndt = tl.load(P + 6)
++
++    # Interior predicates of columns x + s, s = -2..2.
++    cm_m2 = (xs >= 3) & (xs < nx + 1)
++    cm_m1 = (xs >= 2) & (xs < nx)
++    cm_0 = (xs >= 1) & (xs < nx - 1)
++    cm_p1 = xs < nx - 2
++    cm_p2 = xs < nx - 3
++    xmask = xs < nx
++
++    col = xs + COL0
++    pu = U_in + col
++    pv = V_in + col
++    qu = U_out + col
++    qv = V_out + col
++
++    zero = tl.zeros([BLOCK_X], dtype=tl.float64)
++    # Level 0: row r-1 at shifts -3..3 (a), row r-2 at shifts -2..2 (b).
++    a_um3 = zero
++    a_um2 = zero
++    a_um1 = zero
++    a_u0 = zero
++    a_up1 = zero
++    a_up2 = zero
++    a_up3 = zero
++    a_vm3 = zero
++    a_vm2 = zero
++    a_vm1 = zero
++    a_v0 = zero
++    a_vp1 = zero
++    a_vp2 = zero
++    a_vp3 = zero
++    b_um2 = zero
++    b_um1 = zero
++    b_u0 = zero
++    b_up1 = zero
++    b_up2 = zero
++    b_vm2 = zero
++    b_vm1 = zero
++    b_v0 = zero
++    b_vp1 = zero
++    b_vp2 = zero
++    # Level 1: row r-2 at shifts -2..2 (p), row r-3 at shifts -1..1 (q).
++    p_um2 = zero
++    p_um1 = zero
++    p_u0 = zero
++    p_up1 = zero
++    p_up2 = zero
++    p_vm2 = zero
++    p_vm1 = zero
++    p_v0 = zero
++    p_vp1 = zero
++    p_vp2 = zero
++    q_um1 = zero
++    q_u0 = zero
++    q_up1 = zero
++    q_vm1 = zero
++    q_v0 = zero
++    q_vp1 = zero
++    # Level 2: row r-3 at shifts -1..1 (g), row r-4 at shift 0 (h).
++    g_um1 = zero
++    g_u0 = zero
++    g_up1 = zero
++    g_vm1 = zero
++    g_v0 = zero
++    g_vp1 = zero
++    h_u0 = zero
++    h_v0 = zero
++
++    nxt_u = tl.load(pu + (y0 - 3 + ROW0) * pitch)
++    nxt_v = tl.load(pv + (y0 - 3 + ROW0) * pitch)
++
++    for r in range(y0 - 3, y_end + 3):
++        base = (r + ROW0) * pitch
++        n_u0 = nxt_u
++        n_v0 = nxt_v
++        nxt_u = tl.load(pu + (base + pitch))
++        nxt_v = tl.load(pv + (base + pitch))
++        n_um3 = tl.load(pu + (base - 3))
++        n_um2 = tl.load(pu + (base - 2))
++        n_um1 = tl.load(pu + (base - 1))
++        n_up1 = tl.load(pu + (base + 1))
++        n_up2 = tl.load(pu + (base + 2))
++        n_up3 = tl.load(pu + (base + 3))
++        n_vm3 = tl.load(pv + (base - 3))
++        n_vm2 = tl.load(pv + (base - 2))
++        n_vm1 = tl.load(pv + (base - 1))
++        n_vp1 = tl.load(pv + (base + 1))
++        n_vp2 = tl.load(pv + (base + 2))
++        n_vp3 = tl.load(pv + (base + 3))
++
++        # Level 1 at row r-1, shifts -2..2 (centre a, above b, below n).
++        ok1 = (r >= 2) & (r < ny)
++        l_um2, l_vm2 = _cell(a_um2, a_um3, a_um1, b_um2, n_um2,
++                             a_vm2, a_vm3, a_vm1, b_vm2, n_vm2, cm_m2 & ok1,
++                             cu0, cu1, cDu, cv1, cDv, dt, ndt)
++        l_um1, l_vm1 = _cell(a_um1, a_um2, a_u0, b_um1, n_um1,
++                             a_vm1, a_vm2, a_v0, b_vm1, n_vm1, cm_m1 & ok1,
++                             cu0, cu1, cDu, cv1, cDv, dt, ndt)
++        l_u0, l_v0 = _cell(a_u0, a_um1, a_up1, b_u0, n_u0,
++                           a_v0, a_vm1, a_vp1, b_v0, n_v0, cm_0 & ok1,
++                           cu0, cu1, cDu, cv1, cDv, dt, ndt)
++        l_up1, l_vp1 = _cell(a_up1, a_u0, a_up2, b_up1, n_up1,
++                             a_vp1, a_v0, a_vp2, b_vp1, n_vp1, cm_p1 & ok1,
++                             cu0, cu1, cDu, cv1, cDv, dt, ndt)
++        l_up2, l_vp2 = _cell(a_up2, a_up1, a_up3, b_up2, n_up2,
++                             a_vp2, a_vp1, a_vp3, b_vp2, n_vp2, cm_p2 & ok1,
++                             cu0, cu1, cDu, cv1, cDv, dt, ndt)
++
++        # Level 2 at row r-2, shifts -1..1 (centre p, above q, below l).
++        ok2 = (r >= 3) & (r < ny + 1)
++        k_um1, k_vm1 = _cell(p_um1, p_um2, p_u0, q_um1, l_um1,
++                             p_vm1, p_vm2, p_v0, q_vm1, l_vm1, cm_m1 & ok2,
++                             cu0, cu1, cDu, cv1, cDv, dt, ndt)
++        k_u0, k_v0 = _cell(p_u0, p_um1, p_up1, q_u0, l_u0,
++                           p_v0, p_vm1, p_vp1, q_v0, l_v0, cm_0 & ok2,
++                           cu0, cu1, cDu, cv1, cDv, dt, ndt)
++        k_up1, k_vp1 = _cell(p_up1, p_u0, p_up2, q_up1, l_up1,
++                             p_vp1, p_v0, p_vp2, q_vp1, l_vp1, cm_p1 & ok2,
++                             cu0, cu1, cDu, cv1, cDv, dt, ndt)
++
++        # Level 3 at row r-3 (centre g, above h, below k).
++        ok3 = (r >= 4) & (r < ny + 2)
++        o_u, o_v = _cell(g_u0, g_um1, g_up1, h_u0, k_u0,
++                         g_v0, g_vm1, g_vp1, h_v0, k_v0, cm_0 & ok3,
++                         cu0, cu1, cDu, cv1, cDv, dt, ndt)
++        st = xmask & (r >= y0 + 3)
++        out = base - 3 * pitch
++        tl.store(qu + out, o_u, mask=st)
++        tl.store(qv + out, o_v, mask=st)
++
++        # Rotate the row pipeline.
++        h_u0 = g_u0
++        h_v0 = g_v0
++        g_um1 = k_um1
++        g_u0 = k_u0
++        g_up1 = k_up1
++        g_vm1 = k_vm1
++        g_v0 = k_v0
++        g_vp1 = k_vp1
++        q_um1 = p_um1
++        q_u0 = p_u0
++        q_up1 = p_up1
++        q_vm1 = p_vm1
++        q_v0 = p_v0
++        q_vp1 = p_vp1
++        p_um2 = l_um2
++        p_um1 = l_um1
++        p_u0 = l_u0
++        p_up1 = l_up1
++        p_up2 = l_up2
++        p_vm2 = l_vm2
++        p_vm1 = l_vm1
++        p_v0 = l_v0
++        p_vp1 = l_vp1
++        p_vp2 = l_vp2
++        b_um2 = a_um2
++        b_um1 = a_um1
++        b_u0 = a_u0
++        b_up1 = a_up1
++        b_up2 = a_up2
++        b_vm2 = a_vm2
++        b_vm1 = a_vm1
++        b_v0 = a_v0
++        b_vp1 = a_vp1
++        b_vp2 = a_vp2
++        a_um3 = n_um3
++        a_um2 = n_um2
++        a_um1 = n_um1
++        a_u0 = n_u0
++        a_up1 = n_up1
++        a_up2 = n_up2
++        a_up3 = n_up3
++        a_vm3 = n_vm3
++        a_vm2 = n_vm2
++        a_vm1 = n_vm1
++        a_v0 = n_v0
++        a_vp1 = n_vp1
++        a_vp2 = n_vp2
++        a_vp3 = n_vp3
++
++
++# ---------------------------------------------------------------------------
++# 2D tile, two steps per launch by local recomputation (previous design; kept
++# as a fallback candidate for the per-shape kernel choice).
++# ---------------------------------------------------------------------------
++@triton.autotune(
++    configs=[
++        triton.Config({"BLOCK_X": 64, "BLOCK_Y": 8}, num_warps=4),
++        triton.Config({"BLOCK_X": 64, "BLOCK_Y": 8}, num_warps=8),
++        triton.Config({"BLOCK_X": 128, "BLOCK_Y": 4}, num_warps=8),
++        triton.Config({"BLOCK_X": 64, "BLOCK_Y": 16}, num_warps=8),
++        triton.Config({"BLOCK_X": 128, "BLOCK_Y": 4}, num_warps=4),
++        triton.Config({"BLOCK_X": 32, "BLOCK_Y": 16}, num_warps=4),
++    ],
++    key=["nx", "ny"],
++)
++@triton.jit
++def gs_tile2_kernel(U_in, V_in, U_out, V_out, P, nx, ny, pitch,
++                    ROW0: tl.constexpr, COL0: tl.constexpr,
++                    BLOCK_X: tl.constexpr, BLOCK_Y: tl.constexpr):
++    xs = tl.program_id(0) * BLOCK_X + tl.arange(0, BLOCK_X)
++    ys = tl.program_id(1) * BLOCK_Y + tl.arange(0, BLOCK_Y)
++
++    cu0 = tl.load(P + 0)
++    cu1 = tl.load(P + 1)
++    cDu = tl.load(P + 2)
++    cv1 = tl.load(P + 3)
++    cDv = tl.load(P + 4)
++    dt = tl.load(P + 5)
++    ndt = tl.load(P + 6)
++
++    ix_c = (xs >= 1) & (xs < nx - 1)
++    ix_l = (xs >= 2) & (xs < nx)
++    ix_r = xs < nx - 2
++    iy_c = (ys >= 1) & (ys < ny - 1)
++    iy_d = (ys >= 2) & (ys < ny)
++    iy_t = ys < ny - 2
++    m_c = iy_c[:, None] & ix_c[None, :]
++    m_l = iy_c[:, None] & ix_l[None, :]
++    m_r = iy_c[:, None] & ix_r[None, :]
++    m_d = iy_d[:, None] & ix_c[None, :]
++    m_t = iy_t[:, None] & ix_c[None, :]
++    inb = (ys < ny)[:, None] & (xs < nx)[None, :]
++
++    off = (ys[:, None] + ROW0) * pitch + (xs[None, :] + COL0)
++    pu = U_in + off
++    pv = V_in + off
++
++    u_c = tl.load(pu)
++    u_l = tl.load(pu + (-1))
++    u_r = tl.load(pu + 1)
++    u_d = tl.load(pu + (-pitch))
++    u_t = tl.load(pu + pitch)
++    u_ll = tl.load(pu + (-2))
++    u_rr = tl.load(pu + 2)
++    u_dd = tl.load(pu + (-2 * pitch))
++    u_tt = tl.load(pu + 2 * pitch)
++    u_ld = tl.load(pu + (-1 - pitch))
++    u_lt = tl.load(pu + (pitch - 1))
++    u_rd = tl.load(pu + (1 - pitch))
++    u_rt = tl.load(pu + (pitch + 1))
++
++    v_c = tl.load(pv)
++    v_l = tl.load(pv + (-1))
++    v_r = tl.load(pv + 1)
++    v_d = tl.load(pv + (-pitch))
++    v_t = tl.load(pv + pitch)
++    v_ll = tl.load(pv + (-2))
++    v_rr = tl.load(pv + 2)
++    v_dd = tl.load(pv + (-2 * pitch))
++    v_tt = tl.load(pv + 2 * pitch)
++    v_ld = tl.load(pv + (-1 - pitch))
++    v_lt = tl.load(pv + (pitch - 1))
++    v_rd = tl.load(pv + (1 - pitch))
++    v_rt = tl.load(pv + (pitch + 1))
++
++    c1_u, c1_v = _cell(u_c, u_l, u_r, u_d, u_t, v_c, v_l, v_r, v_d, v_t, m_c,
++                       cu0, cu1, cDu, cv1, cDv, dt, ndt)
++    l1_u, l1_v = _cell(u_l, u_ll, u_c, u_ld, u_lt, v_l, v_ll, v_c, v_ld, v_lt, m_l,
++                       cu0, cu1, cDu, cv1, cDv, dt, ndt)
++    r1_u, r1_v = _cell(u_r, u_c, u_rr, u_rd, u_rt, v_r, v_c, v_rr, v_rd, v_rt, m_r,
++                       cu0, cu1, cDu, cv1, cDv, dt, ndt)
++    d1_u, d1_v = _cell(u_d, u_ld, u_rd, u_dd, u_c, v_d, v_ld, v_rd, v_dd, v_c, m_d,
++                       cu0, cu1, cDu, cv1, cDv, dt, ndt)
++    t1_u, t1_v = _cell(u_t, u_lt, u_rt, u_c, u_tt, v_t, v_lt, v_rt, v_c, v_tt, m_t,
++                       cu0, cu1, cDu, cv1, cDv, dt, ndt)
++    out_u, out_v = _cell(c1_u, l1_u, r1_u, d1_u, t1_u, c1_v, l1_v, r1_v, d1_v, t1_v, m_c,
++                         cu0, cu1, cDu, cv1, cDv, dt, ndt)
++
++    tl.store(U_out + off, out_u, mask=inb)
++    tl.store(V_out + off, out_v, mask=inb)
+ 
+ 
+ @triton.jit
+-def laplacian(A, x, y, dx, nx, mask):
+-    center = tl.load(A + x + nx * y, mask=mask)
+-    DAx = (tl.load(A + (x - 1) + nx * y, mask=mask) - (2 * center)
+-           + tl.load(A + (x + 1) + nx * y, mask=mask)) / dx
+-    DAy = (tl.load(A + x + nx * (y - 1), mask=mask) - (2 * center)
+-           + tl.load(A + x + nx * (y + 1), mask=mask)) / dx
+-    return DAx + DAy
++def gs_one_step_kernel(U_in, V_in, U_out, V_out, P, nx, ny, pitch,
++                       ROW0: tl.constexpr, COL0: tl.constexpr,
++                       BLOCK_X: tl.constexpr, BLOCK_Y: tl.constexpr):
++    xs = tl.program_id(0) * BLOCK_X + tl.arange(0, BLOCK_X)
++    ys = tl.program_id(1) * BLOCK_Y + tl.arange(0, BLOCK_Y)
++
++    cu0 = tl.load(P + 0)
++    cu1 = tl.load(P + 1)
++    cDu = tl.load(P + 2)
++    cv1 = tl.load(P + 3)
++    cDv = tl.load(P + 4)
++    dt = tl.load(P + 5)
++    ndt = tl.load(P + 6)
++
++    m_c = ((ys >= 1) & (ys < ny - 1))[:, None] & ((xs >= 1) & (xs < nx - 1))[None, :]
++    inb = (ys < ny)[:, None] & (xs < nx)[None, :]
++
++    off = (ys[:, None] + ROW0) * pitch + (xs[None, :] + COL0)
++    pu = U_in + off
++    pv = V_in + off
++
++    o_u, o_v = _cell(tl.load(pu), tl.load(pu + (-1)), tl.load(pu + 1),
++                     tl.load(pu + (-pitch)), tl.load(pu + pitch),
++                     tl.load(pv), tl.load(pv + (-1)), tl.load(pv + 1),
++                     tl.load(pv + (-pitch)), tl.load(pv + pitch), m_c,
++                     cu0, cu1, cDu, cv1, cDv, dt, ndt)
++    tl.store(U_out + off, o_u, mask=inb)
++    tl.store(V_out + off, o_v, mask=inb)
+ 
+ 
+-# P holds [D_u, D_v, F, k, dt, dx] as float64: Triton passes Python floats as fp32.
+ @triton.jit
+-def calculate_gs_triton(DU, DV, U, V, P, nx, ny, BLOCK: tl.constexpr):
+-    x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[None, :]
+-    y = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[:, None]
+-    D_u = tl.load(P + 0)
+-    D_v = tl.load(P + 1)
+-    F = tl.load(P + 2)
+-    k = tl.load(P + 3)
+-    dx = tl.load(P + 5)
+-
+-    # Skip ghost cells on the boundaries
+-    mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1)
+-    i = x + nx * y
+-
+-    # Compute diffusion
+-    DeltaU = laplacian(U, x, y, dx, nx, mask)
+-    DeltaV = laplacian(V, x, y, dx, nx, mask)
+-
+-    # Update concentration fields
+-    u = tl.load(U + i, mask=mask)
+-    v = tl.load(V + i, mask=mask)
+-    UVV = u * (v * v)
+-    tl.store(DU + i, D_u * DeltaU - UVV + F * (1 - u), mask=mask)
+-    tl.store(DV + i, D_v * DeltaV + UVV - (F + k) * v, mask=mask)
++def copy_in_kernel(U_src, V_src, U_dst, V_dst, nx, ny, pitch,
++                   ROW0: tl.constexpr, COL0: tl.constexpr,
++                   BLOCK_X: tl.constexpr, BLOCK_Y: tl.constexpr):
++    xs = tl.program_id(0) * BLOCK_X + tl.arange(0, BLOCK_X)
++    ys = tl.program_id(1) * BLOCK_Y + tl.arange(0, BLOCK_Y)
++    inb = (ys < ny)[:, None] & (xs < nx)[None, :]
++    src = ys[:, None] * nx + xs[None, :]
++    dst = (ys[:, None] + ROW0) * pitch + (xs[None, :] + COL0)
++    tl.store(U_dst + dst, tl.load(U_src + src, mask=inb), mask=inb)
++    tl.store(V_dst + dst, tl.load(V_src + src, mask=inb), mask=inb)
+ 
+ 
+ @triton.jit
+-def update_gs_triton(U, V, DU, DV, P, nx, ny, BLOCK: tl.constexpr):
+-    x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[None, :]
+-    y = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[:, None]
+-    dt = tl.load(P + 4)
++def copy_out_kernel(U_src, V_src, U_dst, V_dst, nx, ny, pitch,
++                    ROW0: tl.constexpr, COL0: tl.constexpr,
++                    BLOCK_X: tl.constexpr, BLOCK_Y: tl.constexpr):
++    xs = tl.program_id(0) * BLOCK_X + tl.arange(0, BLOCK_X)
++    ys = tl.program_id(1) * BLOCK_Y + tl.arange(0, BLOCK_Y)
++    inb = (ys < ny)[:, None] & (xs < nx)[None, :]
++    src = (ys[:, None] + ROW0) * pitch + (xs[None, :] + COL0)
++    dst = ys[:, None] * nx + xs[None, :]
++    tl.store(U_dst + dst, tl.load(U_src + src, mask=inb), mask=inb)
++    tl.store(V_dst + dst, tl.load(V_src + src, mask=inb), mask=inb)
++
++
++@dataclass
++class _Work:
++    """Persistent padded ping-pong buffers (and CUDA graphs) for one grid shape."""
++
++    nx: int
++    ny: int
++    pitch: int
++    bufs: list  # [(U_A, V_A), (U_B, V_B)], flat padded float64 tensors
++    P: torch.Tensor
++    params: tuple | None = None
++    multi: tuple | None = None  # (steps per launch, launcher) of the chosen kernel
++    graphs: dict = field(default_factory=dict)  # units -> CUDAGraph (A -> B -> A)
++    ready: bool = False
++
++
++_WORK: dict = {}
++
++
++def _get_work(nx: int, ny: int, device) -> _Work:
++    key = (nx, ny, str(device))
++    work = _WORK.get(key)
++    if work is None:
++        pitch = triton.cdiv(COL0 + nx + 4, 16) * 16
++        rows = ROW0 + ny + MAX_BLOCK_Y + ROW_SLACK
++        size = rows * pitch + 2 * MAX_BLOCK_X + 64
++        bufs = [
++            (torch.zeros(size, dtype=torch.float64, device=device),
++             torch.zeros(size, dtype=torch.float64, device=device))
++            for _ in range(2)
++        ]
++        P = torch.zeros(7, dtype=torch.float64, device=device)
++        work = _Work(nx, ny, pitch, bufs, P)
++        _WORK[key] = work
++    return work
++
++
++def _folded_params(p) -> tuple:
++    """Host-side float64 constant folding of the update (see module docstring)."""
++    D_u, D_v, F, k, dt, dx = (float(p.D_u), float(p.D_v), float(p.F), float(p.k),
++                              float(p.dt), float(p.dx))
++    cDu = dt * D_u / dx
++    cDv = dt * D_v / dx
++    cu0 = dt * F
++    cu1 = 1.0 - 4.0 * cDu - dt * F
++    cv1 = 1.0 - 4.0 * cDv - dt * (F + k)
++    return (cu0, cu1, cDu, cv1, cDv, dt, -dt)
++
++
++def _stream_grid(nx, ny):
++    return lambda meta: (triton.cdiv(nx, meta["BLOCK_X"]), triton.cdiv(ny, meta["CHUNK_Y"]))
+ 
+-    # Skip ghost cells on the boundaries
+-    mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1)
+-    i = x + nx * y
+ 
+-    # Update concentration fields
+-    tl.store(U + i, tl.load(U + i, mask=mask) + tl.load(DU + i, mask=mask) * dt, mask=mask)
+-    tl.store(V + i, tl.load(V + i, mask=mask) + tl.load(DV + i, mask=mask) * dt, mask=mask)
++def _launch_stream2(work: _Work, src: int) -> None:
++    (U_in, V_in), (U_out, V_out) = work.bufs[src], work.bufs[src ^ 1]
++    gs_stream2_kernel[_stream_grid(work.nx, work.ny)](
++        U_in, V_in, U_out, V_out, work.P, work.nx, work.ny, work.pitch, ROW0=ROW0, COL0=COL0)
++
++
++def _launch_stream3(work: _Work, src: int) -> None:
++    (U_in, V_in), (U_out, V_out) = work.bufs[src], work.bufs[src ^ 1]
++    gs_stream3_kernel[_stream_grid(work.nx, work.ny)](
++        U_in, V_in, U_out, V_out, work.P, work.nx, work.ny, work.pitch, ROW0=ROW0, COL0=COL0)
++
++
++def _launch_tile2(work: _Work, src: int) -> None:
++    (U_in, V_in), (U_out, V_out) = work.bufs[src], work.bufs[src ^ 1]
++    nx, ny = work.nx, work.ny
++    grid = lambda meta: (triton.cdiv(nx, meta["BLOCK_X"]), triton.cdiv(ny, meta["BLOCK_Y"]))  # noqa: E731
++    gs_tile2_kernel[grid](U_in, V_in, U_out, V_out, work.P, nx, ny, work.pitch,
++                          ROW0=ROW0, COL0=COL0)
++
++
++def _launch_one(work: _Work, src: int) -> None:
++    (U_in, V_in), (U_out, V_out) = work.bufs[src], work.bufs[src ^ 1]
++    nx, ny = work.nx, work.ny
++    grid = (triton.cdiv(nx, ONE_BLOCK_X), triton.cdiv(ny, ONE_BLOCK_Y))
++    gs_one_step_kernel[grid](U_in, V_in, U_out, V_out, work.P, nx, ny, work.pitch,
++                             ROW0=ROW0, COL0=COL0, BLOCK_X=ONE_BLOCK_X, BLOCK_Y=ONE_BLOCK_Y,
++                             num_warps=ONE_NUM_WARPS)
++
++
++# Candidate multi-step kernels: (name, steps per launch, launcher).
++_MULTI = (
++    ("stream3", 3, _launch_stream3),
++    ("stream2", 2, _launch_stream2),
++    ("tile2", 2, _launch_tile2),
++)
++
++
++def _copy(kernel, U_src, V_src, U_dst, V_dst, work: _Work) -> None:
++    grid = (triton.cdiv(work.nx, COPY_BLOCK_X), triton.cdiv(work.ny, COPY_BLOCK_Y))
++    kernel[grid](U_src, V_src, U_dst, V_dst, work.nx, work.ny, work.pitch,
++                 ROW0=ROW0, COL0=COL0, BLOCK_X=COPY_BLOCK_X, BLOCK_Y=COPY_BLOCK_Y,
++                 num_warps=4)
++
++
++def _capture_graph(work: _Work, units: int):
++    launch = work.multi[1]
++    graph = torch.cuda.CUDAGraph()
++    main = torch.cuda.current_stream()
++    side = torch.cuda.Stream()
++    side.wait_stream(main)
++    with torch.cuda.stream(side):
++        graph.capture_begin()
++        try:
++            for _ in range(units):
++                launch(work, 0)
++                launch(work, 1)
++        finally:
++            graph.capture_end()
++    main.wait_stream(side)
++    return graph
++
++
++def _time_per_step(launch, steps_per_launch: int, work: _Work) -> float:
++    launches = max(2, 24 // steps_per_launch)
++    launches += launches % 2
++    best = float("inf")
++    for _ in range(3):
++        start = torch.cuda.Event(enable_timing=True)
++        stop = torch.cuda.Event(enable_timing=True)
++        start.record()
++        for i in range(launches):
++            launch(work, i & 1)
++        stop.record()
++        stop.synchronize()
++        best = min(best, start.elapsed_time(stop) / (launches * steps_per_launch))
++    return best
++
++
++def _setup(work: _Work) -> None:
++    """Compile/autotune the kernels, pick the fastest multi-step kernel for this
++    shape, and capture the CUDA graphs (once per shape).
++
++    Runs before the caller's fields are copied in, so the scratch launches here
++    only touch the work buffers.
++    """
++    global _GRAPHS_ENABLED
++    _launch_one(work, 0)
++    best = None
++    for _name, steps, launch in _MULTI:
++        try:
++            launch(work, 0)  # compile + autotune
++            torch.cuda.synchronize()
++            t = _time_per_step(launch, steps, work)
++        except Exception:  # e.g. a variant that fails to compile on this toolchain
++            torch.cuda.synchronize()
++            continue
++        if best is None or t < best[0]:
++            best = (t, steps, launch)
++    if best is None:
++        raise RuntimeError("no multi-step Gray-Scott kernel could be compiled")
++    work.multi = (best[1], best[2])
++    if _GRAPHS_ENABLED:
++        try:
++            for units in GRAPH_UNIT_SIZES:
++                work.graphs[units] = _capture_graph(work, units)
++        except Exception:
++            _GRAPHS_ENABLED = False
++            work.graphs = {}
++            torch.cuda.synchronize()
++    work.ready = True
+ 
+ 
+ @dataclass
+ class CandidateState:
+     U: torch.Tensor
+     V: torch.Tensor
+-    DU: torch.Tensor
+-    DV: torch.Tensor
+ 
+ 
+ def prepare_candidate(U: np.ndarray, V: np.ndarray) -> CandidateState:
+     # Transfer to the GPU
+-    U_gpu = torch.from_numpy(np.ascontiguousarray(U)).to("cuda")
+-    V_gpu = torch.from_numpy(np.ascontiguousarray(V)).to("cuda")
+-    return CandidateState(U_gpu, V_gpu, torch.empty_like(U_gpu), torch.empty_like(V_gpu))
++    U_gpu = torch.from_numpy(np.ascontiguousarray(U, dtype=np.float64)).to("cuda")
++    V_gpu = torch.from_numpy(np.ascontiguousarray(V, dtype=np.float64)).to("cuda")
++    return CandidateState(U_gpu, V_gpu)
+ 
+ 
+ def run_candidate(state: CandidateState, p, steps: int) -> CandidateState:
+     ny, nx = state.U.shape
+-    P = torch.tensor([p.D_u, p.D_v, p.F, p.k, p.dt, p.dx], dtype=torch.float64, device="cuda")
+-    grid = (triton.cdiv(nx, BLOCK), triton.cdiv(ny, BLOCK))
+-    for _ in range(steps):
+-        calculate_gs_triton[grid](
+-            state.DU, state.DV, state.U, state.V, P, nx, ny, BLOCK=BLOCK, num_warps=8
+-        )
+-        update_gs_triton[grid](
+-            state.U, state.V, state.DU, state.DV, P, nx, ny, BLOCK=BLOCK, num_warps=8
+-        )
++    work = _get_work(nx, ny, state.U.device)
++    params = _folded_params(p)
++    if params != work.params:
++        work.P.copy_(torch.tensor(params, dtype=torch.float64))
++        work.params = params
++    if not work.ready:
++        _setup(work)
++
++    U_src, V_src = state.U.contiguous(), state.V.contiguous()
++    (U_A, V_A) = work.bufs[0]
++    _copy(copy_in_kernel, U_src, V_src, U_A, V_A, work)
++
++    T, launch = work.multi
++    cur = 0
++    units = steps // (2 * T)  # each unit: A -> B -> A
++    rem = steps - units * 2 * T
++    if work.graphs:
++        for size in sorted(work.graphs, reverse=True):
++            while units >= size:
++                work.graphs[size].replay()
++                units -= size
++    for _ in range(units):
++        launch(work, 0)
++        launch(work, 1)
++    while rem >= T:
++        launch(work, cur)
++        cur ^= 1
++        rem -= T
++    for _ in range(rem):
++        _launch_one(work, cur)
++        cur ^= 1
++
++    U_out, V_out = work.bufs[cur]
++    _copy(copy_out_kernel, U_out, V_out, state.U, state.V, work)
+     return state
+ 
+ 

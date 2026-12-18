@@ -1,0 +1,53 @@
+{
+  "baseline_commit": "bc103a47d1cecceb54d8e5ed559ee23dc150886e",
+  "candidate_id": "gray-scott-julia-backends-v1-julia-cpu-composer-r1-i2-db58253ff786",
+  "created_at": "2026-10-02T00:06:29.827408Z",
+  "evaluation": {
+    "atol": 2e-05,
+    "correctness_shapes": [
+      [
+        31,
+        29
+      ],
+      [
+        64,
+        64
+      ],
+      [
+        127,
+        65
+      ]
+    ],
+    "dtype": "Float32",
+    "max_regression_fraction": 0.03,
+    "min_relative_improvement": 0.05,
+    "performance_shapes": [
+      [
+        256,
+        256
+      ],
+      [
+        512,
+        512
+      ],
+      [
+        1024,
+        1024
+      ]
+    ],
+    "repetitions": 5,
+    "rtol": 0.0002,
+    "steps": 200,
+    "warmups": 1
+  },
+  "iteration": 2,
+  "language": "julia-cpu",
+  "parent_candidate_id": "gray-scott-julia-backends-v1-julia-cpu-composer-r1-i1-76ec49369a91",
+  "patch_file": "candidate.patch",
+  "patch_sha256": "db58253ff786da70320cdba5e2794eb0ca2a6e5ce8da635f605679736f63c7ca",
+  "prompt_sha256": "fa21a3030c2f9a96e7c8428f66e9459a506e878b552fff62e7727be48732ac07",
+  "schema_version": "2.1",
+  "study_hash": "c3069a0473ef8145ccfedfa5f44028157feef4646200af63ab90d5714b512269",
+  "task_version": "gray-scott-2d-five-point-v1",
+  "trial_id": "gray-scott-julia-backends-v1-julia-cpu-composer-r1"
+}

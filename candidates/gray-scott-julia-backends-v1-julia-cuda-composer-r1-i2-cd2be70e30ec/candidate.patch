@@ -1,0 +1,120 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index d04d218..cb96242 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -4,8 +4,11 @@ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# This file is the only source file coding agents may edit for the CUDA.jl backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
++const TX = 16
++const TY = 16
++const SH_Y = TY + 3
++const SH_X = TX + 3
++
+ mutable struct CandidateState{A}
+     u::A
+     v::A
+@@ -18,31 +21,83 @@ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<
+     return CandidateState(u_gpu, v_gpu, copy(u_gpu), copy(v_gpu))
+ end
+ 
+-function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
+-    y = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    x = (blockIdx().y - 1) * blockDim().y + threadIdx().y
++function candidate_kernel!(
++    u_next,
++    v_next,
++    u,
++    v,
++    diffusion_u,
++    diffusion_v,
++    feed,
++    kill,
++    dt,
++)
+     height, width = size(u)
+-    if 1 < y < height && 1 < x < width
+-        u_center = u[y, x]
+-        v_center = v[y, x]
+-        lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                4 * u_center
+-        lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                4 * v_center
+-        reaction = u_center * v_center * v_center
+-        u_next[y, x] = u_center +
+-                       dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
+-        v_next[y, x] = v_center +
+-                       dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++    sh_u = CuStaticSharedArray(eltype(u), (SH_Y, SH_X))
++    sh_v = CuStaticSharedArray(eltype(v), (SH_Y, SH_X))
++
++    bx = blockIdx().x
++    by = blockIdx().y
++    tx = threadIdx().x
++    ty = threadIdx().y
++
++    y0 = (bx - 1) * TY
++    x0 = (by - 1) * TX
++    n_cells = SH_Y * SH_X
++    linear = (ty - 1) * TX + tx
++    n_threads = TX * TY
++
++    for idx in 1:cld(n_cells, n_threads)
++        sh_idx = linear + (idx - 1) * n_threads + 1
++        if sh_idx <= n_cells
++            sy = (sh_idx - 1) % SH_Y + 1
++            sx = (sh_idx - 1) ÷ SH_Y + 1
++            gy = y0 + sy - 1
++            gx = x0 + sx - 1
++            if gy >= 1 && gy <= height && gx >= 1 && gx <= width
++                sh_u[sy, sx] = u[gy, gx]
++                sh_v[sy, sx] = v[gy, gx]
++            else
++                sh_u[sy, sx] = zero(eltype(u))
++                sh_v[sy, sx] = zero(eltype(v))
++            end
++        end
++    end
++    sync_threads()
++
++    gy = y0 + ty + 1
++    gx = x0 + tx + 1
++    if gy >= 1 && gy <= height && gx >= 1 && gx <= width
++        if gy > 1 && gy < height && gx > 1 && gx < width
++            sy = ty + 2
++            sx = tx + 2
++            u_center = sh_u[sy, sx]
++            v_center = sh_v[sy, sx]
++            lap_u = sh_u[sy - 1, sx] + sh_u[sy + 1, sx] +
++                    sh_u[sy, sx - 1] + sh_u[sy, sx + 1] -
++                    4 * u_center
++            lap_v = sh_v[sy - 1, sx] + sh_v[sy + 1, sx] +
++                    sh_v[sy, sx - 1] + sh_v[sy, sx + 1] -
++                    4 * v_center
++            reaction = u_center * v_center * v_center
++            u_next[gy, gx] = u_center +
++                             dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
++            v_next[gy, gx] = v_center +
++                             dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++        else
++            u_next[gy, gx] = u[gy, gx]
++            v_next[gy, gx] = v[gy, gx]
++        end
+     end
+     return
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    threads = (16, 16)
+-    blocks = cld.(size(state.u), threads)
++    height, width = size(state.u)
++    threads = (TX, TY)
++    blocks = (cld(max(height - 2, 1), TY), cld(max(width - 2, 1), TX))
+     for _ in 1:steps
+-        @cuda threads=threads blocks=blocks candidate_kernel!(
++        @cuda fastmath = true threads = threads blocks = blocks candidate_kernel!(
+             state.u_next,
+             state.v_next,
+             state.u,

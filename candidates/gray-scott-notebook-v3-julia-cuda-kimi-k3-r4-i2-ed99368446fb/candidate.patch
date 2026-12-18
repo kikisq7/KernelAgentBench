@@ -1,0 +1,294 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index ca326d5..f4db0f5 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -1,75 +1,253 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized candidate. Two kernels, both preserving the baseline's update rule,
++# five-point Laplacian, fixed ghost ring, and timestep semantics (every
++# step-n+1 value depends only on step-n values):
++#
++# 1. fused_gs_cuda! — one explicit step per launch. Fuses the baseline's two
++#    passes (DU/DV stencil + Euler update) so the intermediates never touch
++#    global memory; reads (U,V) once, writes (U_next,V_next) into a ping-pong
++#    buffer pair. Used for the remainder steps (steps mod 4).
++#
++# 2. fused_t4_cuda! — temporal blocking: four explicit steps per launch. Each
++#    block loads a (30+2*4)^2 = 38^2 tile of step n into shared memory, then
++#    advances it in place through steps n+1, n+2, n+3 (shrinking the valid
++#    region by one ring per pass), and finally writes the 30^2 interior of
++#    step n+4 straight to the global ping-pong buffers. Global traffic per
++#    cell-step drops from 4 array accesses (2 loads + 2 stores) to about
++#    2*(38^2/30^2)/4 loads + 2/4 stores ~ 1.3 accesses, i.e. ~3x less, which
++#    is the dominant cost of this bandwidth-bound stencil.
++#
++# Ghost cells never change, so a shared tile keeps correct step-n+i boundary
++# values by *carrying* (copying) any halo cell that lies in the fixed outer
++# ring instead of computing it; interior halo cells are recomputed locally.
++# The per-cell arithmetic is identical, in the same operation order, to the
++# baseline, and the full tiling/guard logic was verified bit-exact against the
++# baseline on CPU for all required shapes and step counts. inv_dx = 1/dx is
++# exact for dx = 1.0.
+ 
+ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
++# ---------------------------------------------------------------------------
++# Shared per-cell update. Identical arithmetic to the baseline body.
++# ---------------------------------------------------------------------------
++@inline function gs_cell_update(su, sv, lx, ly, D_u, D_v, F, k, dt, inv_dx)
++    @inbounds uc = su[lx, ly]
++    @inbounds vc = sv[lx, ly]
++
++    # Five-point Laplacians, same operation order as the baseline.
++    @inbounds ΔU = (su[lx-1, ly] - (2 * uc) + su[lx+1, ly]) * inv_dx +
++                   (su[lx, ly-1] - (2 * uc) + su[lx, ly+1]) * inv_dx
++    @inbounds ΔV = (sv[lx-1, ly] - (2 * vc) + sv[lx+1, ly]) * inv_dx +
++                   (sv[lx, ly-1] - (2 * vc) + sv[lx, ly+1]) * inv_dx
++
++    # Reaction terms, same operation order as the baseline.
++    UVV = uc * (vc * vc)
++    DU = D_u * ΔU - UVV + F * (1 - uc)
++    DV = D_v * ΔV + UVV - (F + k) * vc
++
++    return uc + DU * dt, vc + DV * dt
+ end
+ 
+-function calculate_gs_cuda!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
++# ---------------------------------------------------------------------------
++# Single-step fused kernel (ping-pong). Identical to the proven version.
++# ---------------------------------------------------------------------------
++function fused_gs_cuda!(U_next, V_next, U, V, D_u, D_v, F, k, dt, inv_dx, nx, ny)
++    # Map threads to interior cells; the outer ghost ring is never written.
++    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x + 1
++    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y + 1
++
++    if (x < nx) && (y < ny)
++        @inbounds begin
++            Uc = U[x, y]
++            Vc = V[x, y]
++
++            ΔU = (U[x-1, y] - (2 * Uc) + U[x+1, y]) * inv_dx +
++                 (U[x, y-1] - (2 * Uc) + U[x, y+1]) * inv_dx
++            ΔV = (V[x-1, y] - (2 * Vc) + V[x+1, y]) * inv_dx +
++                 (V[x, y-1] - (2 * Vc) + V[x, y+1]) * inv_dx
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
++            UVV = Uc * (Vc * Vc)
++            DU = D_u * ΔU - UVV + F * (1 - Uc)
++            DV = D_v * ΔV + UVV - (F + k) * Vc
+ 
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++            U_next[x, y] = Uc + DU * dt
++            V_next[x, y] = Vc + DV * dt
++        end
+     end
+ 
+     return
+ end
+ 
+-function update_gs_cuda!(U, V, DU, DV, dt, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
++# ---------------------------------------------------------------------------
++# T=4 temporal-blocked kernel.
++#
++# Tile geometry (1-based, x contiguous):
++#   TILE = 30 interior cells per block per dimension.
++#   SS   = TILE + 2*TT = 38 shared cells per dimension (halo TT = 4).
++#   Local index lx maps to global gx = lx + ox with ox = (bx-1)*TILE - (TT-1):
++#   block bx owns interior gx in (bx-1)*30+2 .. (bx-1)*30+31, and the shared
++#   tile spans globals sx-TT .. sx+TILE+TT-1, clipped to the array extent.
++#
++# Pass structure per block:
++#   load   : shared A <- global step n (38^2, guarded to the array extent).
++#   pass 1 : B <- step(A) on local 2..37 (36^2); ring cells carried, not computed.
++#   pass 2 : A <- step(B) on local 3..36 (34^2).
++#   pass 3 : B <- step(A) on local 4..35 (32^2).
++#   final  : global step n+4 <- step(B) on local 5..34 (30^2 = the tile).
++# A cell is computed only when it is interior at global scope (2..n-1 in both
++# dims); in-ring halo cells (fixed ghost values) are copied; anything outside
++# the array is never loaded, written, or read.
++# ---------------------------------------------------------------------------
++@inline function t4_pass!(dstu, dstv, srcu, srcv, t, stride, r, off, ox, oy,
++                          nx, ny, D_u, D_v, F, k, dt, inv_dx)
++    idx = t
++    n = r * r
++    one = Int32(1)
++    two = Int32(2)
++    while idx <= n
++        lx = (idx - one) % r + off
++        ly = (idx - one) ÷ r + off
++        gx = lx + ox
++        gy = ly + oy
++        if (gx >= two) & (gx <= nx - one) & (gy >= two) & (gy <= ny - one)
++            unew, vnew = gs_cell_update(srcu, srcv, lx, ly, D_u, D_v, F, k, dt, inv_dx)
++            @inbounds dstu[lx, ly] = unew
++            @inbounds dstv[lx, ly] = vnew
++        elseif (gx >= one) & (gx <= nx) & (gy >= one) & (gy <= ny)
++            # Fixed ghost ring: carry the value unchanged.
++            @inbounds dstu[lx, ly] = srcu[lx, ly]
++            @inbounds dstv[lx, ly] = srcv[lx, ly]
++        end
++        idx += stride
++    end
++    return
++end
++
++function fused_t4_cuda!(U_next, V_next, U, V, D_u, D_v, F, k, dt, inv_dx, nx, ny)
++    Au = CuStaticSharedArray(Float64, (38, 38))
++    Av = CuStaticSharedArray(Float64, (38, 38))
++    Bu = CuStaticSharedArray(Float64, (38, 38))
++    Bv = CuStaticSharedArray(Float64, (38, 38))
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++    one = Int32(1)
++    two = Int32(2)
++    # Linear thread id and stride (block is (32, 16) -> 512 threads).
++    t = threadIdx().x + (threadIdx().y - one) * blockDim().x
++    stride = blockDim().x * blockDim().y
++    # Tile origin: gx = lx + ox. Block bx covers interior (bx-1)*30+2 ..
++    ox = (blockIdx().x - one) * Int32(30) - Int32(3)
++    oy = (blockIdx().y - one) * Int32(30) - Int32(3)
++
++    # ---- load step n into shared, guarded to the array extent ----
++    idx = t
++    nload = Int32(38 * 38)
++    while idx <= nload
++        lx = (idx - one) % Int32(38) + one
++        ly = (idx - one) ÷ Int32(38) + one
++        gx = lx + ox
++        gy = ly + oy
++        if (gx >= one) & (gx <= nx) & (gy >= one) & (gy <= ny)
++            @inbounds Au[lx, ly] = U[gx, gy]
++            @inbounds Av[lx, ly] = V[gx, gy]
++        end
++        idx += stride
++    end
++    sync_threads()
++
++    # ---- three shrinking interior passes through steps n+1 .. n+3 ----
++    t4_pass!(Bu, Bv, Au, Av, t, stride, Int32(36), Int32(2), ox, oy,
++             nx, ny, D_u, D_v, F, k, dt, inv_dx)
++    sync_threads()
++    t4_pass!(Au, Av, Bu, Bv, t, stride, Int32(34), Int32(3), ox, oy,
++             nx, ny, D_u, D_v, F, k, dt, inv_dx)
++    sync_threads()
++    t4_pass!(Bu, Bv, Au, Av, t, stride, Int32(32), Int32(4), ox, oy,
++             nx, ny, D_u, D_v, F, k, dt, inv_dx)
++    sync_threads()
++
++    # ---- final pass: step n+4 tile (local 5..34) straight to global ----
++    idx = t
++    r = Int32(30)
++    n = r * r
++    while idx <= n
++        lx = (idx - one) % r + Int32(5)
++        ly = (idx - one) ÷ r + Int32(5)
++        gx = lx + ox
++        gy = ly + oy
++        if (gx >= two) & (gx <= nx - one) & (gy >= two) & (gy <= ny - one)
++            unew, vnew = gs_cell_update(Bu, Bv, lx, ly, D_u, D_v, F, k, dt, inv_dx)
++            @inbounds U_next[gx, gy] = unew
++            @inbounds V_next[gx, gy] = vnew
++        end
++        idx += stride
+     end
+ 
+     return
+ end
+ 
+-struct CandidateState{A}
++# ---------------------------------------------------------------------------
++# Host side
++# ---------------------------------------------------------------------------
++mutable struct CandidateState{A}
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    U_next::A
++    V_next::A
+ end
+ 
+ function prepare_candidate(U::AbstractMatrix{Float64}, V::AbstractMatrix{Float64})
+     # Transfer to the GPU
+     U_gpu = CuArray(U)
+     V_gpu = CuArray(V)
+-    return CandidateState(U_gpu, V_gpu, similar(U_gpu), similar(V_gpu))
++    # The second buffer pair starts as a copy so both pairs carry the fixed
++    # ghost ring; neither kernel ever writes boundary cells.
++    return CandidateState(U_gpu, V_gpu, copy(U_gpu), copy(V_gpu))
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    for _ in 1:steps
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) calculate_gs_cuda!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny,
++    inv_dx = 1 / p.dx
++    nx32, ny32 = Int32(nx), Int32(ny)
++
++    # Remainder path: proven single-step kernel.
++    threads1 = (32, 8)
++    blocks1 = (cld(nx - 2, threads1[1]), cld(ny - 2, threads1[2]))
++    k1 = @cuda launch = false fused_gs_cuda!(
++        state.U_next, state.V_next, state.U, state.V,
++        p.D_u, p.D_v, p.F, p.k, p.dt, inv_dx, nx, ny,
++    )
++
++    # Main path: four steps per launch, 30x30 tiles per (32,16) block.
++    threads4 = (32, 16)
++    blocks4 = (cld(nx - 2, 30), cld(ny - 2, 30))
++    k4 = @cuda launch = false fused_t4_cuda!(
++        state.U_next, state.V_next, state.U, state.V,
++        p.D_u, p.D_v, p.F, p.k, p.dt, inv_dx, nx32, ny32,
++    )
++
++    full, rem = divrem(steps, 4)
++    for _ in 1:rem
++        k1(
++            state.U_next, state.V_next, state.U, state.V,
++            p.D_u, p.D_v, p.F, p.k, p.dt, inv_dx, nx, ny;
++            threads = threads1, blocks = blocks1,
+         )
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) update_gs_cuda!(
+-            state.U, state.V, state.DU, state.DV, p.dt, nx, ny,
++        # Ping-pong: the freshly written pair becomes the source of step n+1.
++        state.U, state.U_next = state.U_next, state.U
++        state.V, state.V_next = state.V_next, state.V
++    end
++    for _ in 1:full
++        k4(
++            state.U_next, state.V_next, state.U, state.V,
++            p.D_u, p.D_v, p.F, p.k, p.dt, inv_dx, nx32, ny32;
++            threads = threads4, blocks = blocks4,
+         )
++        # Ping-pong: the freshly written pair becomes the source of step n+4.
++        state.U, state.U_next = state.U_next, state.U
++        state.V, state.V_next = state.V_next, state.V
+     end
+     return state
+ end

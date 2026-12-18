@@ -1,0 +1,9 @@
+diff --git a/qr/optimized/cpp/candidate_kernel.cl b/qr/optimized/cpp/candidate_kernel.cl
+index 9b11fe5..449a37a 100644
+--- a/qr/optimized/cpp/candidate_kernel.cl
++++ b/qr/optimized/cpp/candidate_kernel.cl
+@@ -90,3 +90,4 @@ __kernel void apply_householder(
+         B[(k + i) * ld + j] -= (qr_real)2 * d * v[i];
+     }
+ }
++// sanity

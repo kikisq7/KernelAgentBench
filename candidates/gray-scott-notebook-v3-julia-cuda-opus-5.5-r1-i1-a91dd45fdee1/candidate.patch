@@ -1,0 +1,341 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index ca326d5..d16b51e 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -1,75 +1,292 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized CUDA.jl Gray-Scott solver.
++#
++# Same update as baseline.jl (five-point Laplacian, fixed ghost ring, explicit
++# Euler step where step n+1 reads only step-n values), restructured as:
++#
++#  * Fusion + ping-pong: DU/DV are never materialized. Each launch reads (U, V)
++#    and writes the new fields to a second pair of buffers, then the host swaps.
++#  * Temporal blocking: one launch advances up to HALO timesteps. Each thread
++#    block loads a TX x TY tile (output region plus a HALO-wide halo) into shared
++#    memory and steps it HALO times with a barrier between steps, so global
++#    memory is touched once per HALO steps instead of once per step. Halo cells
++#    are recomputed redundantly by neighbouring blocks; after s steps every tile
++#    cell at distance >= s from the tile edge holds exactly the step-s value, so
++#    the interior OX x OY region written back is exact.
++#  * Each thread keeps its CX x CY cells in registers (new values are held in
++#    registers across the barrier), so only neighbour values go through shared
++#    memory. Rows that can no longer influence the output are skipped
++#    (warp-uniform branch).
++#  * The divisions by dx are replaced by a multiply with 1/dx (identical for
++#    dx = 1, and at most a rounding-level reordering otherwise).
+ 
+ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
+-end
++# ---------------------------------------------------------------------------
++# Tile configuration
++# ---------------------------------------------------------------------------
++const BX = 32            # threads per block in x (one warp spans x)
++const BY = 16            # threads per block in y
++const CX = 2             # cells per thread in x (strided by BX: conflict-free)
++const CY = 4             # cells per thread in y (contiguous: vertical reuse in registers)
++const TX = BX * CX       # tile width  (incl. halo)
++const TY = BY * CY       # tile height (incl. halo)
++const HALO = 4           # timesteps fused per launch (= halo width)
++const OX = TX - 2 * HALO # output width per block
++const OY = TY - 2 * HALO # output height per block
++# Two Float64 tiles (U and V). 64 KiB exceeds the 48 KiB static limit, so the
++# tiles live in dynamic shared memory and the kernel's limit is raised.
++const SHMEM_BYTES = 2 * TX * TY * sizeof(Float64)
++const NTHREADS = BX * BY
+ 
+-function calculate_gs_cuda!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
++_s(p, c) = Symbol(p, "_", c)
++_s(p, c, r) = Symbol(p, "_", c, "_", r)
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
+-
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++# Generates the fully unrolled body of the temporally blocked kernel.
++function _tiled_body()
++    ex = Expr(:block)
++    push!(ex.args, quote
++        sU = @inbounds CuDynamicSharedArray(Float64, ($TX, $TY))
++        sV = @inbounds CuDynamicSharedArray(Float64, ($TX, $TY), $(TX * TY * sizeof(Float64)))
++        tx = Int(threadIdx().x)
++        ty = Int(threadIdx().y)
++        gx0 = (Int(blockIdx().x) - 1) * $OX - $HALO   # global x = gx0 + tile i
++        gy0 = (Int(blockIdx().y) - 1) * $OY - $HALO   # global y = gy0 + tile j
++        j0 = (ty - 1) * $CY
++        jn = max(j0, 1)                  # row above this thread's strip (clamped)
++        js = min(j0 + $(CY + 1), $TY)    # row below this thread's strip (clamped)
++    end)
++
++    # Per-column / per-row indices and masks.
++    for c in 1:CX
++        i, X = _s(:i, c), _s(:X, c)
++        push!(ex.args, quote
++            $i = tx + $((c - 1) * BX)
++            $X = gx0 + $i
++            $(_s(:iw, c)) = max($i - 1, 1)
++            $(_s(:ie, c)) = min($i + 1, $TX)
++            $(_s(:xin, c)) = (1 <= $X) & ($X <= nx)
++            $(_s(:xup, c)) = (1 < $i) & ($i < $TX) & (1 < $X) & ($X < nx)
++            $(_s(:xout, c)) = ($HALO < $i) & ($i <= $(HALO + OX)) & (1 < $X) & ($X < nx)
++        end)
++    end
++    for r in 1:CY
++        j, Y = _s(:j, r), _s(:Y, r)
++        push!(ex.args, quote
++            $j = j0 + $r
++            $Y = gy0 + $j
++            $(_s(:yin, r)) = (1 <= $Y) & ($Y <= ny)
++            $(_s(:yup, r)) = (1 < $j) & ($j < $TY) & (1 < $Y) & ($Y < ny)
++            $(_s(:yout, r)) = ($HALO < $j) & ($j <= $(HALO + OY)) & (1 < $Y) & ($Y < ny)
++        end)
++    end
++
++    # Load tile (cells outside the grid are zero and never updated).
++    for c in 1:CX, r in 1:CY
++        u, v = _s(:u, c, r), _s(:v, c, r)
++        i, j, X, Y = _s(:i, c), _s(:j, r), _s(:X, c), _s(:Y, r)
++        push!(ex.args, quote
++            if $(_s(:xin, c)) & $(_s(:yin, r))
++                @inbounds begin
++                    $u = Ui[$X, $Y]
++                    $v = Vi[$X, $Y]
++                end
++            else
++                $u = 0.0
++                $v = 0.0
++            end
++            @inbounds begin
++                sU[$i, $j] = $u
++                sV[$i, $j] = $v
++            end
++            $(_s(:m, c, r)) = $(_s(:xup, c)) & $(_s(:yup, r))
++        end)
++    end
++
++    # Time loop.
++    compute = Expr(:block)
++    for c in 1:CX
++        i = _s(:i, c)
++        push!(compute.args, quote
++            @inbounds begin
++                $(_s(:un, c)) = sU[$i, jn]
++                $(_s(:vn, c)) = sV[$i, jn]
++                $(_s(:us, c)) = sU[$i, js]
++                $(_s(:vs, c)) = sV[$i, js]
++            end
++        end)
++        for r in 1:CY
++            j = _s(:j, r)
++            u, v = _s(:u, c, r), _s(:v, c, r)
++            nu, nv = _s(:nu, c, r), _s(:nv, c, r)
++            ua = r == 1 ? _s(:un, c) : _s(:u, c, r - 1)
++            va = r == 1 ? _s(:vn, c) : _s(:v, c, r - 1)
++            ub = r == CY ? _s(:us, c) : _s(:u, c, r + 1)
++            vb = r == CY ? _s(:vs, c) : _s(:v, c, r + 1)
++            iw, ie = _s(:iw, c), _s(:ie, c)
++            push!(compute.args, quote
++                # Rows within `step` of the tile edge cannot reach the output any
++                # more; skipping them is uniform across a warp.
++                if ($j > step) & ($j <= $TY - step)
++                    @inbounds begin
++                        uw = sU[$iw, $j]
++                        ue = sU[$ie, $j]
++                        vw = sV[$iw, $j]
++                        ve = sV[$ie, $j]
++                    end
++                    cu = $u
++                    cv = $v
++                    lu = (((uw - 2 * cu) + ue) + (($ua - 2 * cu) + $ub)) * idx
++                    lv = (((vw - 2 * cv) + ve) + (($va - 2 * cv) + $vb)) * idx
++                    uvv = cu * (cv * cv)
++                    du = (D_u * lu - uvv) + F * (1 - cu)
++                    dv = (D_v * lv + uvv) - Fk * cv
++                    $nu = ifelse($(_s(:m, c, r)), cu + du * dt, cu)
++                    $nv = ifelse($(_s(:m, c, r)), cv + dv * dt, cv)
++                else
++                    $nu = $u
++                    $nv = $v
++                end
++            end)
++        end
++    end
++    commit = Expr(:block)
++    for c in 1:CX, r in 1:CY
++        push!(commit.args, :($(_s(:u, c, r)) = $(_s(:nu, c, r))))
++        push!(commit.args, :($(_s(:v, c, r)) = $(_s(:nv, c, r))))
++    end
++    publish = Expr(:block)
++    for c in 1:CX, r in 1:CY
++        i, j = _s(:i, c), _s(:j, r)
++        push!(publish.args, quote
++            @inbounds begin
++                sU[$i, $j] = $(_s(:u, c, r))
++                sV[$i, $j] = $(_s(:v, c, r))
++            end
++        end)
+     end
++    push!(ex.args, quote
++        step = 1
++        while step <= nsteps
++            sync_threads()          # tile holds step-(step-1) values
++            $compute
++            sync_threads()          # everyone finished reading old values
++            $commit
++            if step < nsteps
++                $publish
++            end
++            step += 1
++        end
++    end)
+ 
+-    return
++    # Write back the exact interior region.
++    for c in 1:CX, r in 1:CY
++        X, Y = _s(:X, c), _s(:Y, r)
++        push!(ex.args, quote
++            if $(_s(:xout, c)) & $(_s(:yout, r))
++                @inbounds begin
++                    Uo[$X, $Y] = $(_s(:u, c, r))
++                    Vo[$X, $Y] = $(_s(:v, c, r))
++                end
++            end
++        end)
++    end
++    push!(ex.args, :(return nothing))
++    return ex
+ end
+ 
+-function update_gs_cuda!(U, V, DU, DV, dt, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
++@eval function gs_tiled_kernel!(Uo, Vo, Ui, Vi, D_u, D_v, F, Fk, dt, idx, nx, ny, nsteps)
++    $(_tiled_body())
++end
+ 
+-    # Skip ghost cells on the boundaries
++# Plain fused single-step kernel (ping-pong). Only used if the tiled kernel
++# cannot be compiled on the current device.
++function gs_fused_kernel!(Uo, Vo, Ui, Vi, D_u, D_v, F, Fk, dt, idx, nx, ny)
++    x = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
++    y = (Int(blockIdx().y) - 1) * Int(blockDim().y) + Int(threadIdx().y)
+     if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++        @inbounds begin
++            cu = Ui[x, y]
++            cv = Vi[x, y]
++            lu = (((Ui[x-1, y] - 2 * cu) + Ui[x+1, y]) + ((Ui[x, y-1] - 2 * cu) + Ui[x, y+1])) * idx
++            lv = (((Vi[x-1, y] - 2 * cv) + Vi[x+1, y]) + ((Vi[x, y-1] - 2 * cv) + Vi[x, y+1])) * idx
++            uvv = cu * (cv * cv)
++            du = (D_u * lu - uvv) + F * (1 - cu)
++            dv = (D_v * lv + uvv) - Fk * cv
++            Uo[x, y] = cu + du * dt
++            Vo[x, y] = cv + dv * dt
++        end
+     end
+-
+-    return
++    return nothing
+ end
+ 
+-struct CandidateState{A}
+-    U::A
++mutable struct CandidateState{A}
++    U::A    # current fields
+     V::A
+-    DU::A
+-    DV::A
++    U2::A   # scratch (ping-pong) fields; ghost ring identical to U/V
++    V2::A
++    tiled::Bool
+ end
+ 
+ function prepare_candidate(U::AbstractMatrix{Float64}, V::AbstractMatrix{Float64})
+-    # Transfer to the GPU
+     U_gpu = CuArray(U)
+     V_gpu = CuArray(V)
+-    return CandidateState(U_gpu, V_gpu, similar(U_gpu), similar(V_gpu))
++    U2 = copy(U_gpu)   # copies carry the fixed ghost ring, which is never written
++    V2 = copy(V_gpu)
++    nx, ny = size(U_gpu)
++    tiled = try
++        tiled_kernel(U2, V2, U_gpu, V_gpu, nx, ny)
++        true
++    catch err
++        @warn "Tiled Gray-Scott kernel failed to compile; using fused kernel" exception = err
++        false
++    end
++    return CandidateState(U_gpu, V_gpu, U2, V2, tiled)
++end
++
++# Compiled (cached by CUDA.jl) tiled kernel with its dynamic shared memory limit raised.
++function tiled_kernel(Uo, Vo, Ui, Vi, nx, ny)
++    # maxthreads emits .maxntid so ptxas keeps registers within the 512-thread budget.
++    k = @cuda launch=false maxthreads=NTHREADS gs_tiled_kernel!(Uo, Vo, Ui, Vi, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, nx, ny, 0)
++    CUDA.attributes(k.fun)[CUDA.FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = SHMEM_BYTES
++    return k
++end
++
++@inline function swap_buffers!(state::CandidateState)
++    state.U, state.U2 = state.U2, state.U
++    state.V, state.V2 = state.V2, state.V
++    return state
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    for _ in 1:steps
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) calculate_gs_cuda!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny,
+-        )
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) update_gs_cuda!(
+-            state.U, state.V, state.DU, state.DV, p.dt, nx, ny,
+-        )
++    D_u = Float64(p.D_u)
++    D_v = Float64(p.D_v)
++    F = Float64(p.F)
++    Fk = Float64(p.F + p.k)
++    dt = Float64(p.dt)
++    idx = inv(Float64(p.dx))
++    if state.tiled
++        blocks = (cld(nx, OX), cld(ny, OY))
++        k = tiled_kernel(state.U2, state.V2, state.U, state.V, nx, ny)
++        remaining = steps
++        while remaining > 0
++            n = min(remaining, HALO)
++            k(state.U2, state.V2, state.U, state.V, D_u, D_v, F, Fk, dt, idx, nx, ny, n;
++              threads=(BX, BY), blocks=blocks, shmem=SHMEM_BYTES)
++            swap_buffers!(state)
++            remaining -= n
++        end
++    else
++        for _ in 1:steps
++            @cuda threads=(32, 8) blocks=(cld(nx, 32), cld(ny, 8)) gs_fused_kernel!(
++                state.U2, state.V2, state.U, state.V, D_u, D_v, F, Fk, dt, idx, nx, ny,
++            )
++            swap_buffers!(state)
++        end
+     end
+     return state
+ end

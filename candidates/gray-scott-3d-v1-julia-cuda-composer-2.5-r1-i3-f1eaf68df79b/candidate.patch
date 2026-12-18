@@ -1,0 +1,163 @@
+diff --git a/kernels/gray_scott_3d/cuda/candidate.jl b/kernels/gray_scott_3d/cuda/candidate.jl
+index 71579e9..37f4dd9 100644
+--- a/kernels/gray_scott_3d/cuda/candidate.jl
++++ b/kernels/gray_scott_3d/cuda/candidate.jl
+@@ -2,42 +2,97 @@ module GrayScottCandidate
+ 
+ # Two CUDA launches per step. A block barrier does not order the neighbouring
+ # block, so U and V are not updated in the same launch that reads them.
+-# Work group is 8×8×8 (512 threads). Indices are 1-based.
++# 32×4×4 tile (512 threads); x is contiguous for coalesced global loads.
+ 
+ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, z, dx)
+-    @inbounds d_ax = (A[x - 1, y, z] - (2 * A[x, y, z]) + A[x + 1, y, z]) / dx
+-    @inbounds d_ay = (A[x, y - 1, z] - (2 * A[x, y, z]) + A[x, y + 1, z]) / dx
+-    @inbounds d_az = (A[x, y, z - 1] - (2 * A[x, y, z]) + A[x, y, z + 1]) / dx
+-    return (d_ax + d_ay) + d_az
++const TX = 32
++const TY = 4
++const TZ = 4
++const SX = TX + 2
++const SY = TY + 2
++const SZ = TZ + 2
++const NTILE = SX * SY * SZ
++const NTHREADS = TX * TY * TZ
++const SH_SY = SX
++const SH_SZ = SX * SY
++
++@inline function bc(g, n)
++    return min(max(g, 1), n)
++end
++
++@inline function sh_i(lx, ly, lz)
++    return lx + SH_SY * (ly - 1) + SH_SZ * (lz - 1)
+ end
+ 
+ function calculate!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny, nz)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-    z = (blockIdx().z - 1) * blockDim().z + threadIdx().z
++    T = eltype(U)
++    shU = CuStaticSharedArray(T, NTILE)
++    shV = CuStaticSharedArray(T, NTILE)
++
++    ox = (blockIdx().x - 1) * TX
++    oy = (blockIdx().y - 1) * TY
++    oz = (blockIdx().z - 1) * TZ
++
++    inv_dx = one(T) / dx
++    tid = threadIdx().x + TX * (threadIdx().y - 1) + TX * TY * (threadIdx().z - 1)
++    for pass in 0:2
++        k = tid + pass * NTHREADS
++        if k <= NTILE
++            lz = (k - 1) ÷ SH_SZ + 1
++            t = (k - 1) % SH_SZ
++            ly = t ÷ SH_SY + 1
++            lx = t % SH_SY + 1
++            gx = bc(ox + lx - 1, nx)
++            gy = bc(oy + ly - 1, ny)
++            gz = bc(oz + lz - 1, nz)
++            @inbounds shU[k] = U[gx, gy, gz]
++            @inbounds shV[k] = V[gx, gy, gz]
++        end
++    end
++    sync_threads()
++
++    x = ox + threadIdx().x
++    y = oy + threadIdx().y
++    z = oz + threadIdx().z
+     if (1 < x < nx) && (1 < y < ny) && (1 < z < nz)
+-        ΔU = laplacian(U, x, y, z, dx)
+-        ΔV = laplacian(V, x, y, z, dx)
+-        UVV = @inbounds U[x, y, z] * (V[x, y, z] * V[x, y, z])
+-        @inbounds DU[x, y, z] = D_u * ΔU - UVV + F * (1 - U[x, y, z])
+-        @inbounds DV[x, y, z] = D_v * ΔV + UVV - (F + k) * V[x, y, z]
++        lx = threadIdx().x + 1
++        ly = threadIdx().y + 1
++        lz = threadIdx().z + 1
++        si = sh_i(lx, ly, lz)
++
++        @inbounds u_c = shU[si]
++        @inbounds v_c = shV[si]
++
++        @inbounds d_ax_u = (shU[si - 1] - (2 * u_c) + shU[si + 1]) * inv_dx
++        @inbounds d_ay_u = (shU[si - SH_SY] - (2 * u_c) + shU[si + SH_SY]) * inv_dx
++        @inbounds d_az_u = (shU[si - SH_SZ] - (2 * u_c) + shU[si + SH_SZ]) * inv_dx
++        ΔU = (d_ax_u + d_ay_u) + d_az_u
++
++        @inbounds d_ax_v = (shV[si - 1] - (2 * v_c) + shV[si + 1]) * inv_dx
++        @inbounds d_ay_v = (shV[si - SH_SY] - (2 * v_c) + shV[si + SH_SY]) * inv_dx
++        @inbounds d_az_v = (shV[si - SH_SZ] - (2 * v_c) + shV[si + SH_SZ]) * inv_dx
++        ΔV = (d_ax_v + d_ay_v) + d_az_v
++
++        UVV = u_c * (v_c * v_c)
++        Fk = F + k
++        @inbounds DU[x, y, z] = D_u * ΔU - UVV + F * (one(T) - u_c)
++        @inbounds DV[x, y, z] = D_v * ΔV + UVV - Fk * v_c
+     end
+-    return
++    return nothing
+ end
+ 
+ function update!(U, V, DU, DV, dt, nx, ny, nz)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-    z = (blockIdx().z - 1) * blockDim().z + threadIdx().z
++    x = (blockIdx().x - 1) * TX + threadIdx().x
++    y = (blockIdx().y - 1) * TY + threadIdx().y
++    z = (blockIdx().z - 1) * TZ + threadIdx().z
+     if (1 < x < nx) && (1 < y < ny) && (1 < z < nz)
+         @inbounds U[x, y, z] += DU[x, y, z] * dt
+         @inbounds V[x, y, z] += DV[x, y, z] * dt
+     end
+-    return
++    return nothing
+ end
+ 
+ struct CandidateState{A}
+@@ -47,7 +102,7 @@ struct CandidateState{A}
+     DV::A
+ end
+ 
+-function prepare_candidate(U::AbstractArray{<:AbstractFloat,3}, V::AbstractArray{<:AbstractFloat,3})
++function prepare_candidate(U::AbstractArray{<:AbstractFloat, 3}, V::AbstractArray{<:AbstractFloat, 3})
+     U_gpu = CuArray(U)
+     V_gpu = CuArray(V)
+     return CandidateState(U_gpu, V_gpu, similar(U_gpu), similar(V_gpu))
+@@ -55,15 +110,21 @@ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny, nz = size(state.U)
+-    threads = (8, 8, 8)
+-    blocks = (cld(nx, 8), cld(ny, 8), cld(nz, 8))
++    threads = (TX, TY, TZ)
++    blocks = (cld(nx, TX), cld(ny, TY), cld(nz, TZ))
+     T = eltype(state.U)
++    D_u = T(p.D_u)
++    D_v = T(p.D_v)
++    F = T(p.F)
++    kpar = T(p.k)
++    dx = T(p.dx)
++    dt = T(p.dt)
+     for _ in 1:steps
+         @cuda threads=threads blocks=blocks calculate!(
+-            state.DU, state.DV, state.U, state.V, T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dx), nx, ny, nz,
++            state.DU, state.DV, state.U, state.V, D_u, D_v, F, kpar, dx, nx, ny, nz,
+         )
+         @cuda threads=threads blocks=blocks update!(
+-            state.U, state.V, state.DU, state.DV, T(p.dt), nx, ny, nz,
++            state.U, state.V, state.DU, state.DV, dt, nx, ny, nz,
+         )
+     end
+     return state
+@@ -71,4 +132,4 @@ end
+ 
+ candidate_fields(state::CandidateState) = (state.U, state.V)
+ 
+-end
++end
+\ No newline at end of file

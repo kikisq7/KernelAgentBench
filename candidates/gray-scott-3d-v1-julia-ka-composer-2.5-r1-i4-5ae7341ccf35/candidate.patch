@@ -1,0 +1,146 @@
+diff --git a/kernels/gray_scott_3d/ka/candidate.jl b/kernels/gray_scott_3d/ka/candidate.jl
+index 8f5f69b..e0bae0d 100644
+--- a/kernels/gray_scott_3d/ka/candidate.jl
++++ b/kernels/gray_scott_3d/ka/candidate.jl
+@@ -1,45 +1,75 @@
+ module GrayScottCandidate
+ 
+-# Two KernelAbstractions launches per step, workgroup (8, 8, 8). The body is the
+-# portable form of the CUDA kernel: no CUDA intrinsics. Indices are 1-based.
++# Two KernelAbstractions launches per step; x-wide workgroups for coalescing. Only interior cells
++# are launched (no boundary branches). Kernels are compiled once in prepare_candidate.
+ 
+ using KernelAbstractions
+ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, z, dx)
+-    @inbounds d_ax = (A[x - 1, y, z] - (2 * A[x, y, z]) + A[x + 1, y, z]) / dx
+-    @inbounds d_ay = (A[x, y - 1, z] - (2 * A[x, y, z]) + A[x, y + 1, z]) / dx
+-    @inbounds d_az = (A[x, y, z - 1] - (2 * A[x, y, z]) + A[x, y, z + 1]) / dx
+-    return (d_ax + d_ay) + d_az
+-end
++const WORKGROUP_CALC = (32, 4, 4)
++const WORKGROUP_UPDATE = (128, 2, 2)
++
++@kernel function calculate!(
++        DU, DV, @Const(U), @Const(V), D_u, D_v, F, fk, inv_dx, nx, nxy,
++    )
++    ix, iy, iz = @index(Global, NTuple)
++    x = ix + 1
++    y = iy + 1
++    z = iz + 1
++    idx = x + (y - 1) * nx + (z - 1) * nxy
++    @inbounds begin
++        u_c = U[idx]
++        v_c = V[idx]
++
++        u_xm = U[idx - 1]
++        u_xp = U[idx + 1]
++        u_ym = U[idx - nx]
++        u_yp = U[idx + nx]
++        u_zm = U[idx - nxy]
++        u_zp = U[idx + nxy]
++
++        v_xm = V[idx - 1]
++        v_xp = V[idx + 1]
++        v_ym = V[idx - nx]
++        v_yp = V[idx + nx]
++        v_zm = V[idx - nxy]
++        v_zp = V[idx + nxy]
+ 
+-@kernel function calculate!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny, nz)
+-    x, y, z = @index(Global, NTuple)
+-    if (1 < x < nx) && (1 < y < ny) && (1 < z < nz)
+-        ΔU = laplacian(U, x, y, z, dx)
+-        ΔV = laplacian(V, x, y, z, dx)
+-        UVV = @inbounds U[x, y, z] * (V[x, y, z] * V[x, y, z])
+-        @inbounds DU[x, y, z] = D_u * ΔU - UVV + F * (1 - U[x, y, z])
+-        @inbounds DV[x, y, z] = D_v * ΔV + UVV - (F + k) * V[x, y, z]
++        u_nbr = (u_xm + u_xp) + (u_ym + u_yp) + (u_zm + u_zp)
++        v_nbr = (v_xm + v_xp) + (v_ym + v_yp) + (v_zm + v_zp)
++        lapU = (u_nbr - (6 * u_c)) * inv_dx
++        lapV = (v_nbr - (6 * v_c)) * inv_dx
++
++        v_sq = v_c * v_c
++        uvv = u_c * v_sq
++
++        DU[idx] = (D_u * lapU - uvv) + F * (one(eltype(U)) - u_c)
++        DV[idx] = (D_v * lapV + uvv) - fk * v_c
+     end
+ end
+ 
+-@kernel function update!(U, V, DU, DV, dt, nx, ny, nz)
+-    x, y, z = @index(Global, NTuple)
+-    if (1 < x < nx) && (1 < y < ny) && (1 < z < nz)
+-        @inbounds U[x, y, z] += DU[x, y, z] * dt
+-        @inbounds V[x, y, z] += DV[x, y, z] * dt
++@kernel function update!(U, V, @Const(DU), @Const(DV), dt, nx, nxy)
++    ix, iy, iz = @index(Global, NTuple)
++    x = ix + 1
++    y = iy + 1
++    z = iz + 1
++    idx = x + (y - 1) * nx + (z - 1) * nxy
++    @inbounds begin
++        U[idx] += DU[idx] * dt
++        V[idx] += DV[idx] * dt
+     end
+ end
+ 
+-struct CandidateState{B,A}
++struct CandidateState{B,A,C,U}
+     backend::B
+     U::A
+     V::A
+     DU::A
+     DV::A
++    calculate_kernel!::C
++    update_kernel!::U
+ end
+ 
+ function prepare_candidate(U::AbstractArray{<:AbstractFloat,3}, V::AbstractArray{<:AbstractFloat,3}; backend=select_backend())
+@@ -47,20 +77,28 @@ function prepare_candidate(U::AbstractArray{<:AbstractFloat,3}, V::AbstractArray
+     V_gpu = to_device(backend, V)
+     DU = KernelAbstractions.allocate(backend, eltype(U), size(U)...)
+     DV = KernelAbstractions.allocate(backend, eltype(U), size(U)...)
+-    return CandidateState(backend, U_gpu, V_gpu, DU, DV)
++    calculate_kernel! = calculate!(backend, WORKGROUP_CALC)
++    update_kernel! = update!(backend, WORKGROUP_UPDATE)
++    return CandidateState(backend, U_gpu, V_gpu, DU, DV, calculate_kernel!, update_kernel!)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    nx, ny, nz = size(state.U)
+-    calculate_kernel! = calculate!(state.backend, (8, 8, 8))
+-    update_kernel! = update!(state.backend, (8, 8, 8))
++    nx, ny, _ = size(state.U)
+     T = eltype(state.U)
++    inv_dx = one(T) / T(p.dx)
++    fk = T(p.F) + T(p.k)
++    nxy = nx * ny
++    interior = (nx - 2, ny - 2, size(state.U, 3) - 2)
+     for _ in 1:steps
+-        calculate_kernel!(
+-            state.DU, state.DV, state.U, state.V, T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dx), nx, ny, nz;
+-            ndrange=(nx, ny, nz),
++        state.calculate_kernel!(
++            state.DU, state.DV, state.U, state.V,
++            T(p.D_u), T(p.D_v), T(p.F), fk, inv_dx, nx, nxy;
++            ndrange=interior,
++        )
++        state.update_kernel!(
++            state.U, state.V, state.DU, state.DV, T(p.dt), nx, nxy;
++            ndrange=interior,
+         )
+-        update_kernel!(state.U, state.V, state.DU, state.DV, T(p.dt), nx, ny, nz; ndrange=(nx, ny, nz))
+     end
+     KernelAbstractions.synchronize(state.backend)
+     return state
+@@ -68,4 +106,4 @@ end
+ 
+ candidate_fields(state::CandidateState) = (state.U, state.V)
+ 
+-end
++end
+\ No newline at end of file

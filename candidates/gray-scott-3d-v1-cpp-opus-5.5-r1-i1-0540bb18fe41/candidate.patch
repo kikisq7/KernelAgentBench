@@ -1,0 +1,876 @@
+diff --git a/cpp/gray_scott_3d/candidate_kernel.cl b/cpp/gray_scott_3d/candidate_kernel.cl
+index d9169b9..29d870d 100644
+--- a/cpp/gray_scott_3d/candidate_kernel.cl
++++ b/cpp/gray_scott_3d/candidate_kernel.cl
+@@ -1,6 +1,21 @@
+-// Two-pass 7-point Gray-Scott step. Indices are 0-based and x is contiguous.
+-// Ghosts on all six faces are skipped. The host launches this twice per step.
++// Gray-Scott 7-point step, optimized. Indices are 0-based and x is contiguous.
+ // -DGS_FLOAT selects Float32. The default is Float64.
++//
++// The two passes of the reference (dU/dV, then U += dU*dt) are fused, but never
++// in place: every kernel reads the "in" pair and writes a *different* "out" pair
++// (ping-pong buffers on the host), so a cell's new value depends only on the
++// fields at the start of the step. Ghost cells on all six faces are copied from
++// "in" to "out" unchanged, so they stay exactly at their initial values.
++//
++//   calculate_gs   one step per launch. A (GS1_TX, GS1_TY, 1) block owns an xy
++//                  tile and marches along z, keeping the z-1/z/z+1 column in
++//                  registers and the current xy plane (with halo) in local memory.
++//   calculate_gs2  two steps per launch (temporal blocking). A (GS2_TX, GS2_TY, 1)
++//                  block loads an xy tile with a 2-cell halo, computes the
++//                  intermediate step on the 1-cell-halo region into local memory and
++//                  the final step on the inner tile while marching along z. The
++//                  intermediate state never touches global memory.
++//   update_gs      the reference second pass (U += dU*dt), kept for completeness.
+ 
+ #ifdef GS_FLOAT
+ typedef float gs_real;
+@@ -9,34 +24,227 @@ typedef float gs_real;
+ typedef double gs_real;
+ #endif
+ 
+-gs_real laplacian(__global const gs_real* a, int x, int y, int z, gs_real dx, int nx, int ny) {
+-    const int base = x + nx * y + nx * ny * z;
+-    const gs_real center = a[base];
++#ifndef GS1_TX
++#define GS1_TX 32
++#endif
++#ifndef GS1_TY
++#define GS1_TY 8
++#endif
++#ifndef GS2_TX
++#define GS2_TX 32
++#endif
++#ifndef GS2_TY
++#define GS2_TY 16
++#endif
++
++// One explicit Euler update of a single interior cell, same operation order as
++// the reference: lap = (dxx + dyy) + dzz, uvv = U*(V*V), then U + dU*dt.
++inline void gs_cell(
++    const gs_real uc, const gs_real uxm, const gs_real uxp, const gs_real uym, const gs_real uyp,
++    const gs_real uzm, const gs_real uzp,
++    const gs_real vc, const gs_real vxm, const gs_real vxp, const gs_real vym, const gs_real vyp,
++    const gs_real vzm, const gs_real vzp,
++    const gs_real d_u, const gs_real d_v, const gs_real feed, const gs_real kill,
++    const gs_real inv_dx, const gs_real dt, gs_real* out_u, gs_real* out_v
++) {
+     const gs_real two = (gs_real)2;
+-    const gs_real d_ax = (a[base - 1] - (two * center) + a[base + 1]) / dx;
+-    const gs_real d_ay = (a[base - nx] - (two * center) + a[base + nx]) / dx;
+-    const int stride_z = nx * ny;
+-    const gs_real d_az = (a[base - stride_z] - (two * center) + a[base + stride_z]) / dx;
+-    return (d_ax + d_ay) + d_az;
++    const gs_real one = (gs_real)1;
++    const gs_real cu = two * uc;
++    const gs_real cv = two * vc;
++    const gs_real lap_u = ((uxm - cu + uxp) * inv_dx + (uym - cu + uyp) * inv_dx) + (uzm - cu + uzp) * inv_dx;
++    const gs_real lap_v = ((vxm - cv + vxp) * inv_dx + (vym - cv + vyp) * inv_dx) + (vzm - cv + vzp) * inv_dx;
++    const gs_real uvv = uc * (vc * vc);
++    const gs_real du = d_u * lap_u - uvv + feed * (one - uc);
++    const gs_real dv = d_v * lap_v + uvv - (feed + kill) * vc;
++    *out_u = uc + du * dt;
++    *out_v = vc + dv * dt;
+ }
+ 
+-__kernel void calculate_gs(
+-    __global gs_real* du, __global gs_real* dv,
+-    __global const gs_real* u, __global const gs_real* v,
+-    const gs_real d_u, const gs_real d_v, const gs_real feed, const gs_real kill, const gs_real dx,
+-    const int nx, const int ny, const int nz
++__kernel __attribute__((reqd_work_group_size(GS1_TX, GS1_TY, 1)))
++void calculate_gs(
++    __global gs_real* restrict out_u, __global gs_real* restrict out_v,
++    __global const gs_real* restrict in_u, __global const gs_real* restrict in_v,
++    const gs_real d_u, const gs_real d_v, const gs_real feed, const gs_real kill,
++    const gs_real inv_dx, const gs_real dt,
++    const int nx, const int ny, const int nz, const int zchunk
+ ) {
+-    const int x = (int)get_global_id(0);
+-    const int y = (int)get_global_id(1);
+-    const int z = (int)get_global_id(2);
+-    if ((0 < x && x < nx - 1) && (0 < y && y < ny - 1) && (0 < z && z < nz - 1)) {
+-        const int i = x + nx * y + nx * ny * z;
+-        const gs_real lap_u = laplacian(u, x, y, z, dx, nx, ny);
+-        const gs_real lap_v = laplacian(v, x, y, z, dx, nx, ny);
+-        const gs_real uvv = u[i] * (v[i] * v[i]);
+-        const gs_real one = (gs_real)1;
+-        du[i] = d_u * lap_u - uvv + feed * (one - u[i]);
+-        dv[i] = d_v * lap_v + uvv - (feed + kill) * v[i];
++    __local gs_real tu[2][GS1_TY + 2][GS1_TX + 2];
++    __local gs_real tv[2][GS1_TY + 2][GS1_TX + 2];
++
++    const int lx = (int)get_local_id(0);
++    const int ly = (int)get_local_id(1);
++    const int x = (int)get_group_id(0) * GS1_TX + lx;
++    const int y = (int)get_group_id(1) * GS1_TY + ly;
++    const int z0 = (int)get_group_id(2) * zchunk;
++    const int z1 = min(z0 + zchunk, nz);
++    const int plane = nx * ny;
++    const int col = x + nx * y;
++
++    const bool inxy = x < nx && y < ny;
++    const bool intxy = x > 0 && x < nx - 1 && y > 0 && y < ny - 1;
++
++    // Edge lanes also fetch the x halo, edge rows the y halo.
++    const int hxo = (lx == 0) ? -1 : 1;
++    const int hxl = (lx == 0) ? 0 : GS1_TX + 1;
++    const bool hx = (lx == 0 || lx == GS1_TX - 1) && y < ny && (x + hxo) >= 0 && (x + hxo) < nx;
++    const int hyo = (ly == 0) ? -nx : nx;
++    const int hyl = (ly == 0) ? 0 : GS1_TY + 1;
++    const bool hy = (ly == 0 || ly == GS1_TY - 1) && x < nx && (y + (ly == 0 ? -1 : 1)) >= 0 &&
++                    (y + (ly == 0 ? -1 : 1)) < ny;
++
++    gs_real um = 0, uc = 0, up = 0;
++    gs_real vm = 0, vc = 0, vp = 0;
++    if (inxy) {
++        if (z0 > 0) {
++            um = in_u[col + (z0 - 1) * plane];
++            vm = in_v[col + (z0 - 1) * plane];
++        }
++        uc = in_u[col + z0 * plane];
++        vc = in_v[col + z0 * plane];
++        if (z0 + 1 < nz) {
++            up = in_u[col + (z0 + 1) * plane];
++            vp = in_v[col + (z0 + 1) * plane];
++        }
++    }
++
++    for (int z = z0; z < z1; ++z) {
++        const int p = z & 1;
++        const int base = col + z * plane;
++        // Prefetch the column two planes ahead; it is consumed next iteration.
++        gs_real un = 0, vn = 0;
++        if (inxy && z + 2 < nz) {
++            un = in_u[base + 2 * plane];
++            vn = in_v[base + 2 * plane];
++        }
++        tu[p][ly + 1][lx + 1] = uc;
++        tv[p][ly + 1][lx + 1] = vc;
++        if (hx) {
++            tu[p][ly + 1][hxl] = in_u[base + hxo];
++            tv[p][ly + 1][hxl] = in_v[base + hxo];
++        }
++        if (hy) {
++            tu[p][hyl][lx + 1] = in_u[base + hyo];
++            tv[p][hyl][lx + 1] = in_v[base + hyo];
++        }
++        // Double-buffered plane: one barrier per z is enough (see host notes).
++        barrier(CLK_LOCAL_MEM_FENCE);
++        if (inxy) {
++            gs_real ou = uc;
++            gs_real ov = vc;
++            if (intxy && z > 0 && z < nz - 1) {
++                gs_cell(
++                    uc, tu[p][ly + 1][lx], tu[p][ly + 1][lx + 2], tu[p][ly][lx + 1], tu[p][ly + 2][lx + 1], um, up,
++                    vc, tv[p][ly + 1][lx], tv[p][ly + 1][lx + 2], tv[p][ly][lx + 1], tv[p][ly + 2][lx + 1], vm, vp,
++                    d_u, d_v, feed, kill, inv_dx, dt, &ou, &ov
++                );
++            }
++            out_u[base] = ou;
++            out_v[base] = ov;
++        }
++        um = uc; uc = up; up = un;
++        vm = vc; vc = vp; vp = vn;
++    }
++}
++
++__kernel __attribute__((reqd_work_group_size(GS2_TX, GS2_TY, 1)))
++void calculate_gs2(
++    __global gs_real* restrict out_u, __global gs_real* restrict out_v,
++    __global const gs_real* restrict in_u, __global const gs_real* restrict in_v,
++    const gs_real d_u, const gs_real d_v, const gs_real feed, const gs_real kill,
++    const gs_real inv_dx, const gs_real dt,
++    const int nx, const int ny, const int nz, const int zchunk
++) {
++    // Input plane and intermediate plane, both double-buffered by z parity.
++    __local gs_real su[2][GS2_TY][GS2_TX];
++    __local gs_real sv[2][GS2_TY][GS2_TX];
++    __local gs_real mu[2][GS2_TY][GS2_TX];
++    __local gs_real mv[2][GS2_TY][GS2_TX];
++
++    const int lx = (int)get_local_id(0);
++    const int ly = (int)get_local_id(1);
++    const int x = (int)get_group_id(0) * (GS2_TX - 4) + lx - 2;
++    const int y = (int)get_group_id(1) * (GS2_TY - 4) + ly - 2;
++    const int z0 = (int)get_group_id(2) * zchunk;
++    const int z1 = min(z0 + zchunk, nz);
++    const int plane = nx * ny;
++
++    const bool inxy = x >= 0 && x < nx && y >= 0 && y < ny;
++    const bool intxy = x > 0 && x < nx - 1 && y > 0 && y < ny - 1;
++    const bool midreg = lx >= 1 && lx < GS2_TX - 1 && ly >= 1 && ly < GS2_TY - 1 && inxy;
++    const bool outreg = lx >= 2 && lx < GS2_TX - 2 && ly >= 2 && ly < GS2_TY - 2 && inxy;
++    const int col = inxy ? x + nx * y : 0;
++
++    // Input column: am = z-1, ac = z, ap = z+1 around the intermediate plane zi.
++    gs_real aum = 0, auc = 0, aup = 0;
++    gs_real avm = 0, avc = 0, avp = 0;
++    // Intermediate column: bm2 = zi-2, bm1 = zi-1.
++    gs_real bum2 = 0, bum1 = 0;
++    gs_real bvm2 = 0, bvm1 = 0;
++
++    if (inxy) {
++        if (z0 - 2 >= 0) {
++            aum = in_u[col + (z0 - 2) * plane];
++            avm = in_v[col + (z0 - 2) * plane];
++        }
++        if (z0 - 1 >= 0) {
++            auc = in_u[col + (z0 - 1) * plane];
++            avc = in_v[col + (z0 - 1) * plane];
++        }
++        aup = in_u[col + z0 * plane];
++        avp = in_v[col + z0 * plane];
++    }
++
++    for (int zi = z0 - 1; zi <= z1; ++zi) {
++        // Prefetch the column at zi+2; it becomes ap next iteration.
++        gs_real aun = 0, avn = 0;
++        if (inxy && zi + 2 < nz && zi + 2 >= 0) {
++            aun = in_u[col + (zi + 2) * plane];
++            avn = in_v[col + (zi + 2) * plane];
++        }
++        const int p = zi & 1;
++        su[p][ly][lx] = auc;
++        sv[p][ly][lx] = avc;
++        barrier(CLK_LOCAL_MEM_FENCE);
++
++        // Intermediate state at plane zi on the 1-cell-halo region.
++        gs_real bu = 0, bv = 0;
++        if (midreg && zi >= 0 && zi < nz) {
++            bu = auc;
++            bv = avc;
++            if (intxy && zi > 0 && zi < nz - 1) {
++                gs_cell(
++                    auc, su[p][ly][lx - 1], su[p][ly][lx + 1], su[p][ly - 1][lx], su[p][ly + 1][lx], aum, aup,
++                    avc, sv[p][ly][lx - 1], sv[p][ly][lx + 1], sv[p][ly - 1][lx], sv[p][ly + 1][lx], avm, avp,
++                    d_u, d_v, feed, kill, inv_dx, dt, &bu, &bv
++                );
++            }
++        }
++
++        // Final state at plane zo = zi - 1 from the intermediate planes zi-2..zi.
++        // Plane zi-1 of the intermediate was published last iteration.
++        const int zo = zi - 1;
++        if (outreg && zo >= z0) {
++            const int q = zo & 1;
++            gs_real ou = aum;
++            gs_real ov = avm;
++            if (intxy && zo > 0 && zo < nz - 1) {
++                gs_cell(
++                    bum1, mu[q][ly][lx - 1], mu[q][ly][lx + 1], mu[q][ly - 1][lx], mu[q][ly + 1][lx], bum2, bu,
++                    bvm1, mv[q][ly][lx - 1], mv[q][ly][lx + 1], mv[q][ly - 1][lx], mv[q][ly + 1][lx], bvm2, bv,
++                    d_u, d_v, feed, kill, inv_dx, dt, &ou, &ov
++                );
++            }
++            out_u[col + zo * plane] = ou;
++            out_v[col + zo * plane] = ov;
++        }
++
++        mu[p][ly][lx] = bu;
++        mv[p][ly][lx] = bv;
++
++        aum = auc; auc = aup; aup = aun;
++        avm = avc; avc = avp; avp = avn;
++        bum2 = bum1; bum1 = bu;
++        bvm2 = bvm1; bvm1 = bv;
+     }
+ }
+ 
+diff --git a/cpp/gray_scott_3d/candidate_opencl.hpp b/cpp/gray_scott_3d/candidate_opencl.hpp
+index 1d0d8b9..84925b5 100644
+--- a/cpp/gray_scott_3d/candidate_opencl.hpp
++++ b/cpp/gray_scott_3d/candidate_opencl.hpp
+@@ -1,20 +1,586 @@
+ #pragma once
+ 
++// Optimized OpenCL host for the 3D Gray-Scott candidate.
++//
++// * The kernel source is built once per precision and cached (the reference
++//   rebuilds it on every call).
++// * Device buffers are cached per size and used as ping-pong pairs: a step reads
++//   (u, v) from one pair and writes the next state into the other pair, so the
++//   two reference passes are fused without any in-place write.
++// * Two kernels: calculate_gs (one step, z-marching) and calculate_gs2 (two
++//   steps per launch with temporal blocking in local memory). The fastest
++//   variant and z-chunking is measured once per grid shape on the device (the
++//   measurement writes only into the scratch pair, never the user's data).
++// * Host<->device transfers can go through a small pinned staging ring filled by
++//   several threads, which is much faster than the driver's pageable path on
++//   large grids. The path is also chosen by a one-time measurement per size.
++
+ #include "opencl_run.hpp"
+ 
++#include <algorithm>
++#include <atomic>
++#include <cctype>
++#include <chrono>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <tuple>
++#include <type_traits>
++#include <vector>
++
+ namespace gray_scott_opencl_candidate {
+ 
++namespace detail {
++
++constexpr int GS1_TX = 32;
++constexpr int GS1_TY = 8;
++constexpr int GS2_TX = 32;
++constexpr int GS2_TY = 16;
++
++struct Program {
++    cl_program program = nullptr;
++    cl_kernel step1 = nullptr;
++    cl_kernel step2 = nullptr;
++    std::size_t step1_max = 0;
++    std::size_t step2_max = 0;
++};
++
++inline std::string read_source() {
++    const std::filesystem::path path = opencl_kernel_path("candidate_kernel.cl");
++    std::ifstream input(path);
++    if (!input) {
++        throw std::runtime_error("failed to read " + path.string());
++    }
++    std::ostringstream buffer;
++    buffer << input.rdbuf();
++    return buffer.str();
++}
++
++inline cl_program try_build(const std::string& source, const std::string& options, bool& ok, std::string& log_out) {
++    OpenCLState& state = OpenCLState::instance();
++    const char* text = source.c_str();
++    const std::size_t length = source.size();
++    cl_int error = 0;
++    cl_program program = clCreateProgramWithSource(state.context, 1, &text, &length, &error);
++    cl_check(error, "clCreateProgramWithSource");
++    error = clBuildProgram(program, 1, &state.device, options.c_str(), nullptr, nullptr);
++    if (error != CL_SUCCESS) {
++        std::size_t log_size = 0;
++        clGetProgramBuildInfo(program, state.device, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_size);
++        std::vector<char> log(log_size + 1, '\0');
++        clGetProgramBuildInfo(program, state.device, CL_PROGRAM_BUILD_LOG, log_size, log.data(), nullptr);
++        log_out = log.data();
++        clReleaseProgram(program);
++        ok = false;
++        return nullptr;
++    }
++    ok = true;
++    return program;
++}
++
++inline bool device_is_nvidia() {
++    OpenCLState& state = OpenCLState::instance();
++    char vendor[256] = {0};
++    clGetDeviceInfo(state.device, CL_DEVICE_VENDOR, sizeof(vendor) - 1, vendor, nullptr);
++    std::string text(vendor);
++    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return (char)std::tolower(c); });
++    return text.find("nvidia") != std::string::npos;
++}
++
++// Programs live for the whole process; they are intentionally never released so
++// no OpenCL call happens during static destruction.
++// flavor 0: default build (on NVIDIA with registers capped at 64 so two
++// 512-thread temporal blocks fit per SM). flavor 1: uncapped (NVIDIA only;
++// returns nullptr elsewhere since it would be identical to flavor 0).
++inline Program* program_for(bool is_float, int flavor = 0) {
++    static std::map<std::pair<bool, int>, Program*> cache;
++    auto found = cache.find({is_float, flavor});
++    if (found != cache.end()) {
++        return found->second;
++    }
++    if (flavor == 1 && !device_is_nvidia()) {
++        cache[{is_float, flavor}] = nullptr;
++        return nullptr;
++    }
++    const std::string source = read_source();
++    std::string options = is_float ? "-DGS_FLOAT" : "";
++    options += " -DGS1_TX=" + std::to_string(GS1_TX) + " -DGS1_TY=" + std::to_string(GS1_TY) +
++               " -DGS2_TX=" + std::to_string(GS2_TX) + " -DGS2_TY=" + std::to_string(GS2_TY);
++    bool ok = false;
++    std::string log;
++    cl_program program = nullptr;
++    if (flavor == 0 && device_is_nvidia()) {
++        program = try_build(source, options + " -cl-nv-maxrregcount=64", ok, log);
++    }
++    if (!ok) {
++        program = try_build(source, options, ok, log);
++    }
++    if (!ok) {
++        throw std::runtime_error("OpenCL build failed:\n" + log);
++    }
++    auto* entry = new Program();
++    entry->program = program;
++    cl_int error = 0;
++    entry->step1 = clCreateKernel(program, "calculate_gs", &error);
++    cl_check(error, "calculate_gs");
++    entry->step2 = clCreateKernel(program, "calculate_gs2", &error);
++    cl_check(error, "calculate_gs2");
++    OpenCLState& state = OpenCLState::instance();
++    clGetKernelWorkGroupInfo(
++        entry->step1, state.device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(std::size_t), &entry->step1_max, nullptr
++    );
++    clGetKernelWorkGroupInfo(
++        entry->step2, state.device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(std::size_t), &entry->step2_max, nullptr
++    );
++    if (entry->step1_max < static_cast<std::size_t>(GS1_TX * GS1_TY)) {
++        throw std::runtime_error("calculate_gs work-group does not fit on this device");
++    }
++    cache[{is_float, flavor}] = entry;
++    return entry;
++}
++
++// Ping-pong device buffers, cached by byte size (one set per precision).
++struct Buffers {
++    std::size_t bytes = 0;
++    cl_mem u[2] = {nullptr, nullptr};
++    cl_mem v[2] = {nullptr, nullptr};
++};
++
++inline Buffers& buffers_for(bool is_float, std::size_t bytes) {
++    static Buffers* cache[2] = {nullptr, nullptr};
++    Buffers*& entry = cache[is_float ? 1 : 0];
++    if (entry != nullptr && entry->bytes == bytes) {
++        return *entry;
++    }
++    if (entry != nullptr) {
++        for (int i = 0; i < 2; ++i) {
++            clReleaseMemObject(entry->u[i]);
++            clReleaseMemObject(entry->v[i]);
++        }
++        delete entry;
++        entry = nullptr;
++    }
++    OpenCLState& state = OpenCLState::instance();
++    auto* created = new Buffers();
++    created->bytes = bytes;
++    cl_int error = 0;
++    for (int i = 0; i < 2; ++i) {
++        created->u[i] = clCreateBuffer(state.context, CL_MEM_READ_WRITE, bytes, nullptr, &error);
++        cl_check(error, "clCreateBuffer u");
++        created->v[i] = clCreateBuffer(state.context, CL_MEM_READ_WRITE, bytes, nullptr, &error);
++        cl_check(error, "clCreateBuffer v");
++    }
++    entry = created;
++    return *entry;
++}
++
++// ---------------------------------------------------------------------------
++// Transfers.
++
++struct Staging {
++    cl_mem buffer = nullptr;
++    char* host = nullptr;
++    int workers = 0;
++    std::size_t slot_bytes = 0;
++    bool ok = false;
++};
++
++inline Staging& staging() {
++    static Staging* instance = nullptr;
++    if (instance != nullptr) {
++        return *instance;
++    }
++    instance = new Staging();
++    OpenCLState& state = OpenCLState::instance();
++    unsigned hw = std::thread::hardware_concurrency();
++    instance->workers = static_cast<int>(std::max(1u, std::min(hw == 0 ? 4u : hw, 8u)));
++    instance->slot_bytes = std::size_t(8) << 20;
++    const std::size_t total = instance->slot_bytes * 2 * instance->workers;
++    cl_int error = 0;
++    instance->buffer = clCreateBuffer(state.context, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, total, nullptr, &error);
++    if (error != CL_SUCCESS) {
++        return *instance;
++    }
++    void* mapped = clEnqueueMapBuffer(
++        state.queue, instance->buffer, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, total, 0, nullptr, nullptr, &error
++    );
++    if (error != CL_SUCCESS || mapped == nullptr) {
++        return *instance;
++    }
++    instance->host = static_cast<char*>(mapped);
++    instance->ok = true;
++    return *instance;
++}
++
++struct Job {
++    char* host;
++    cl_mem device;
++    std::size_t bytes;
++};
++
++inline void transfer_pageable(const std::vector<Job>& jobs, bool upload) {
++    OpenCLState& state = OpenCLState::instance();
++    for (const Job& job : jobs) {
++        if (upload) {
++            cl_check(
++                clEnqueueWriteBuffer(state.queue, job.device, CL_FALSE, 0, job.bytes, job.host, 0, nullptr, nullptr),
++                "clEnqueueWriteBuffer"
++            );
++        } else {
++            cl_check(
++                clEnqueueReadBuffer(state.queue, job.device, CL_FALSE, 0, job.bytes, job.host, 0, nullptr, nullptr),
++                "clEnqueueReadBuffer"
++            );
++        }
++    }
++    cl_check(clFinish(state.queue), "clFinish");
++}
++
++// Each worker owns two pinned slots and streams every workers-th chunk through
++// them, overlapping its host memcpy with the DMA of its other slot.
++inline void transfer_pinned(const std::vector<Job>& jobs, bool upload) {
++    Staging& stage = staging();
++    OpenCLState& state = OpenCLState::instance();
++    struct Chunk {
++        char* host;
++        cl_mem device;
++        std::size_t offset;
++        std::size_t bytes;
++    };
++    std::vector<Chunk> chunks;
++    for (const Job& job : jobs) {
++        for (std::size_t offset = 0; offset < job.bytes; offset += stage.slot_bytes) {
++            chunks.push_back({job.host + offset, job.device, offset, std::min(stage.slot_bytes, job.bytes - offset)});
++        }
++    }
++    const int workers = std::max(1, std::min<int>(stage.workers, static_cast<int>(chunks.size())));
++    std::atomic<int> failure{CL_SUCCESS};
++    auto work = [&](int t) {
++        char* slot[2] = {stage.host + (2 * t) * stage.slot_bytes, stage.host + (2 * t + 1) * stage.slot_bytes};
++        cl_event events[2] = {nullptr, nullptr};
++        auto finish = [&](int s) {
++            if (events[s] != nullptr) {
++                cl_int status = clWaitForEvents(1, &events[s]);
++                if (status != CL_SUCCESS) failure = status;
++                clReleaseEvent(events[s]);
++                events[s] = nullptr;
++            }
++        };
++        if (upload) {
++            int k = 0;
++            for (std::size_t c = t; c < chunks.size(); c += workers, ++k) {
++                const int s = k & 1;
++                finish(s);
++                const Chunk& chunk = chunks[c];
++                std::memcpy(slot[s], chunk.host, chunk.bytes);
++                cl_int status = clEnqueueWriteBuffer(
++                    state.queue, chunk.device, CL_FALSE, chunk.offset, chunk.bytes, slot[s], 0, nullptr, &events[s]
++                );
++                if (status != CL_SUCCESS) {
++                    failure = status;
++                    events[s] = nullptr;
++                    break;
++                }
++                clFlush(state.queue);
++            }
++            finish(0);
++            finish(1);
++        } else {
++            int k = 0;
++            const Chunk* pending = nullptr;
++            for (std::size_t c = t; c < chunks.size(); c += workers, ++k) {
++                const int s = k & 1;
++                const Chunk& chunk = chunks[c];
++                cl_int status = clEnqueueReadBuffer(
++                    state.queue, chunk.device, CL_FALSE, chunk.offset, chunk.bytes, slot[s], 0, nullptr, &events[s]
++                );
++                if (status != CL_SUCCESS) {
++                    failure = status;
++                    events[s] = nullptr;
++                    break;
++                }
++                clFlush(state.queue);
++                if (pending != nullptr) {
++                    finish(s ^ 1);
++                    std::memcpy(pending->host, slot[s ^ 1], pending->bytes);
++                }
++                pending = &chunk;
++            }
++            if (pending != nullptr && failure == CL_SUCCESS) {
++                const int s = (k - 1) & 1;
++                finish(s);
++                std::memcpy(pending->host, slot[s], pending->bytes);
++            }
++            finish(0);
++            finish(1);
++        }
++    };
++    std::vector<std::thread> threads;
++    for (int t = 1; t < workers; ++t) {
++        threads.emplace_back(work, t);
++    }
++    work(0);
++    for (std::thread& thread : threads) {
++        thread.join();
++    }
++    cl_check(failure.load(), upload ? "pinned upload" : "pinned download");
++}
++
++// 0 = undecided, 1 = pageable, 2 = pinned. Decided per byte count by timing both
++// paths once on real data (both paths produce identical results).
++inline int& transfer_choice(std::size_t bytes, bool upload) {
++    static std::map<std::pair<std::size_t, bool>, int> choice;
++    return choice[{bytes, upload}];
++}
++
++inline double seconds_now() {
++    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++inline void transfer(const std::vector<Job>& jobs, bool upload) {
++    std::size_t bytes = 0;
++    for (const Job& job : jobs) bytes += job.bytes;
++    int& choice = transfer_choice(bytes, upload);
++    if (!staging().ok) {
++        choice = 1;
++    }
++    if (choice == 0) {
++        OpenCLState& state = OpenCLState::instance();
++        cl_check(clFinish(state.queue), "clFinish");
++        // Alternate the paths twice so first-touch costs do not bias the pick.
++        double pinned = 1e30, pageable = 1e30;
++        for (int trial = 0; trial < 2; ++trial) {
++            double t0 = seconds_now();
++            transfer_pinned(jobs, upload);
++            double t1 = seconds_now();
++            transfer_pageable(jobs, upload);
++            double t2 = seconds_now();
++            pinned = std::min(pinned, t1 - t0);
++            pageable = std::min(pageable, t2 - t1);
++        }
++        choice = pinned < pageable ? 2 : 1;
++        return;
++    }
++    if (choice == 2) {
++        transfer_pinned(jobs, upload);
++    } else {
++        transfer_pageable(jobs, upload);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Kernel variants.
++
++struct Variant {
++    Program* prog = nullptr;
++    int kind = 1;     // 1 = calculate_gs, 2 = calculate_gs2 (+ calculate_gs for an odd tail)
++    int zchunk1 = 0;  // z planes per block for calculate_gs
++    int zchunk2 = 0;  // z planes per block for calculate_gs2
++};
++
++// Test hook: >= 0 forces a variant index instead of measuring.
++inline int& forced_variant() {
++    static int value = -1;
++    return value;
++}
++
++inline int compute_units() {
++    static int units = 0;
++    if (units == 0) {
++        cl_uint value = 0;
++        clGetDeviceInfo(OpenCLState::instance().device, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(value), &value, nullptr);
++        units = std::max<int>(1, static_cast<int>(value));
++    }
++    return units;
++}
++
++inline int ceil_div(int a, int b) { return (a + b - 1) / b; }
++
++// z planes per block so that about `target` blocks are launched.
++inline int pick_zchunk(int nz, int xy_blocks, int target, int min_chunk) {
++    const int chunks = std::max(1, std::min(nz, ceil_div(target, std::max(1, xy_blocks))));
++    return std::max(std::min(min_chunk, nz), ceil_div(nz, chunks));
++}
++
++template <typename Real>
++struct Launcher {
++    Real d_u, d_v, feed, kill, inv_dx, dt;
++    int nx, ny, nz;
++
++    void launch(cl_kernel kernel, cl_mem out_u, cl_mem out_v, cl_mem in_u, cl_mem in_v, int zchunk, int tx, int ty,
++                int tile_x, int tile_y) {
++        OpenCLState& state = OpenCLState::instance();
++        cl_uint arg = 0;
++        cl_check(clSetKernelArg(kernel, arg++, sizeof(cl_mem), &out_u), "arg");
++        cl_check(clSetKernelArg(kernel, arg++, sizeof(cl_mem), &out_v), "arg");
++        cl_check(clSetKernelArg(kernel, arg++, sizeof(cl_mem), &in_u), "arg");
++        cl_check(clSetKernelArg(kernel, arg++, sizeof(cl_mem), &in_v), "arg");
++        cl_check(clSetKernelArg(kernel, arg++, sizeof(Real), &d_u), "arg");
++        cl_check(clSetKernelArg(kernel, arg++, sizeof(Real), &d_v), "arg");
++        cl_check(clSetKernelArg(kernel, arg++, sizeof(Real), &feed), "arg");
++        cl_check(clSetKernelArg(kernel, arg++, sizeof(Real), &kill), "arg");
++        cl_check(clSetKernelArg(kernel, arg++, sizeof(Real), &inv_dx), "arg");
++        cl_check(clSetKernelArg(kernel, arg++, sizeof(Real), &dt), "arg");
++        cl_check(clSetKernelArg(kernel, arg++, sizeof(int), &nx), "arg");
++        cl_check(clSetKernelArg(kernel, arg++, sizeof(int), &ny), "arg");
++        cl_check(clSetKernelArg(kernel, arg++, sizeof(int), &nz), "arg");
++        cl_check(clSetKernelArg(kernel, arg++, sizeof(int), &zchunk), "arg");
++        const std::size_t global[3] = {
++            static_cast<std::size_t>(ceil_div(nx, tile_x) * tx), static_cast<std::size_t>(ceil_div(ny, tile_y) * ty),
++            static_cast<std::size_t>(ceil_div(nz, zchunk))
++        };
++        const std::size_t local[3] = {static_cast<std::size_t>(tx), static_cast<std::size_t>(ty), 1};
++        cl_check(
++            clEnqueueNDRangeKernel(state.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr),
++            "kernel launch"
++        );
++    }
++
++    void step1(const Variant& v, cl_mem out_u, cl_mem out_v, cl_mem in_u, cl_mem in_v) {
++        launch(v.prog->step1, out_u, out_v, in_u, in_v, v.zchunk1, GS1_TX, GS1_TY, GS1_TX, GS1_TY);
++    }
++
++    void step2(const Variant& v, cl_mem out_u, cl_mem out_v, cl_mem in_u, cl_mem in_v) {
++        launch(v.prog->step2, out_u, out_v, in_u, in_v, v.zchunk2, GS2_TX, GS2_TY, GS2_TX - 4, GS2_TY - 4);
++    }
++};
++
++inline std::vector<Variant> candidate_variants(bool is_float, int nx, int ny, int nz) {
++    const int units = compute_units();
++    const int xy1 = ceil_div(nx, GS1_TX) * ceil_div(ny, GS1_TY);
++    const int xy2 = ceil_div(nx, GS2_TX - 4) * ceil_div(ny, GS2_TY - 4);
++    // About 8 resident 256-thread blocks per compute unit for calculate_gs and
++    // about 2 resident 512-thread blocks for calculate_gs2 on recent NVIDIA parts.
++    const int wave1 = units * 8;
++    const int wave2 = units * 2;
++    Program* base = program_for(is_float, 0);
++    std::vector<Variant> variants;
++    for (int waves : {1, 4}) {
++        variants.push_back({base, 1, pick_zchunk(nz, xy1, wave1 * waves, 4), 0});
++    }
++    const int tail = pick_zchunk(nz, xy1, wave1 * 4, 4);
++    for (int flavor : {0, 1}) {
++        Program* prog = program_for(is_float, flavor);
++        if (prog == nullptr || prog->step2_max < static_cast<std::size_t>(GS2_TX * GS2_TY)) {
++            continue;
++        }
++        for (int waves : {1, 4}) {
++            variants.push_back({prog, 2, tail, pick_zchunk(nz, xy2, wave2 * waves, 8)});
++        }
++    }
++    return variants;
++}
++
++// Measured once per (precision, shape). Each variant reads pair 0 and writes
++// pair 1 only, so the uploaded initial state in pair 0 is untouched.
++template <typename Real>
++inline Variant choose_variant(Launcher<Real>& launcher, Buffers& bufs) {
++    const bool is_float = std::is_same<Real, float>::value;
++    static std::map<std::tuple<bool, int, int, int>, Variant> cache;
++    const auto key = std::make_tuple(is_float, launcher.nx, launcher.ny, launcher.nz);
++    if (forced_variant() >= 0) {
++        const std::vector<Variant> variants = candidate_variants(is_float, launcher.nx, launcher.ny, launcher.nz);
++        return variants[std::min<std::size_t>(forced_variant(), variants.size() - 1)];
++    }
++    auto found = cache.find(key);
++    if (found != cache.end()) {
++        return found->second;
++    }
++    const std::vector<Variant> variants = candidate_variants(is_float, launcher.nx, launcher.ny, launcher.nz);
++    OpenCLState& state = OpenCLState::instance();
++    Variant best = variants.front();
++    double best_time = 1e30;
++    for (const Variant& variant : variants) {
++        auto once = [&]() {
++            if (variant.kind == 1) {
++                launcher.step1(variant, bufs.u[1], bufs.v[1], bufs.u[0], bufs.v[0]);
++            } else {
++                launcher.step2(variant, bufs.u[1], bufs.v[1], bufs.u[0], bufs.v[0]);
++            }
++        };
++        once();
++        cl_check(clFinish(state.queue), "clFinish");
++        double t0 = seconds_now();
++        once();
++        cl_check(clFinish(state.queue), "clFinish");
++        const double single = std::max(seconds_now() - t0, 1e-6);
++        const int reps = std::max(3, std::min(40, static_cast<int>(4e-3 / single)));
++        double per_step = 1e30;
++        for (int trial = 0; trial < 2; ++trial) {
++            t0 = seconds_now();
++            for (int r = 0; r < reps; ++r) once();
++            cl_check(clFinish(state.queue), "clFinish");
++            per_step = std::min(per_step, (seconds_now() - t0) / (reps * variant.kind));
++        }
++        if (per_step < best_time) {
++            best_time = per_step;
++            best = variant;
++        }
++    }
++    cache[key] = best;
++    return best;
++}
++
++template <typename Real>
++inline void run_typed(Real* u_host, Real* v_host, std::size_t count, int nx, int ny, int nz,
++                      const GrayScottParams& params, int steps) {
++    const bool is_float = std::is_same<Real, float>::value;
++    if (steps <= 0 || count == 0) {
++        return;  // nothing to advance; the host arrays already hold the state
++    }
++    OpenCLState& state = OpenCLState::instance();
++    program_for(is_float, 0);
++    const std::size_t bytes = count * sizeof(Real);
++    Buffers& bufs = buffers_for(is_float, bytes);
++
++    transfer({{reinterpret_cast<char*>(u_host), bufs.u[0], bytes}, {reinterpret_cast<char*>(v_host), bufs.v[0], bytes}},
++             true);
++
++    Launcher<Real> launcher{
++        static_cast<Real>(params.D_u),
++        static_cast<Real>(params.D_v),
++        static_cast<Real>(params.F),
++        static_cast<Real>(params.k),
++        static_cast<Real>(1.0 / params.dx),
++        static_cast<Real>(params.dt),
++        nx,
++        ny,
++        nz,
++    };
++    const Variant variant = choose_variant(launcher, bufs);
++
++    int current = 0;
++    int remaining = steps;
++    if (variant.kind == 2) {
++        for (; remaining >= 2; remaining -= 2) {
++            launcher.step2(variant, bufs.u[current ^ 1], bufs.v[current ^ 1], bufs.u[current], bufs.v[current]);
++            current ^= 1;
++        }
++    }
++    for (; remaining > 0; --remaining) {
++        launcher.step1(variant, bufs.u[current ^ 1], bufs.v[current ^ 1], bufs.u[current], bufs.v[current]);
++        current ^= 1;
++    }
++    clFlush(state.queue);
++    transfer({{reinterpret_cast<char*>(u_host), bufs.u[current], bytes},
++              {reinterpret_cast<char*>(v_host), bufs.v[current], bytes}},
++             false);
++}
++
++}  // namespace detail
++
+ inline void run(GrayScottFields& fields, const GrayScottParams& params, int steps) {
+-    run_opencl(opencl_kernel_path("candidate_kernel.cl"), fields, params, steps, 8);
++    detail::run_typed<double>(
++        fields.U.data(), fields.V.data(), fields.U.size(), fields.nx, fields.ny, fields.nz, params, steps
++    );
+ }
+ 
+ inline void run_float(
+     std::vector<float>& u, std::vector<float>& v, int nx, int ny, int nz, const GrayScottParams& params, int steps
+ ) {
+-    run_opencl_typed<float>(
+-        opencl_kernel_path("candidate_kernel.cl"), u.data(), v.data(), u.size(), nx, ny, nz, params, steps, 8,
+-        "-DGS_FLOAT"
+-    );
++    detail::run_typed<float>(u.data(), v.data(), u.size(), nx, ny, nz, params, steps);
+ }
+ 
+ }  // namespace gray_scott_opencl_candidate

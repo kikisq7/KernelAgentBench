@@ -1,0 +1,457 @@
+diff --git a/cpp/gray_scott/cpu/candidate.hpp b/cpp/gray_scott/cpu/candidate.hpp
+index 3cc6742..1526d13 100644
+--- a/cpp/gray_scott/cpu/candidate.hpp
++++ b/cpp/gray_scott/cpu/candidate.hpp
+@@ -2,44 +2,427 @@
+ 
+ #include "types.hpp"
+ 
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <thread>
++#include <type_traits>
++#include <vector>
++
++#if defined(__AVX__) || (defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)))
++#include <immintrin.h>
++#endif
++#if defined(__ARM_NEON) || defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++
+ // Editable C++ CPU candidate. Starts identical to baseline.hpp.
+ // Keep the Gray-Scott update, five-point stencil, fixed boundaries, and one
+ // step of Jacobi semantics. Timing is host CPU only.
+ 
+ namespace gray_scott_cpu_candidate {
++namespace detail {
++
++inline void cpu_relax() {
++#if defined(__x86_64__) || defined(_M_X64)
++    __builtin_ia32_pause();
++#elif defined(__aarch64__)
++    __asm__ __volatile__("yield" ::: "memory");
++#else
++    std::this_thread::yield();
++#endif
++}
++
++template <typename T>
++inline void copy_both_field_boundaries(
++    const T* u_src, T* u_dst, const T* v_src, T* v_dst, int height, int width
++) {
++    const std::size_t stride = static_cast<std::size_t>(width);
++    const std::size_t row_bytes = stride * sizeof(T);
++    const std::size_t last_row = (static_cast<std::size_t>(height) - 1) * stride;
++    std::memcpy(u_dst, u_src, row_bytes);
++    std::memcpy(v_dst, v_src, row_bytes);
++    std::memcpy(u_dst + last_row, u_src + last_row, row_bytes);
++    std::memcpy(v_dst + last_row, v_src + last_row, row_bytes);
++    for (int y = 1; y < height - 1; ++y) {
++        const std::size_t row = static_cast<std::size_t>(y) * stride;
++        u_dst[row] = u_src[row];
++        u_dst[row + stride - 1] = u_src[row + stride - 1];
++        v_dst[row] = v_src[row];
++        v_dst[row + stride - 1] = v_src[row + stride - 1];
++    }
++}
++
++template <typename T>
++inline void jacobi_scalar_row(
++    const T* __restrict u, const T* __restrict v, T* __restrict u_next, T* __restrict v_next,
++    std::size_t row, std::size_t stride, int x_begin, int x_end, T c_du, T c_dv, T dt,
++    T c_feed_dt, T c_kill_dt
++) {
++    if (x_begin >= x_end) {
++        return;
++    }
++    std::size_t index = row + static_cast<std::size_t>(x_begin);
++    T u_w = u[index - 1];
++    T u_c = u[index];
++    T u_e = u[index + 1];
++    T v_w = v[index - 1];
++    T v_c = v[index];
++    T v_e = v[index + 1];
++    for (int x = x_begin; x < x_end; ++x, ++index) {
++        const T u_n = u[index - stride];
++        const T u_s = u[index + stride];
++        const T v_n = v[index - stride];
++        const T v_s = v[index + stride];
++        const T lap_u = u_n + u_s + u_w + u_e - T(4) * u_c;
++        const T lap_v = v_n + v_s + v_w + v_e - T(4) * v_c;
++        const T reaction = u_c * v_c * v_c;
++        u_next[index] = u_c + c_du * lap_u - dt * reaction + c_feed_dt * (T(1) - u_c);
++        v_next[index] = v_c + c_dv * lap_v + dt * reaction - c_kill_dt * v_c;
++        u_w = u_c;
++        u_c = u_e;
++        u_e = u[index + 2];
++        v_w = v_c;
++        v_c = v_e;
++        v_e = v[index + 2];
++    }
++}
++
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++__attribute__((target("avx2,fma")))
++inline void jacobi_avx2_rows(
++    const float* __restrict u, const float* __restrict v, float* __restrict u_next,
++  float* __restrict v_next, int width, int y_begin, int y_end, float c_du, float c_dv, float dt,
++    float c_feed_dt, float c_kill_dt
++) {
++    const std::size_t stride = static_cast<std::size_t>(width);
++    const int x_interior_begin = 1;
++    const int x_interior_end = width - 1;
++    const __m256 v_c_du = _mm256_set1_ps(c_du);
++    const __m256 v_c_dv = _mm256_set1_ps(c_dv);
++    const __m256 v_dt = _mm256_set1_ps(dt);
++    const __m256 v_c_feed_dt = _mm256_set1_ps(c_feed_dt);
++    const __m256 v_c_kill_dt = _mm256_set1_ps(c_kill_dt);
++    const __m256 v_one = _mm256_set1_ps(1.0f);
++    const __m256 v_four = _mm256_set1_ps(4.0f);
++
++    for (int y = y_begin; y < y_end; ++y) {
++        const std::size_t row = static_cast<std::size_t>(y) * stride;
++        const float* row_u = u + row;
++        const float* row_v = v + row;
++        float* row_un = u_next + row;
++        float* row_vn = v_next + row;
++
++        int x = x_interior_begin;
++        const uintptr_t addr = reinterpret_cast<uintptr_t>(row_u + x_interior_begin);
++        const int misalign = static_cast<int>((addr / sizeof(float)) & 7);
++        const int scalar_prefix = misalign == 0 ? 0 : std::min(8 - misalign, x_interior_end - x);
++        if (scalar_prefix > 0) {
++            jacobi_scalar_row(
++                u, v, u_next, v_next, row, stride, x, x + scalar_prefix, c_du, c_dv, dt, c_feed_dt,
++                c_kill_dt
++            );
++            x += scalar_prefix;
++        }
++
++        for (; x + 8 <= x_interior_end; x += 8) {
++            __builtin_prefetch(row_u + x + 32, 0, 1);
++            __builtin_prefetch(row_v + x + 32, 0, 1);
++
++            const __m256 u_center = _mm256_loadu_ps(row_u + x);
++            const __m256 v_center = _mm256_loadu_ps(row_v + x);
++            const __m256 lap_u = _mm256_add_ps(
++                _mm256_add_ps(_mm256_loadu_ps(row_u + x - stride), _mm256_loadu_ps(row_u + x + stride)),
++                _mm256_add_ps(_mm256_loadu_ps(row_u + x - 1), _mm256_loadu_ps(row_u + x + 1))
++            );
++            const __m256 lap_v = _mm256_add_ps(
++                _mm256_add_ps(_mm256_loadu_ps(row_v + x - stride), _mm256_loadu_ps(row_v + x + stride)),
++                _mm256_add_ps(_mm256_loadu_ps(row_v + x - 1), _mm256_loadu_ps(row_v + x + 1))
++            );
++            const __m256 lap_u_c = _mm256_sub_ps(lap_u, _mm256_mul_ps(v_four, u_center));
++            const __m256 lap_v_c = _mm256_sub_ps(lap_v, _mm256_mul_ps(v_four, v_center));
++            const __m256 reaction = _mm256_mul_ps(_mm256_mul_ps(u_center, v_center), v_center);
++
++            __m256 out_u = _mm256_add_ps(u_center, _mm256_mul_ps(v_c_du, lap_u_c));
++            out_u = _mm256_sub_ps(out_u, _mm256_mul_ps(v_dt, reaction));
++            out_u = _mm256_add_ps(out_u, _mm256_mul_ps(v_c_feed_dt, _mm256_sub_ps(v_one, u_center)));
++
++            __m256 out_v = _mm256_add_ps(v_center, _mm256_mul_ps(v_c_dv, lap_v_c));
++            out_v = _mm256_add_ps(out_v, _mm256_mul_ps(v_dt, reaction));
++            out_v = _mm256_sub_ps(out_v, _mm256_mul_ps(v_c_kill_dt, v_center));
++
++            _mm256_storeu_ps(row_un + x, out_u);
++            _mm256_storeu_ps(row_vn + x, out_v);
++        }
++
++        if (x < x_interior_end) {
++            jacobi_scalar_row(
++                u, v, u_next, v_next, row, stride, x, x_interior_end, c_du, c_dv, dt, c_feed_dt,
++                c_kill_dt
++            );
++        }
++    }
++}
++#endif
++
++#if defined(__aarch64__)
++inline void jacobi_neon_rows(
++    const float* __restrict u, const float* __restrict v, float* __restrict u_next,
++    float* __restrict v_next, int width, int y_begin, int y_end, float c_du, float c_dv, float dt,
++    float c_feed_dt, float c_kill_dt
++) {
++    const std::size_t stride = static_cast<std::size_t>(width);
++    const int x_interior_end = width - 1;
++    const float32x4_t v_c_du = vdupq_n_f32(c_du);
++    const float32x4_t v_c_dv = vdupq_n_f32(c_dv);
++    const float32x4_t v_dt = vdupq_n_f32(dt);
++    const float32x4_t v_c_feed_dt = vdupq_n_f32(c_feed_dt);
++    const float32x4_t v_c_kill_dt = vdupq_n_f32(c_kill_dt);
++    const float32x4_t v_one = vdupq_n_f32(1.0f);
++    const float32x4_t v_four = vdupq_n_f32(4.0f);
++
++    for (int y = y_begin; y < y_end; ++y) {
++        const std::size_t row = static_cast<std::size_t>(y) * stride;
++        int x = 1;
++        for (; x + 4 <= x_interior_end; x += 4) {
++            const float* row_u = u + row + x;
++            const float* row_v = v + row + x;
++            const float32x4_t u_center = vld1q_f32(row_u);
++            const float32x4_t v_center = vld1q_f32(row_v);
++            float32x4_t lap_u = vaddq_f32(vld1q_f32(row_u - stride), vld1q_f32(row_u + stride));
++            lap_u = vaddq_f32(lap_u, vld1q_f32(row_u - 1));
++            lap_u = vaddq_f32(lap_u, vld1q_f32(row_u + 1));
++            float32x4_t lap_v = vaddq_f32(vld1q_f32(row_v - stride), vld1q_f32(row_v + stride));
++            lap_v = vaddq_f32(lap_v, vld1q_f32(row_v - 1));
++            lap_v = vaddq_f32(lap_v, vld1q_f32(row_v + 1));
++            lap_u = vsubq_f32(lap_u, vmulq_f32(v_four, u_center));
++            lap_v = vsubq_f32(lap_v, vmulq_f32(v_four, v_center));
++            const float32x4_t reaction = vmulq_f32(vmulq_f32(u_center, v_center), v_center);
++            float32x4_t out_u = vaddq_f32(u_center, vmulq_f32(v_c_du, lap_u));
++            out_u = vsubq_f32(out_u, vmulq_f32(v_dt, reaction));
++            out_u = vaddq_f32(out_u, vmulq_f32(v_c_feed_dt, vsubq_f32(v_one, u_center)));
++            float32x4_t out_v = vaddq_f32(v_center, vmulq_f32(v_c_dv, lap_v));
++            out_v = vaddq_f32(out_v, vmulq_f32(v_dt, reaction));
++            out_v = vsubq_f32(out_v, vmulq_f32(v_c_kill_dt, v_center));
++            vst1q_f32(u_next + row + x, out_u);
++            vst1q_f32(v_next + row + x, out_v);
++        }
++        if (x < x_interior_end) {
++            jacobi_scalar_row(
++                u, v, u_next, v_next, row, stride, x, x_interior_end, c_du, c_dv, dt, c_feed_dt,
++                c_kill_dt
++            );
++        }
++    }
++}
++#endif
++
++inline bool cpu_has_avx2_fma() {
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++    static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
++    return supported;
++#else
++    return false;
++#endif
++}
++
++template <typename T>
++inline void jacobi_interior_rows(
++    const T* __restrict u, const T* __restrict v, T* __restrict u_next, T* __restrict v_next,
++    int width, int y_begin, int y_end, T c_du, T c_dv, T dt, T c_feed_dt, T c_kill_dt
++) {
++    if constexpr (std::is_same_v<T, float>) {
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++        if (cpu_has_avx2_fma()) {
++            jacobi_avx2_rows(u, v, u_next, v_next, width, y_begin, y_end, c_du, c_dv, dt, c_feed_dt, c_kill_dt);
++            return;
++        }
++#elif defined(__aarch64__)
++        jacobi_neon_rows(u, v, u_next, v_next, width, y_begin, y_end, c_du, c_dv, dt, c_feed_dt, c_kill_dt);
++        return;
++#endif
++    }
++
++    const std::size_t stride = static_cast<std::size_t>(width);
++    const int x_interior_end = width - 1;
++    for (int y = y_begin; y < y_end; ++y) {
++        const std::size_t row = static_cast<std::size_t>(y) * stride;
++        if (y + 2 < y_end) {
++            __builtin_prefetch(u + row + stride * 2, 0, 1);
++            __builtin_prefetch(v + row + stride * 2, 0, 1);
++        }
++        jacobi_scalar_row(
++            u, v, u_next, v_next, row, stride, 1, x_interior_end, c_du, c_dv, dt, c_feed_dt, c_kill_dt
++        );
++    }
++}
++
++struct RowRange {
++    int y_begin = 0;
++    int y_end = 0;
++};
++
++template <typename T>
++struct StepContext {
++    const T* u = nullptr;
++    const T* v = nullptr;
++    T* u_next = nullptr;
++    T* v_next = nullptr;
++    int width = 0;
++    T c_du{};
++    T c_dv{};
++    T dt{};
++    T c_feed_dt{};
++    T c_kill_dt{};
++
++    std::atomic<int> step_generation{0};
++    std::atomic<int> workers_done{0};
++    std::atomic<bool> stop{false};
++};
++
++template <typename T>
++inline void worker_main(StepContext<T>* ctx, RowRange range) {
++    int seen_generation = 0;
++    while (!ctx->stop.load(std::memory_order_relaxed)) {
++        while (seen_generation == ctx->step_generation.load(std::memory_order_acquire)) {
++            if (ctx->stop.load(std::memory_order_relaxed)) {
++                return;
++            }
++            cpu_relax();
++        }
++        seen_generation = ctx->step_generation.load(std::memory_order_relaxed);
++        jacobi_interior_rows(
++            ctx->u, ctx->v, ctx->u_next, ctx->v_next, ctx->width, range.y_begin, range.y_end,
++            ctx->c_du, ctx->c_dv, ctx->dt, ctx->c_feed_dt, ctx->c_kill_dt
++        );
++        ctx->workers_done.fetch_add(1, std::memory_order_release);
++    }
++}
++
++template <typename T>
++class PersistentRowPool {
++public:
++    PersistentRowPool(int row_begin, int row_end, int workers, StepContext<T>* ctx) : ctx_(ctx) {
++        const int rows = row_end - row_begin;
++        if (rows <= 0) {
++            return;
++        }
++        workers = std::max(1, std::min(workers, rows));
++        const int chunk = (rows + workers - 1) / workers;
++        for (int worker = 0; worker < workers; ++worker) {
++            const int y0 = row_begin + worker * chunk;
++            const int y1 = std::min(row_end, y0 + chunk);
++            if (y0 >= y1) {
++                break;
++            }
++            ranges_.push_back(RowRange{y0, y1});
++        }
++        helper_count_ = static_cast<int>(ranges_.size());
++        if (helper_count_ <= 1) {
++            return;
++        }
++        --helper_count_;
++        threads_.reserve(static_cast<std::size_t>(helper_count_));
++        for (int index = 1; index < static_cast<int>(ranges_.size()); ++index) {
++            threads_.emplace_back(worker_main<T>, ctx_, ranges_[static_cast<std::size_t>(index)]);
++        }
++    }
++
++    ~PersistentRowPool() {
++        ctx_->stop.store(true, std::memory_order_release);
++        ctx_->step_generation.fetch_add(1, std::memory_order_release);
++        for (std::thread& thread : threads_) {
++            if (thread.joinable()) {
++                thread.join();
++            }
++        }
++    }
++
++    void run_step() {
++        if (ranges_.empty()) {
++            return;
++        }
++        if (threads_.empty()) {
++            const RowRange& only = ranges_.front();
++            jacobi_interior_rows(
++                ctx_->u, ctx_->v, ctx_->u_next, ctx_->v_next, ctx_->width, only.y_begin, only.y_end,
++                ctx_->c_du, ctx_->c_dv, ctx_->dt, ctx_->c_feed_dt, ctx_->c_kill_dt
++            );
++            return;
++        }
++        ctx_->workers_done.store(0, std::memory_order_relaxed);
++        std::atomic_thread_fence(std::memory_order_release);
++        ctx_->step_generation.fetch_add(1, std::memory_order_release);
++        const RowRange& main_range = ranges_.front();
++        jacobi_interior_rows(
++            ctx_->u, ctx_->v, ctx_->u_next, ctx_->v_next, ctx_->width, main_range.y_begin,
++            main_range.y_end, ctx_->c_du, ctx_->c_dv, ctx_->dt, ctx_->c_feed_dt, ctx_->c_kill_dt
++        );
++        while (ctx_->workers_done.load(std::memory_order_acquire) < helper_count_) {
++            cpu_relax();
++        }
++    }
++
++private:
++    StepContext<T>* ctx_;
++    int helper_count_ = 0;
++    std::vector<RowRange> ranges_;
++    std::vector<std::thread> threads_;
++};
++
++}  // namespace detail
+ 
+ template <typename T>
+ inline void run(CpuGrayScottState<T>& state, CpuGrayScottParams<T> params, int steps) {
+     const int height = state.height;
+     const int width = state.width;
++    if (steps <= 0) {
++        return;
++    }
++
++    const T c_du = params.dt * params.diffusion_u;
++    const T c_dv = params.dt * params.diffusion_v;
++    const T c_feed_dt = params.dt * params.feed;
++    const T c_kill_dt = params.dt * (params.feed + params.kill);
++
++    const int row_begin = 1;
++    const int row_end = height - 1;
++    const int row_count = row_end - row_begin;
++    const unsigned hardware = std::thread::hardware_concurrency();
++    int workers = hardware == 0 ? 1 : static_cast<int>(hardware);
++    workers = std::max(1, std::min(workers, row_count));
++
++    detail::StepContext<T> ctx;
++    ctx.width = width;
++    ctx.c_du = c_du;
++    ctx.c_dv = c_dv;
++    ctx.dt = params.dt;
++    ctx.c_feed_dt = c_feed_dt;
++    ctx.c_kill_dt = c_kill_dt;
++
++    detail::PersistentRowPool<T> pool(row_begin, row_end, workers, &ctx);
++
++    const T* u_in = state.u.data();
++    const T* v_in = state.v.data();
++    T* u_out = state.u_next.data();
++    T* v_out = state.v_next.data();
++
+     for (int step = 0; step < steps; ++step) {
+-        state.u_next = state.u;
+-        state.v_next = state.v;
+-        cpu_parallel_rows(1, height - 1, [&](int y_begin, int y_end) {
+-            for (int y = y_begin; y < y_end; ++y) {
+-                for (int x = 1; x < width - 1; ++x) {
+-                    const std::size_t index = static_cast<std::size_t>(y * width + x);
+-                    const T u_center = state.u[index];
+-                    const T v_center = state.v[index];
+-                    const T lap_u = state.u[index - static_cast<std::size_t>(width)] +
+-                        state.u[index + static_cast<std::size_t>(width)] +
+-                        state.u[index - 1] + state.u[index + 1] - T(4) * u_center;
+-                    const T lap_v = state.v[index - static_cast<std::size_t>(width)] +
+-                        state.v[index + static_cast<std::size_t>(width)] +
+-                        state.v[index - 1] + state.v[index + 1] - T(4) * v_center;
+-                    const T reaction = u_center * v_center * v_center;
+-                    state.u_next[index] = u_center + params.dt * (
+-                        params.diffusion_u * lap_u - reaction + params.feed * (T(1) - u_center)
+-                    );
+-                    state.v_next[index] = v_center + params.dt * (
+-                        params.diffusion_v * lap_v + reaction -
+-                        (params.feed + params.kill) * v_center
+-                    );
+-                }
+-            }
+-        });
++        detail::copy_both_field_boundaries(u_in, u_out, v_in, v_out, height, width);
++
++        ctx.u = u_in;
++        ctx.v = v_in;
++        ctx.u_next = u_out;
++        ctx.v_next = v_out;
++
++        pool.run_step();
++
+         state.u.swap(state.u_next);
+         state.v.swap(state.v_next);
++        u_in = state.u.data();
++        v_in = state.v.data();
++        u_out = state.u_next.data();
++        v_out = state.v_next.data();
+     }
+ }
+ 

@@ -1,0 +1,109 @@
+diff --git a/cpp/gray_scott/candidate_kernel.cl b/cpp/gray_scott/candidate_kernel.cl
+index a896593..8239fdc 100644
+--- a/cpp/gray_scott/candidate_kernel.cl
++++ b/cpp/gray_scott/candidate_kernel.cl
+@@ -1,9 +1,27 @@
+ // Agents may edit this OpenCL kernel. Host entry points live in candidate.hpp.
+-__kernel void step_kernel(
+-    __global float* u_next,
+-    __global float* v_next,
+-    __global const float* u,
+-    __global const float* v,
++//
++// Optimized 5-point Gray-Scott step (same update rule, stencil, fixed
++// Dirichlet-style boundary, and double-buffered timestep as the baseline).
++//
++// Changes vs. baseline:
++//  * 32x8 work groups: each warp covers exactly one 128-byte row segment of
++//    each field, so every center/left/right/up/down load is a fully coalesced
++//    access (16x16 split each warp across two rows / half lines).
++//  * __restrict + const input pointers so the NVIDIA compiler can route the
++//    neighbour loads through the read-only (LDG.NC / texture) L1 path, where the
++//    5-point halo reuse between neighbouring threads/warps is served on-chip.
++//  * Center values loaded once and reused; row offsets computed once.
++//  * Arithmetic expressions are kept identical to the baseline.
++
++#define TILE_X 32
++#define TILE_Y 8
++
++__kernel __attribute__((reqd_work_group_size(TILE_X, TILE_Y, 1)))
++void step_kernel(
++    __global float* restrict u_next,
++    __global float* restrict v_next,
++    __global const float* restrict u,
++    __global const float* restrict v,
+     const int height,
+     const int width,
+     const float diffusion_u,
+@@ -18,12 +36,22 @@ __kernel void step_kernel(
+         return;
+     }
+     const int index = y * width + x;
++    const int up = index - width;
++    const int down = index + width;
++
+     const float u_center = u[index];
+     const float v_center = v[index];
+-    const float lap_u =
+-        u[index - width] + u[index + width] + u[index - 1] + u[index + 1] - 4.0f * u_center;
+-    const float lap_v =
+-        v[index - width] + v[index + width] + v[index - 1] + v[index + 1] - 4.0f * v_center;
++    const float u_up = u[up];
++    const float v_up = v[up];
++    const float u_left = u[index - 1];
++    const float v_left = v[index - 1];
++    const float u_right = u[index + 1];
++    const float v_right = v[index + 1];
++    const float u_down = u[down];
++    const float v_down = v[down];
++
++    const float lap_u = u_up + u_down + u_left + u_right - 4.0f * u_center;
++    const float lap_v = v_up + v_down + v_left + v_right - 4.0f * v_center;
+     const float reaction = u_center * v_center * v_center;
+     u_next[index] = u_center + dt *
+         (diffusion_u * lap_u - reaction + feed * (1.0f - u_center));
+@@ -33,11 +61,12 @@ __kernel void step_kernel(
+ 
+ #pragma OPENCL EXTENSION cl_khr_fp64 : enable
+ 
+-__kernel void step_kernel_f64(
+-    __global double* u_next,
+-    __global double* v_next,
+-    __global const double* u,
+-    __global const double* v,
++__kernel __attribute__((reqd_work_group_size(TILE_X, TILE_Y, 1)))
++void step_kernel_f64(
++    __global double* restrict u_next,
++    __global double* restrict v_next,
++    __global const double* restrict u,
++    __global const double* restrict v,
+     const int height,
+     const int width,
+     const double diffusion_u,
+@@ -52,12 +81,22 @@ __kernel void step_kernel_f64(
+         return;
+     }
+     const int index = y * width + x;
++    const int up = index - width;
++    const int down = index + width;
++
+     const double u_center = u[index];
+     const double v_center = v[index];
+-    const double lap_u =
+-        u[index - width] + u[index + width] + u[index - 1] + u[index + 1] - 4.0 * u_center;
+-    const double lap_v =
+-        v[index - width] + v[index + width] + v[index - 1] + v[index + 1] - 4.0 * v_center;
++    const double u_up = u[up];
++    const double v_up = v[up];
++    const double u_left = u[index - 1];
++    const double v_left = v[index - 1];
++    const double u_right = u[index + 1];
++    const double v_right = v[index + 1];
++    const double u_down = u[down];
++    const double v_down = v[down];
++
++    const double lap_u = u_up + u_down + u_left + u_right - 4.0 * u_center;
++    const double lap_v = v_up + v_down + v_left + v_right - 4.0 * v_center;
+     const double reaction = u_center * v_center * v_center;
+     u_next[index] = u_center + dt *
+         (diffusion_u * lap_u - reaction + feed * (1.0 - u_center));

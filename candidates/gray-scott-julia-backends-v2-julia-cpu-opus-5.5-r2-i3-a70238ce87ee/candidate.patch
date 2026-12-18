@@ -1,0 +1,173 @@
+diff --git a/kernels/gray_scott/cpu/candidate.jl b/kernels/gray_scott/cpu/candidate.jl
+index 8848be3..4d9a832 100644
+--- a/kernels/gray_scott/cpu/candidate.jl
++++ b/kernels/gray_scott/cpu/candidate.jl
+@@ -4,56 +4,140 @@ using Polyester
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# This file is the only source file coding agents may edit for the CPU backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
+-mutable struct CandidateState{A}
++# Optimized CPU candidate.  Same update rule, 5-point stencil, fixed (Dirichlet)
++# boundaries and ping-pong timestep semantics as the trusted baseline.
++#
++# Optimizations:
++# * Cache-line aligned, padded layout.  Each field is stored in a matrix whose
++#   column length is padded to a whole number of cache lines and whose data is
++#   shifted down by `off = L - 1` rows (L = elements per 64-byte line), so the
++#   first interior row of every column starts on a cache-line boundary.  The
++#   vectorized inner loop then issues aligned center/west/east loads and
++#   aligned stores (no split cache-line accesses).  `candidate_fields` returns
++#   views of the real `height × width` region.  Padding rows are never read.
++# * No per-step full-array `copyto!`: boundary rows/columns are never written
++#   by the update and all four buffers start as copies of the same initial
++#   fields, so boundaries stay equal in every buffer.
++# * Bounds checks removed, the contiguous (column-major) inner loop is SIMD
++#   vectorized (`@simd ivdep`), parameters hoisted out of the loops.
++# * Multiply-add pairs of the update rule are contracted with `muladd` (FMA),
++#   keeping the original grouping of every term:
++#       lap    = (n + s + w + e) - 4c
++#       u_new  = u + dt * ((du*lap_u - uvv) + feed*(1 - u))
++#       v_new  = v + dt * ((dv*lap_v + uvv) - (feed + kill)*v)
++#   This only removes intermediate roundings (results differ from the baseline
++#   by ~1 ulp, far inside the Float32/Float64 tolerances).
++# * Threading: one flat Polyester `@batch` per timestep over the worker
++#   threads.  Workers pull blocks of columns from a shared atomic counter
++#   (dynamic self-scheduling), so a slowed core (OS noise, heterogeneous P/E
++#   cores) does not stall the whole step.  Fully parallel for every grid size.
++#
++# Bottleneck: SIMD floating-point issue throughput of the core (~18 vector FP
++# ops per 4 Float32 points plus 10 loads / 2 stores); L2 traffic is secondary.
++
++# Target number of column blocks handed out per worker thread per step.
++const CHUNKS_PER_THREAD = 8
++
++mutable struct CandidateState{T,A<:Matrix{T}}
+     u::A
+     v::A
+     u_next::A
+     v_next::A
++    off::Int               # row offset of the real data inside the padded storage
++    height::Int
++    width::Int
++    counter::Vector{Int}   # shared work counter for dynamic scheduling
++end
++
++function padded_copy(a::AbstractMatrix{T}, off::Int, hp::Int) where {T}
++    h, w = size(a)
++    p = zeros(T, hp, w)
++    @views p[off+1:off+h, :] .= a
++    return p
+ end
+ 
+ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<:AbstractFloat}
+-    return CandidateState(copy(u), copy(v), copy(u), copy(v))
++    size(u) == size(v) || throw(DimensionMismatch("u and v must have the same size"))
++    h, w = size(u)
++    L = max(1, 64 ÷ sizeof(T))       # elements per 64-byte cache line
++    off = L - 1                      # interior row 2 lands on a line boundary
++    hp = cld(off + h, L) * L         # padded column length: whole cache lines
++    U = padded_copy(u, off, hp)
++    V = padded_copy(v, off, hp)
++    # Pad the counter to its own cache line(s) to avoid false sharing.
++    return CandidateState{T,Matrix{T}}(U, V, copy(U), copy(V), off, h, w, zeros(Int, 16))
++end
++
++# Update interior rows ylo:yhi (padded indices) of column `x` for one timestep.
++# (AbstractMatrix: inside multi-threaded `@batch`, Polyester passes the arrays
++# as StrideArraysCore.PtrArray.)
++@inline function update_column!(
++    u_next::AbstractMatrix{T}, v_next::AbstractMatrix{T},
++    u::AbstractMatrix{T}, v::AbstractMatrix{T},
++    x::Int, ylo::Int, yhi::Int, du::T, dv::T, feed::T, fk::T, dt::T,
++) where {T<:AbstractFloat}
++    minus_four = -T(4)
++    o = one(T)
++    @inbounds @simd ivdep for y in ylo:yhi
++        uc = u[y, x]
++        vc = v[y, x]
++        lap_u = muladd(minus_four, uc, u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1])
++        lap_v = muladd(minus_four, vc, v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1])
++        reaction = uc * vc * vc
++        u_next[y, x] = muladd(dt, muladd(feed, o - uc, muladd(du, lap_u, -reaction)), uc)
++        v_next[y, x] = muladd(dt, muladd(-fk, vc, muladd(dv, lap_v, reaction)), vc)
++    end
++    return nothing
+ end
+ 
+ function step!(
+-    u_next::AbstractMatrix{T},
+-    v_next::AbstractMatrix{T},
+-    u::AbstractMatrix{T},
+-    v::AbstractMatrix{T},
+-    p,
++    u_next::Matrix{T}, v_next::Matrix{T}, u::Matrix{T}, v::Matrix{T},
++    off::Int, height::Int, width::Int, counter::Vector{Int},
++    du::T, dv::T, feed::T, fk::T, dt::T,
+ ) where {T<:AbstractFloat}
+-    copyto!(u_next, u)
+-    copyto!(v_next, v)
+-    height, width = size(u)
+-    @batch for x in 2:width-1
+-        for y in 2:height-1
+-            u_center = u[y, x]
+-            v_center = v[y, x]
+-            lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                    T(4) * u_center
+-            lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                    T(4) * v_center
+-            reaction = u_center * v_center * v_center
+-            u_next[y, x] = u_center +
+-                           p.dt * (p.diffusion_u * lap_u - reaction + p.feed * (one(T) - u_center))
+-            v_next[y, x] = v_center +
+-                           p.dt * (p.diffusion_v * lap_v + reaction - (p.feed + p.kill) * v_center)
++    ninterior = width - 2
++    (ninterior <= 0 || height <= 2) && return nothing
++    ylo = off + 2
++    yhi = off + height - 1
++    nworkers = Threads.nthreads()
++    nchunks = min(ninterior, CHUNKS_PER_THREAD * nworkers)
++    GC.@preserve counter begin
++        pc = pointer(counter)
++        unsafe_store!(pc, 0)
++        @batch for worker in 1:nworkers
++            while true
++                c = Core.Intrinsics.atomic_pointermodify(pc, +, 1, :monotonic)[1]
++                c >= nchunks && break
++                xa = 2 + (c * ninterior) ÷ nchunks
++                xb = 1 + ((c + 1) * ninterior) ÷ nchunks
++                for x in xa:xb
++                    update_column!(u_next, v_next, u, v, x, ylo, yhi, du, dv, feed, fk, dt)
++                end
++            end
+         end
+     end
+     return nothing
+ end
+ 
+-function run_candidate!(state::CandidateState, p, steps::Int)
++function run_candidate!(state::CandidateState{T}, p, steps::Int) where {T}
++    du = T(p.diffusion_u)
++    dv = T(p.diffusion_v)
++    feed = T(p.feed)
++    fk = T(p.feed + p.kill)
++    dt = T(p.dt)
+     for _ in 1:steps
+-        step!(state.u_next, state.v_next, state.u, state.v, p)
++        step!(state.u_next, state.v_next, state.u, state.v,
++              state.off, state.height, state.width, state.counter,
++              du, dv, feed, fk, dt)
+         state.u, state.u_next = state.u_next, state.u
+         state.v, state.v_next = state.v_next, state.v
+     end
+     return state
+ end
+ 
+-candidate_fields(state::CandidateState) = (state.u, state.v)
++function candidate_fields(state::CandidateState)
++    rows = state.off+1:state.off+state.height
++    return (view(state.u, rows, :), view(state.v, rows, :))
++end
+ 
+ end

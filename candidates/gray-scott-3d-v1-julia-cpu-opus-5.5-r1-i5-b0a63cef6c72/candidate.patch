@@ -1,0 +1,460 @@
+diff --git a/kernels/gray_scott_3d/cpu/candidate.jl b/kernels/gray_scott_3d/cpu/candidate.jl
+index 74f8f35..d7839c4 100644
+--- a/kernels/gray_scott_3d/cpu/candidate.jl
++++ b/kernels/gray_scott_3d/cpu/candidate.jl
+@@ -1,55 +1,420 @@
+ module GrayScottCandidate
+ 
+-# Two-pass 7-point Gray-Scott step on the CPU. The six face ghosts stay fixed.
+-# One step reads only the incoming fields, then writes U and V.
++# 7-point Gray-Scott on the CPU.
++#
++# Semantics are the baseline's: time level l+1 of every interior cell is
++# computed from level l only, always out of place (never an in-place update);
++# the six face ghosts never change. The two fields live in padded flat
++# vectors; two full copies A and B (identical ghosts, never written) are used
++# ping-pong.
++#
++# Kernel: one plane of output rows from three source planes (z-1, z, z+1),
++# written with explicit 128-bit SIMD (2 x Float64 / 4 x Float32), two
++# vectors per iteration, scalar tail. The arithmetic is the refactored update
++#   U' = au*sumU + (c1u*U + c0u) - dt*U*V^2
++#   V' = av*sumV + c1v*V + dt*U*V^2
++# (au = dt*D_u/dx, c1u = 1 - 6au - dt F, c0u = dt F, ...), a reordering that
++# stays within rounding of the baseline.
++#
++# One `Threads.@threads :static` launch per run_candidate! call puts exactly
++# one worker on each thread, so all workers run concurrently and can
++# synchronise with spin waits (which call GC.safepoint()). Two schedules:
++#
++# * Spatial (the fields fit in the shared L2): every step, the workers pull
++#   (z-chunk, y-chunk) tiles from an atomic counter (dynamic, so a slower or
++#   descheduled core does not hold up a static split), then meet at a spin
++#   barrier. Nothing to gain from temporal blocking when the data is cache
++#   resident; this avoids its pipeline overheads.
++#
++# * Pipelined temporal blocking (fields larger than the L2): worker t
++#   computes time levels t, t+L, t+2L, ... (L = #workers). A level is a sweep
++#   over interior z planes; worker t computes plane z of level l once worker
++#   t-1 has finished planes z-1..z+1 of level l-1, so all workers sweep z
++#   together, each on a different time level. Levels inside a group of L are
++#   handed over through per-worker rings of KR planes (cache resident); only
++#   the first level of a group reads a full array and only the last writes
++#   one, so DRAM traffic drops from one read+write of (U, V) per step to one
++#   per L steps. The pipeline runs straight through group boundaries.
++#   Each worker publishes a monotone count of completed planes; a worker
++#   waits for its producer's planes and, before reusing a ring slot, for its
++#   consumer to be done with it. Ring planes get their x/y ghost border
++#   copied from A; z ghost planes are read from A directly.
++
++using Base.Threads: Atomic, atomic_add!
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, z, dx)
+-    @inbounds d_ax = (A[x - 1, y, z] - (2 * A[x, y, z]) + A[x + 1, y, z]) / dx
+-    @inbounds d_ay = (A[x, y - 1, z] - (2 * A[x, y, z]) + A[x, y + 1, z]) / dx
+-    @inbounds d_az = (A[x, y, z - 1] - (2 * A[x, y, z]) + A[x, y, z + 1]) / dx
+-    return (d_ax + d_ay) + d_az
+-end
+-
+-function calculate!(U, V, D_u, D_v, F, k, dt, dx)
+-    nx, ny, nz = size(U)
+-    DU = similar(U)
+-    DV = similar(V)
+-    Threads.@threads for z in 2:(nz - 1)
+-        for y in 2:(ny - 1), x in 2:(nx - 1)
+-            ΔU = laplacian(U, x, y, z, dx)
+-            ΔV = laplacian(V, x, y, z, dx)
+-            UVV = @inbounds U[x, y, z] * (V[x, y, z] * V[x, y, z])
+-            @inbounds DU[x, y, z] = D_u * ΔU - UVV + F * (1 - U[x, y, z])
+-            @inbounds DV[x, y, z] = D_v * ΔV + UVV - (F + k) * V[x, y, z]
++const PADP = 24            # extra elements per z-plane of the full arrays
++const KR = 8               # ring planes per pipeline worker
++const RPAD = 40            # extra elements per ring plane
++const YTILE = 32           # spatial schedule: target rows per tile
++const ZTILE = 8            # spatial schedule: max planes per tile
++const CACHE_BYTES = 12 * 1024 * 1024   # shared L2 of the target CPU cluster
++
++# ----------------------------------------------------------------------------
++# SIMD helpers (128-bit vectors via VecElement / llvmcall)
++
++const VE = Core.VecElement
++const Vec{N,T} = NTuple{N,VE{T}}
++
++lltype(::Type{Float64}) = "double"
++lltype(::Type{Float32}) = "float"
++
++for (name, op) in ((:vadd, "fadd"), (:vsub, "fsub"), (:vmul, "fmul"))
++    @eval @generated function $name(a::Vec{N,T}, b::Vec{N,T}) where {N,T}
++        t = "<$N x $(lltype(T))>"
++        ir = "%r = $($op) $t %0, %1\nret $t %r"
++        return :(Base.llvmcall($ir, Vec{N,T}, Tuple{Vec{N,T},Vec{N,T}}, a, b))
++    end
++end
++
++# a*b + c, contractible to a fused multiply-add (like muladd)
++@generated function vfma(a::Vec{N,T}, b::Vec{N,T}, c::Vec{N,T}) where {N,T}
++    t = "<$N x $(lltype(T))>"
++    ir = "%m = fmul contract $t %0, %1\n%r = fadd contract $t %m, %2\nret $t %r"
++    return :(Base.llvmcall($ir, Vec{N,T}, Tuple{Vec{N,T},Vec{N,T},Vec{N,T}}, a, b, c))
++end
++
++@inline vbc(::Val{N}, x::T) where {N,T} = ntuple(_ -> VE(x), Val(N))
++# 1-based element index i into pointer p; unaligned vector load / store
++@inline vld(::Val{N}, p::Ptr{T}, i::Int) where {N,T} =
++    unsafe_load(Ptr{Vec{N,T}}(p + (i - 1) * sizeof(T)))
++@inline vst(p::Ptr{T}, i::Int, v::Vec{N,T}) where {N,T} =
++    unsafe_store!(Ptr{Vec{N,T}}(p + (i - 1) * sizeof(T)), v)
++@inline ld(p::Ptr{T}, i::Int) where {T} = unsafe_load(p, i)
++@inline st!(p::Ptr{T}, i::Int, v::T) where {T} = unsafe_store!(p, v, i)
++
++lanes(::Type{T}) where {T} = max(1, 16 ÷ sizeof(T))
++
++struct Coeffs{T}
++    au::T    # dt*D_u/dx
++    av::T    # dt*D_v/dx
++    c1u::T   # 1 - 6*au - dt*F
++    c0u::T   # dt*F
++    c1v::T   # 1 - 6*av - dt*(F+k)
++    dt::T
++end
++
++function Coeffs{T}(p) where {T}
++    D_u, D_v, F, k, dt, dx = T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dt), T(p.dx)
++    au = dt * D_u / dx
++    av = dt * D_v / dx
++    return Coeffs{T}(au, av, one(T) - 6 * au - dt * F, dt * F, one(T) - 6 * av - dt * (F + k), dt)
++end
++
++# One output cell vector at centre index i (centre plane), with z neighbours
++# at im (plane z-1) and ip (plane z+1).
++@inline function cellv(::Val{N}, mU, mV, cU, cV, pU, pV, i, im, ip, nx, au, av, c1u, c0u, c1v, dt) where {N}
++    VN = Val(N)
++    u = vld(VN, cU, i)
++    v = vld(VN, cV, i)
++    su = vadd(vadd(vadd(vld(VN, cU, i - 1), vld(VN, cU, i + 1)),
++                   vadd(vld(VN, cU, i - nx), vld(VN, cU, i + nx))),
++              vadd(vld(VN, mU, im), vld(VN, pU, ip)))
++    sv = vadd(vadd(vadd(vld(VN, cV, i - 1), vld(VN, cV, i + 1)),
++                   vadd(vld(VN, cV, i - nx), vld(VN, cV, i + nx))),
++              vadd(vld(VN, mV, im), vld(VN, pV, ip)))
++    uvv = vmul(vmul(dt, u), vmul(v, v))
++    un = vsub(vfma(au, su, vfma(c1u, u, c0u)), uvv)
++    vn = vadd(vfma(av, sv, vmul(c1v, v)), uvv)
++    return un, vn
++end
++
++# Rows ylo:yhi, columns 2:nx-1 of one output plane. Each (pointer, offset)
++# pair addresses a plane; element (x, y) of it is at offset + x + nx*(y-1).
++@inline function plane!(dU::Ptr{T}, dV::Ptr{T}, od, mU::Ptr{T}, mV::Ptr{T}, om,
++                        cU::Ptr{T}, cV::Ptr{T}, o0, pU::Ptr{T}, pV::Ptr{T}, op,
++                        ylo, yhi, nx, c::Coeffs{T}) where {T}
++    N = lanes(T)
++    VN = Val(N)
++    AU, AV, C1U, C0U, C1V, DT = vbc(VN, c.au), vbc(VN, c.av), vbc(VN, c.c1u),
++                                vbc(VN, c.c0u), vbc(VN, c.c1v), vbc(VN, c.dt)
++    au, av, c1u, c0u, c1v, dt = c.au, c.av, c.c1u, c.c0u, c.c1v, c.dt
++    for y in ylo:yhi
++        r = nx * (y - 1)
++        rm = om + r
++        r0 = o0 + r
++        rp = op + r
++        rd = od + r
++        x = 2
++        while x + 2N - 1 <= nx - 1
++            a1, b1 = cellv(VN, mU, mV, cU, cV, pU, pV, r0 + x, rm + x, rp + x, nx, AU, AV, C1U, C0U, C1V, DT)
++            a2, b2 = cellv(VN, mU, mV, cU, cV, pU, pV, r0 + x + N, rm + x + N, rp + x + N, nx, AU, AV, C1U, C0U, C1V, DT)
++            vst(dU, rd + x, a1)
++            vst(dV, rd + x, b1)
++            vst(dU, rd + x + N, a2)
++            vst(dV, rd + x + N, b2)
++            x += 2N
+         end
++        while x <= nx - 1
++            i = r0 + x
++            u = ld(cU, i)
++            v = ld(cV, i)
++            su = ((ld(cU, i - 1) + ld(cU, i + 1)) + (ld(cU, i - nx) + ld(cU, i + nx))) + (ld(mU, rm + x) + ld(pU, rp + x))
++            sv = ((ld(cV, i - 1) + ld(cV, i + 1)) + (ld(cV, i - nx) + ld(cV, i + nx))) + (ld(mV, rm + x) + ld(pV, rp + x))
++            uvv = (dt * u) * (v * v)
++            st!(dU, rd + x, muladd(au, su, muladd(c1u, u, c0u)) - uvv)
++            st!(dV, rd + x, muladd(av, sv, c1v * v) + uvv)
++            x += 1
++        end
++    end
++    return
++end
++
++# ----------------------------------------------------------------------------
++# State
++
++mutable struct CandidateState{T}
++    nx::Int
++    ny::Int
++    nz::Int
++    S::Int                     # full-array plane stride
++    RS::Int                    # ring plane stride
++    A_U::Vector{T}             # full arrays; (x,y,z) at x + nx*(y-1) + S*(z-1)
++    A_V::Vector{T}
++    B_U::Vector{T}
++    B_V::Vector{T}
++    cur::Int                   # 0: current fields in A, 1: in B
++    pipelined::Bool
++    RU::Vector{Vector{T}}      # pipeline rings (output of worker t), KR planes
++    RV::Vector{Vector{T}}
++    done::Vector{Atomic{Int}}  # pipeline: completed-plane counters
++    yc::Int                    # spatial: rows per tile
++    zc::Int                    # spatial: planes per tile
++    nyt::Int                   # spatial: tiles along y
++    ntiles::Int
++    tctr::Vector{Atomic{Int}}  # spatial: tile counters (alternating steps)
++    arrive::Atomic{Int}        # spatial: barrier arrivals
++    gen::Atomic{Int}           # spatial: barrier generation
++end
++
++prepare_candidate(U0::AbstractArray{<:AbstractFloat,3}, V0::AbstractArray{<:AbstractFloat,3}) =
++    prepare_mode(U0, V0, :auto)
++
++function prepare_mode(U0::AbstractArray{<:AbstractFloat,3}, V0::AbstractArray{<:AbstractFloat,3}, mode::Symbol)
++    T = promote_type(eltype(U0), eltype(V0))
++    nx, ny, nz = size(U0)
++    S = nx * ny + PADP
++    RS = nx * ny + RPAD
++    L = S * nz
++    AU, AV, BU, BV = zeros(T, L), zeros(T, L + 8), zeros(T, L + 16), zeros(T, L + 24)
++    @inbounds for z in 1:nz, y in 1:ny, x in 1:nx
++        j = x + nx * (y - 1) + S * (z - 1)
++        u = T(U0[x, y, z])
++        v = T(V0[x, y, z])
++        AU[j] = u
++        BU[j] = u
++        AV[j] = v
++        BV[j] = v
+     end
+-    Threads.@threads for z in 2:(nz - 1)
+-        for y in 2:(ny - 1), x in 2:(nx - 1)
+-            @inbounds U[x, y, z] += DU[x, y, z] * dt
+-            @inbounds V[x, y, z] += DV[x, y, z] * dt
++    nw = max(1, Threads.nthreads())
++    # Temporal blocking only pays off when the fields do not fit in cache.
++    pipelined = mode == :pipeline ||
++                (mode == :auto && 4 * nx * ny * nz * sizeof(T) > CACHE_BYTES)
++    if pipelined
++        RU = [zeros(T, RS * KR + 64 * t) for t in 1:nw]
++        RV = [zeros(T, RS * KR + 64 * t + 32) for t in 1:nw]
++    else
++        RU = Vector{T}[]
++        RV = Vector{T}[]
++    end
++    done = [Atomic{Int}(0) for _ in 1:nw]
++    nyi, nzi = max(ny - 2, 0), max(nz - 2, 0)
++    nyt = max(1, cld(nyi, YTILE))
++    yc = max(1, cld(nyi, nyt))
++    zc = max(1, min(ZTILE, cld(nzi, 8)))
++    nzt = cld(nzi, zc)
++    ntiles = nyi == 0 ? 0 : nyt * nzt
++    return CandidateState{T}(nx, ny, nz, S, RS, AU, AV, BU, BV, 0, pipelined, RU, RV, done,
++                             yc, zc, nyt, ntiles, [Atomic{Int}(0), Atomic{Int}(0)],
++                             Atomic{Int}(0), Atomic{Int}(0))
++end
++
++@inline function spin_until(a::Atomic{Int}, n::Int)
++    while a[] < n
++        ccall(:jl_cpu_pause, Cvoid, ())
++        GC.safepoint()
++    end
++    return
++end
++
++# ----------------------------------------------------------------------------
++# Spatial schedule
++
++function barrier!(st::CandidateState, nw::Int, s::Int)
++    if atomic_add!(st.arrive, 1) == nw - 1
++        st.arrive[] = 0
++        st.tctr[((s + 1) & 1) + 1][] = 0   # counter of step s+1 (last used by s-1)
++        st.gen[] = s + 1
++    else
++        spin_until(st.gen, s + 1)
++    end
++    return
++end
++
++function spatial_worker!(st::CandidateState{T}, nw::Int, nsteps::Int, cur0::Int, c::Coeffs{T}) where {T}
++    nx, ny, nz, S = st.nx, st.ny, st.nz, st.S
++    yc, zc, nyt, ntiles = st.yc, st.zc, st.nyt, st.ntiles
++    GC.@preserve st begin
++        pAU, pAV, pBU, pBV = pointer(st.A_U), pointer(st.A_V), pointer(st.B_U), pointer(st.B_V)
++        for s in 0:(nsteps - 1)
++            inA = ((cur0 + s) & 1) == 0
++            iU, iV = inA ? (pAU, pAV) : (pBU, pBV)
++            oU, oV = inA ? (pBU, pBV) : (pAU, pAV)
++            ctr = st.tctr[(s & 1) + 1]
++            while true
++                it = atomic_add!(ctr, 1)
++                it >= ntiles && break
++                zt, yt = divrem(it, nyt)
++                zlo = 2 + zt * zc
++                zhi = min(nz - 1, zlo + zc - 1)
++                ylo = 2 + yt * yc
++                yhi = min(ny - 1, ylo + yc - 1)
++                for z in zlo:zhi
++                    o0 = S * (z - 1)
++                    plane!(oU, oV, o0, iU, iV, o0 - S, iU, iV, o0, iU, iV, o0 + S, ylo, yhi, nx, c)
++                end
++            end
++            s < nsteps - 1 && barrier!(st, nw, s)
+         end
+     end
+     return
+ end
+ 
+-struct CandidateState{A}
+-    U::A
+-    V::A
++# ----------------------------------------------------------------------------
++# Pipelined schedule
++
++# Copy the x/y ghost border of a plane (pointer p, offset os) to (d, od).
++@inline function border!(d::Ptr{T}, od, p::Ptr{T}, os, nx, ny) where {T}
++    for x in 1:nx
++        st!(d, od + x, ld(p, os + x))
++        st!(d, od + nx * (ny - 1) + x, ld(p, os + nx * (ny - 1) + x))
++    end
++    for y in 2:(ny - 1)
++        r = nx * (y - 1)
++        st!(d, od + r + 1, ld(p, os + r + 1))
++        st!(d, od + r + nx, ld(p, os + r + nx))
++    end
++    return
++end
++
++function pipeline_worker!(st::CandidateState{T}, t::Int, L::Int, nsteps::Int, cur0::Int, c::Coeffs{T}) where {T}
++    nx, ny, nz, S, RS = st.nx, st.ny, st.nz, st.S, st.RS
++    M = nz - 2                       # interior planes per level
++    prev = mod(t - 1, L)
++    mydone = st.done[t + 1]
++    pdone = st.done[prev + 1]
++    cdone = st.done[mod(t + 1, L) + 1]
++    GC.@preserve st begin
++        pAU, pAV, pBU, pBV = pointer(st.A_U), pointer(st.A_V), pointer(st.B_U), pointer(st.B_V)
++        rU, rV = pointer(st.RU[t + 1]), pointer(st.RV[t + 1])        # my ring
++        qU, qV = pointer(st.RU[prev + 1]), pointer(st.RV[prev + 1])  # producer ring
++        cnt = 0
++        l = t
++        k = 0                        # group index of level l
++        while l < nsteps
++            inA = ((cur0 + k) & 1) == 0
++            iU, iV = inA ? (pAU, pAV) : (pBU, pBV)
++            oU, oV = inA ? (pBU, pBV) : (pAU, pAV)
++            first = t == 0
++            last = (t == L - 1) || (l == nsteps - 1)
++            # producer's count before its level l-1: worker L-1 does level
++            # kL-1 as its (k-1)-th level, worker t-1 does level kL+t-1 as its k-th
++            pbase = first ? (k - 1) * M : k * M
++            base = k * M
++            for i in 0:(M - 1)
++                z = i + 2
++                l > 0 && spin_until(pdone, pbase + min(i + 2, M))
++                g = base + i
++                if !last
++                    need = g - KR + 2    # consumer done with the plane in slot g mod KR
++                    need > 0 && spin_until(cdone, need)
++                end
++                if first
++                    mU, mV, om = iU, iV, S * (z - 2)
++                    cU, cV, o0 = iU, iV, S * (z - 1)
++                    pU, pV, op = iU, iV, S * z
++                else
++                    pg = pbase + i
++                    cU, cV, o0 = qU, qV, RS * mod(pg, KR)
++                    if z == 2
++                        mU, mV, om = pAU, pAV, 0
++                    else
++                        mU, mV, om = qU, qV, RS * mod(pg - 1, KR)
++                    end
++                    if z == nz - 1
++                        pU, pV, op = pAU, pAV, S * (nz - 1)
++                    else
++                        pU, pV, op = qU, qV, RS * mod(pg + 1, KR)
++                    end
++                end
++                if last
++                    plane!(oU, oV, S * (z - 1), mU, mV, om, cU, cV, o0, pU, pV, op, 2, ny - 1, nx, c)
++                else
++                    od = RS * mod(g, KR)
++                    border!(rU, od, pAU, S * (z - 1), nx, ny)
++                    border!(rV, od, pAV, S * (z - 1), nx, ny)
++                    plane!(rU, rV, od, mU, mV, om, cU, cV, o0, pU, pV, op, 2, ny - 1, nx, c)
++                end
++                cnt += 1
++                mydone[] = cnt
++            end
++            l += L
++            k += 1
++        end
++    end
++    return
+ end
+ 
+-prepare_candidate(U::AbstractArray{<:AbstractFloat,3}, V::AbstractArray{<:AbstractFloat,3}) =
+-    CandidateState(copy(U), copy(V))
++# ----------------------------------------------------------------------------
+ 
+-function run_candidate!(state::CandidateState, p, steps::Int)
+-    T = eltype(state.U)
+-    for _ in 1:steps
+-        calculate!(state.U, state.V, T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dt), T(p.dx))
++function run_candidate!(st::CandidateState{T}, p, steps::Int) where {T}
++    (st.nx < 3 || st.ny < 3 || st.nz < 3 || steps <= 0) && return st
++    c = Coeffs{T}(p)
++    cur0 = st.cur
++    if st.pipelined
++        L = min(Threads.nthreads(), steps, length(st.done), length(st.RU))
++        for a in st.done
++            a[] = 0
++        end
++        if L == 1
++            pipeline_worker!(st, 0, 1, steps, cur0, c)
++        else
++            Threads.@threads :static for w in 1:L
++                pipeline_worker!(st, w - 1, L, steps, cur0, c)
++            end
++        end
++        st.cur = (cur0 + cld(steps, L)) & 1
++    else
++        nw = Threads.nthreads()
++        st.tctr[1][] = 0
++        st.tctr[2][] = 0
++        st.arrive[] = 0
++        st.gen[] = 0
++        if nw == 1
++            spatial_worker!(st, 1, steps, cur0, c)
++        else
++            Threads.@threads :static for w in 1:nw
++                spatial_worker!(st, nw, steps, cur0, c)
++            end
++        end
++        st.cur = (cur0 + steps) & 1
+     end
+-    return state
++    return st
+ end
+ 
+-candidate_fields(state::CandidateState) = (state.U, state.V)
++function candidate_fields(st::CandidateState{T}) where {T}
++    nx, ny, nz, S = st.nx, st.ny, st.nz, st.S
++    FU = st.cur == 0 ? st.A_U : st.B_U
++    FV = st.cur == 0 ? st.A_V : st.B_V
++    U = Array{T,3}(undef, nx, ny, nz)
++    V = Array{T,3}(undef, nx, ny, nz)
++    @inbounds for z in 1:nz, y in 1:ny, x in 1:nx
++        j = x + nx * (y - 1) + S * (z - 1)
++        U[x, y, z] = FU[j]
++        V[x, y, z] = FV[j]
++    end
++    return U, V
++end
+ 
+ end

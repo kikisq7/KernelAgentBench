@@ -1,0 +1,184 @@
+diff --git a/python/gray_scott_3d/gpu/candidate.py b/python/gray_scott_3d/gpu/candidate.py
+index 5730f59..1b7e1d2 100644
+--- a/python/gray_scott_3d/gpu/candidate.py
++++ b/python/gray_scott_3d/gpu/candidate.py
+@@ -1,10 +1,14 @@
+ """Triton translation of the two-pass 7-point step.
+ 
+ Two launches per step: one block's barrier does not order the next block, so
+-the update is not in place. The parameter tensor matches the field dtype; Triton
++the update is not in-place. The parameter tensor matches the field dtype; Triton
+ would otherwise pass a Python float as Float32. BLOCK is 8 because 8*8*8 = 512
+ threads, under the 1024-thread block limit. x is the contiguous axis of a
+ (nz, ny, nx) tensor.
++
++calculate_gs caches each tile plus a one-cell halo in shared memory (padded to a
++power-of-two length for Triton) so each interior cell reads the Laplacian
++stencil from SMEM instead of fourteen global loads per cell.
+ """
+ 
+ from __future__ import annotations
+@@ -17,44 +21,111 @@ import triton
+ import triton.language as tl
+ 
+ BLOCK = 8
++SH = BLOCK + 2
++VOL = SH * SH * SH
++SHMEM = 1024
++NTHR = BLOCK * BLOCK * BLOCK
++NCHUNK = (VOL + NTHR - 1) // NTHR
+ 
+ 
+ @triton.jit
+-def _laplacian(a, x, y, z, dx, nx, ny, mask):
+-    base = x + nx * y + nx * ny * z
+-    center = tl.load(a + base, mask=mask)
+-    d_ax = (tl.load(a + base - 1, mask=mask) - (2.0 * center) + tl.load(a + base + 1, mask=mask)) / dx
+-    d_ay = (
+-        tl.load(a + base - nx, mask=mask) - (2.0 * center) + tl.load(a + base + nx, mask=mask)
+-    ) / dx
++def calculate_gs(
++    du,
++    dv,
++    u,
++    v,
++    p,
++    nx,
++    ny,
++    nz,
++    BLOCK: tl.constexpr,
++    SH: tl.constexpr,
++    SHMEM: tl.constexpr,
++    NTHR: tl.constexpr,
++    NCHUNK: tl.constexpr,
++):
++    bx = tl.program_id(0)
++    by = tl.program_id(1)
++    bz = tl.program_id(2)
++    ox = bx * BLOCK - 1
++    oy = by * BLOCK - 1
++    oz = bz * BLOCK - 1
++
++    sh_u = tl.zeros((SHMEM,), dtype=u.dtype.element_ty)
++    sh_v = tl.zeros((SHMEM,), dtype=v.dtype.element_ty)
++
++    tid = (
++        tl.arange(0, BLOCK)[:, None, None] * (BLOCK * BLOCK)
++        + tl.arange(0, BLOCK)[None, :, None] * BLOCK
++        + tl.arange(0, BLOCK)[None, None, :]
++    )
+     stride_z = nx * ny
+-    d_az = (
+-        tl.load(a + base - stride_z, mask=mask)
+-        - (2.0 * center)
+-        + tl.load(a + base + stride_z, mask=mask)
+-    ) / dx
+-    return (d_ax + d_ay) + d_az
+ 
++    for c in tl.static_range(NCHUNK):
++        idx = tid + c * NTHR
++        load_mask = idx < VOL
++        iz_l = idx // (SH * SH)
++        rem = idx - iz_l * (SH * SH)
++        iy_l = rem // SH
++        ix_l = rem - iy_l * SH
++        gx = ox + ix_l
++        gy = oy + iy_l
++        gz = oz + iz_l
++        inb = (0 <= gx) & (gx < nx) & (0 <= gy) & (gy < ny) & (0 <= gz) & (gz < nz)
++        base = gx + nx * gy + stride_z * gz
++        tl.store(
++            sh_u + idx,
++            tl.load(u + base, mask=load_mask & inb, other=0.0),
++            mask=load_mask,
++        )
++        tl.store(
++            sh_v + idx,
++            tl.load(v + base, mask=load_mask & inb, other=0.0),
++            mask=load_mask,
++        )
++
++    tl.debug_barrier()
++
++    x = bx * BLOCK + tl.arange(0, BLOCK)[None, None, :]
++    y = by * BLOCK + tl.arange(0, BLOCK)[None, :, None]
++    z = bz * BLOCK + tl.arange(0, BLOCK)[:, None, None]
++    mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1) & (0 < z) & (z < nz - 1)
++
++    lx = x - ox
++    ly = y - oy
++    lz = z - oz
++    sh_idx = lx + SH * ly + SH * SH * lz
+ 
+-@triton.jit
+-def calculate_gs(du, dv, u, v, p, nx, ny, nz, BLOCK: tl.constexpr):
+-    x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[None, None, :]
+-    y = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[None, :, None]
+-    z = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)[:, None, None]
+     d_u = tl.load(p + 0)
+     d_v = tl.load(p + 1)
+     f = tl.load(p + 2)
+     k = tl.load(p + 3)
+     dx = tl.load(p + 5)
+-    mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1) & (0 < z) & (z < nz - 1)
+-    base = x + nx * y + nx * ny * z
+-    lap_u = _laplacian(u, x, y, z, dx, nx, ny, mask)
+-    lap_v = _laplacian(v, x, y, z, dx, nx, ny, mask)
+-    cell_u = tl.load(u + base, mask=mask)
+-    cell_v = tl.load(v + base, mask=mask)
+-    uvv = cell_u * (cell_v * cell_v)
+-    tl.store(du + base, d_u * lap_u - uvv + f * (1.0 - cell_u), mask=mask)
+-    tl.store(dv + base, d_v * lap_v + uvv - (f + k) * cell_v, mask=mask)
++
++    cu = tl.load(sh_u + sh_idx, mask=mask)
++    cv = tl.load(sh_v + sh_idx, mask=mask)
++
++    dxx_u = (tl.load(sh_u + sh_idx - 1, mask=mask) - (2.0 * cu) + tl.load(sh_u + sh_idx + 1, mask=mask)) / dx
++    dyy_u = (
++        tl.load(sh_u + sh_idx - SH, mask=mask) - (2.0 * cu) + tl.load(sh_u + sh_idx + SH, mask=mask)
++    ) / dx
++    dzz_u = (
++        tl.load(sh_u + sh_idx - SH * SH, mask=mask) - (2.0 * cu) + tl.load(sh_u + sh_idx + SH * SH, mask=mask)
++    ) / dx
++    lap_u = (dxx_u + dyy_u) + dzz_u
++    dxx_v = (tl.load(sh_v + sh_idx - 1, mask=mask) - (2.0 * cv) + tl.load(sh_v + sh_idx + 1, mask=mask)) / dx
++    dyy_v = (
++        tl.load(sh_v + sh_idx - SH, mask=mask) - (2.0 * cv) + tl.load(sh_v + sh_idx + SH, mask=mask)
++    ) / dx
++    dzz_v = (
++        tl.load(sh_v + sh_idx - SH * SH, mask=mask) - (2.0 * cv) + tl.load(sh_v + sh_idx + SH * SH, mask=mask)
++    ) / dx
++    lap_v = (dxx_v + dyy_v) + dzz_v
++
++    uvv = cu * (cv * cv)
++    gbase = x + nx * y + stride_z * z
++    tl.store(du + gbase, d_u * lap_u - uvv + f * (1.0 - cu), mask=mask)
++    tl.store(dv + gbase, d_v * lap_v + uvv - (f + k) * cv, mask=mask)
+ 
+ 
+ @triton.jit
+@@ -90,11 +161,20 @@ def run_candidate(state: CandidateState, p, steps: int) -> CandidateState:
+         [p.D_u, p.D_v, p.F, p.k, p.dt, p.dx], dtype=state.U.dtype, device=state.U.device
+     )
+     grid = (triton.cdiv(nx, BLOCK), triton.cdiv(ny, BLOCK), triton.cdiv(nz, BLOCK))
++    calc_kw = dict(
++        BLOCK=BLOCK,
++        SH=SH,
++        SHMEM=SHMEM,
++        NTHR=NTHR,
++        NCHUNK=NCHUNK,
++        num_warps=16,
++    )
++    upd_kw = dict(BLOCK=BLOCK, num_warps=16)
+     for _ in range(steps):
+-        calculate_gs[grid](state.DU, state.DV, state.U, state.V, params, nx, ny, nz, BLOCK=BLOCK, num_warps=16)
+-        update_gs[grid](state.U, state.V, state.DU, state.DV, params, nx, ny, nz, BLOCK=BLOCK, num_warps=16)
++        calculate_gs[grid](state.DU, state.DV, state.U, state.V, params, nx, ny, nz, **calc_kw)
++        update_gs[grid](state.U, state.V, state.DU, state.DV, params, nx, ny, nz, **upd_kw)
+     return state
+ 
+ 
+ def candidate_fields(state: CandidateState) -> tuple[np.ndarray, np.ndarray]:
+-    return state.U.detach().cpu().numpy(), state.V.detach().cpu().numpy()
++    return state.U.detach().cpu().numpy(), state.V.detach().cpu().numpy()
+\ No newline at end of file

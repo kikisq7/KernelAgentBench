@@ -1,0 +1,164 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index 7ae570d..475f618 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -1,44 +1,73 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
+-
+ using KernelAbstractions
+ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
+-end
++const TILE_X = 32
++const TILE_Y = 8
++const WG = (TILE_X, TILE_Y)
+ 
+-@kernel function calculate_gs_ka!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
++@kernel function sync_ghosts_ka!(Uo, Vo, Ui, Vi, nx, ny)
+     x, y = @index(Global, NTuple)
++    if x == 1 || x == nx || y == 1 || y == ny
++        @inbounds Uo[x, y] = Ui[x, y]
++        @inbounds Vo[x, y] = Vi[x, y]
++    end
++end
++
++# Fused Gray-Scott step with a shared-memory five-point Laplacian tile.
++@kernel function step_gs_tiled_ka!(Uo, Vo, Ui, Vi, D_u, D_v, F, k, dx, ni, nj, nx, ny)
++    u_tile = @localmem Float64 (TILE_X + 2, TILE_Y + 2)
++    v_tile = @localmem Float64 (TILE_X + 2, TILE_Y + 2)
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
++    lx, ly = @index(Local, NTuple)
++    gx, gy = @index(Group, NTuple)
+ 
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++    halo_x = TILE_X + 2
++    halo_y = TILE_Y + 2
++    n_threads = TILE_X * TILE_Y
++    tid = (ly - 1) * TILE_X + lx
++    n_load = halo_x * halo_y
++
++    for load in 0:fld1(n_load - 1, n_threads)
++        idx = load * n_threads + tid
++        if idx < n_load
++            hx = idx % halo_x + 1
++            hy = idx ÷ halo_x + 1
++            x = (gx - 1) * TILE_X + hx
++            y = (gy - 1) * TILE_Y + hy
++            if 1 <= x <= nx && 1 <= y <= ny
++                @inbounds u_tile[hx, hy] = Ui[x, y]
++                @inbounds v_tile[hx, hy] = Vi[x, y]
++            else
++                u_tile[hx, hy] = 0.0
++                v_tile[hx, hy] = 0.0
++            end
++        end
+     end
+-end
+ 
+-@kernel function update_gs_ka!(U, V, DU, DV, dt, nx, ny)
+-    x, y = @index(Global, NTuple)
++    @synchronize()
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++    ix = (gx - 1) * TILE_X + lx
++    iy = (gy - 1) * TILE_Y + ly
++    if ix <= ni && iy <= nj
++        x = ix + 1
++        y = iy + 1
++        u_c = u_tile[lx + 1, ly + 1]
++        v_c = v_tile[lx + 1, ly + 1]
++        ΔU = (
++            (u_tile[lx, ly + 1] - 2 * u_c + u_tile[lx + 2, ly + 1]) +
++            (u_tile[lx + 1, ly] - 2 * u_c + u_tile[lx + 1, ly + 2])
++        ) / dx
++        ΔV = (
++            (v_tile[lx, ly + 1] - 2 * v_c + v_tile[lx + 2, ly + 1]) +
++            (v_tile[lx + 1, ly] - 2 * v_c + v_tile[lx + 1, ly + 2])
++        ) / dx
++        uvv = u_c * (v_c ^ 2)
++        @inbounds Uo[x, y] = u_c + D_u * ΔU - uvv + F * (1 - u_c)
++        @inbounds Vo[x, y] = v_c + D_v * ΔV + uvv - (F + k) * v_c
+     end
+ end
+ 
+@@ -55,27 +84,49 @@ function prepare_candidate(
+     V::AbstractMatrix{Float64};
+     backend=select_backend(),
+ )
+-    # Transfer to the GPU
+     U_gpu = to_device(backend, U)
+     V_gpu = to_device(backend, V)
+     DU = KernelAbstractions.allocate(backend, Float64, size(U)...)
+     DV = KernelAbstractions.allocate(backend, Float64, size(U)...)
++    KernelAbstractions.copyto!(backend, DU, U_gpu)
++    KernelAbstractions.copyto!(backend, DV, V_gpu)
++    KernelAbstractions.synchronize(backend)
+     return CandidateState(backend, U_gpu, V_gpu, DU, DV)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    # Compile KA kernels
+-    calculate! = calculate_gs_ka!(state.backend, (16, 16))
+-    update! = update_gs_ka!(state.backend, (16, 16))
++    ni, nj = nx - 2, ny - 2
++    backend = state.backend
++    step! = step_gs_tiled_ka!(backend, WG)
++    ghosts! = sync_ghosts_ka!(backend, WG)
++    Ui, Vi, Uo, Vo = state.U, state.V, state.DU, state.DV
++    pad_ni = cld(ni, TILE_X) * TILE_X
++    pad_nj = cld(nj, TILE_Y) * TILE_Y
+     for _ in 1:steps
+-        calculate!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny;
+-            ndrange=(nx, ny),
++        step!(
++            Uo,
++            Vo,
++            Ui,
++            Vi,
++            p.D_u,
++            p.D_v,
++            p.F,
++            p.k,
++            p.dx,
++            ni,
++            nj,
++            nx,
++            ny;
++            ndrange = (pad_ni, pad_nj),
+         )
+-        update!(state.U, state.V, state.DU, state.DV, p.dt, nx, ny; ndrange=(nx, ny))
++        ghosts!(Uo, Vo, Ui, Vi, nx, ny; ndrange = (nx, ny))
++        Ui, Vi, Uo, Vo = Uo, Vo, Ui, Vi
++    end
++    if isodd(steps)
++        state = CandidateState(backend, Ui, Vi, Uo, Vo)
+     end
+-    KernelAbstractions.synchronize(state.backend)
++    KernelAbstractions.synchronize(backend)
+     return state
+ end
+ 

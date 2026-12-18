@@ -19,6 +19,7 @@ from .candidates import CandidateManager, Worktree
 from .models import AgentRun, run_coding_agent
 from .orcd import evaluate_candidate_local, evaluate_candidate_remote
 from .records import append_jsonl, sha256_file
+from .scaffolds import kda_prompt, prepare_kda_workspace
 from .schemas import (
     EvaluationResult,
     LanguageTarget,
@@ -29,7 +30,7 @@ from .schemas import (
 )
 from .tracing import add_trace_outputs, trace_span
 
-ModelRunner = Callable[[str, Path, str], AgentRun]
+ModelRunner = Callable[..., AgentRun]
 EvaluateRunner = Callable[[OrcdConfig, Path, Path], Path]
 LocalEvaluateRunner = Callable[[Path, Path, Path], Path]
 
@@ -273,14 +274,28 @@ class TrialGraph:
         study = StudyConfig.model_validate(state["study"])
         target = self._target(study, state["language"])
         worktree = self._worktree(state)
+        selector = next(m for m in study.models if m.alias == state["model_alias"])
+        if selector.scaffold and not target.workspace_paths:
+            # Without a separate workspace the scaffold's files would land in the candidate.
+            raise ValueError(f"scaffold {selector.scaffold!r} needs workspace_paths on {target.id}")
         previous_agent = state.get("agent_workspace")
-        if previous_agent:
-            self.manager.cleanup_agent_workspace(Path(previous_agent), worktree.project)
         agent_workspace = self.manager.materialize_agent_workspace(
             worktree,
             target.workspace_paths,
             state["trial_id"],
         )
+        try:
+            if selector.scaffold == "kda":
+                # Before the old workspace goes: KDA's notes carry to the next turn.
+                previous = Path(previous_agent) if previous_agent else None
+                if previous is not None and previous.resolve() == worktree.project.resolve():
+                    previous = None
+                prepare_kda_workspace(agent_workspace, previous)
+            if previous_agent:
+                self.manager.cleanup_agent_workspace(Path(previous_agent), worktree.project)
+        except Exception:
+            self.manager.cleanup_agent_workspace(agent_workspace, worktree.project)
+            raise
         feedback = ""
         if state.get("evaluation"):
             feedback = "\n\nPrevious evaluation:\n" + json.dumps(
@@ -291,6 +306,17 @@ class TrialGraph:
         if state.get("last_feedback"):
             feedback += "\n\nLocal validation feedback:\n" + state["last_feedback"]
         prompt = state["prompt"] + feedback
+        if selector.scaffold == "kda":
+            prompt = kda_prompt(
+                prompt,
+                target,
+                target.evaluation or study.evaluation,
+                task_name=study.task_version,
+                first_turn=not state.get("evaluation"),
+            )
+        runner_options: dict[str, Any] = {}
+        if selector.scaffold:
+            runner_options["scaffold"] = selector.scaffold
         try:
             with trace_span(
                 "coding_agent",
@@ -305,6 +331,7 @@ class TrialGraph:
                         state["resolved_model_id"],
                         agent_workspace,
                         prompt,
+                        **runner_options,
                     )
                 except Exception as exception:
                     self._record(

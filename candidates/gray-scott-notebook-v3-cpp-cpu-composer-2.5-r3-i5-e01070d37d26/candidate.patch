@@ -1,0 +1,393 @@
+diff --git a/cpp/gray_scott/cpu/candidate.hpp b/cpp/gray_scott/cpu/candidate.hpp
+index 7e4073a..8868af1 100644
+--- a/cpp/gray_scott/cpu/candidate.hpp
++++ b/cpp/gray_scott/cpu/candidate.hpp
+@@ -2,8 +2,20 @@
+ 
+ #include "types.hpp"
+ 
++#include <cmath>
+ #include <cstddef>
+-#include <memory>
++#include <cstring>
++#include <vector>
++
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#define GRAY_SCOTT_CPU_NEON 1
++#endif
++
++#if (defined(__x86_64__) || defined(_M_X64) || defined(__amd64__)) && !defined(GRAY_SCOTT_CPU_NEON)
++#include <immintrin.h>
++#define GRAY_SCOTT_CPU_X86_AVX2 1
++#endif
+ 
+ // Editable C++ CPU candidate. It starts identical to baseline.hpp, which is the
+ // scored reference for both speed and correctness. Keep
+@@ -11,52 +23,327 @@
+ 
+ namespace gray_scott_cpu_candidate {
+ 
+-inline double laplacian(const double* A, int x, int y, double dx, int nx) {
+-    const auto at = [A, nx](int i, int j) { return A[i + static_cast<std::size_t>(nx) * j]; };
+-    const double DAx = (at(x - 1, y) - (2 * at(x, y)) + at(x + 1, y)) / dx;
+-    const double DAy = (at(x, y - 1) - (2 * at(x, y)) + at(x, y + 1)) / dx;
+-    return DAx + DAy;
++namespace detail {
++
++inline void step_row_scalar_tail(
++    const double* __restrict u_m,
++    const double* __restrict u_c,
++    const double* __restrict u_p,
++    const double* __restrict v_m,
++    const double* __restrict v_c,
++    const double* __restrict v_p,
++    double* __restrict ou,
++    double* __restrict ov,
++    int x,
++    int x_end,
++    double D_u,
++    double D_v,
++    double F,
++    double fk,
++    double dt
++) {
++    for (; x < x_end; ++x) {
++        const double uc = u_c[x];
++        const double vc = v_c[x];
++        const double lap_u = u_m[x] + u_p[x] + u_c[x - 1] + u_c[x + 1] - 4.0 * uc;
++        const double lap_v = v_m[x] + v_p[x] + v_c[x - 1] + v_c[x + 1] - 4.0 * vc;
++        const double vv = vc * vc;
++        const double uvv = uc * vv;
++        const double du = std::fma(D_u, lap_u, std::fma(-uvv, 1.0, F * (1.0 - uc)));
++        const double dv = std::fma(D_v, lap_v, uvv - fk * vc);
++        ou[x] = std::fma(dt, du, uc);
++        ov[x] = std::fma(dt, dv, vc);
++    }
++}
++
++#if defined(GRAY_SCOTT_CPU_X86_AVX2)
++__attribute__((target("avx2,fma"), always_inline))
++inline void step_row_avx2_lane(
++    const double* __restrict u_m,
++    const double* __restrict u_c,
++    const double* __restrict u_p,
++    const double* __restrict v_m,
++    const double* __restrict v_c,
++    const double* __restrict v_p,
++    double* __restrict ou,
++    double* __restrict ov,
++    int xi,
++    const __m256d& v_du,
++    const __m256d& v_dv,
++    const __m256d& v_F,
++    const __m256d& v_fk,
++    const __m256d& v_four,
++    const __m256d& v_one,
++    const __m256d& v_dt
++) {
++    const __m256d uc = _mm256_loadu_pd(u_c + xi);
++    const __m256d vc = _mm256_loadu_pd(v_c + xi);
++    const __m256d um = _mm256_loadu_pd(u_m + xi);
++    const __m256d up = _mm256_loadu_pd(u_p + xi);
++    const __m256d ucl = _mm256_loadu_pd(u_c + xi - 1);
++    const __m256d ucr = _mm256_loadu_pd(u_c + xi + 1);
++    const __m256d vm = _mm256_loadu_pd(v_m + xi);
++    const __m256d vp = _mm256_loadu_pd(v_p + xi);
++    const __m256d vcl = _mm256_loadu_pd(v_c + xi - 1);
++    const __m256d vcr = _mm256_loadu_pd(v_c + xi + 1);
++
++    const __m256d lap_u = _mm256_sub_pd(
++        _mm256_add_pd(_mm256_add_pd(um, up), _mm256_add_pd(ucl, ucr)), _mm256_mul_pd(v_four, uc));
++    const __m256d lap_v = _mm256_sub_pd(
++        _mm256_add_pd(_mm256_add_pd(vm, vp), _mm256_add_pd(vcl, vcr)), _mm256_mul_pd(v_four, vc));
++    const __m256d vv = _mm256_mul_pd(vc, vc);
++    const __m256d uvv = _mm256_mul_pd(uc, vv);
++    const __m256d du = _mm256_fmadd_pd(
++        v_du, lap_u, _mm256_sub_pd(_mm256_mul_pd(v_F, _mm256_sub_pd(v_one, uc)), uvv));
++    const __m256d dv =
++        _mm256_fmadd_pd(v_dv, lap_v, _mm256_sub_pd(uvv, _mm256_mul_pd(v_fk, vc)));
++    _mm256_storeu_pd(ou + xi, _mm256_fmadd_pd(v_dt, du, uc));
++    _mm256_storeu_pd(ov + xi, _mm256_fmadd_pd(v_dt, dv, vc));
++}
++#endif
++
++#if defined(GRAY_SCOTT_CPU_X86_AVX2)
++__attribute__((target("avx2,fma")))
++#endif
++inline int step_row_simd(
++    const double* __restrict u_m,
++    const double* __restrict u_c,
++    const double* __restrict u_p,
++    const double* __restrict v_m,
++    const double* __restrict v_c,
++    const double* __restrict v_p,
++    double* __restrict ou,
++    double* __restrict ov,
++    int x_begin,
++    int x_end,
++    double D_u,
++    double D_v,
++    double F,
++    double fk,
++    double dt
++) {
++    int x = x_begin;
++#if defined(GRAY_SCOTT_CPU_X86_AVX2)
++    const __m256d v_du = _mm256_set1_pd(D_u);
++    const __m256d v_dv = _mm256_set1_pd(D_v);
++    const __m256d v_F = _mm256_set1_pd(F);
++    const __m256d v_fk = _mm256_set1_pd(fk);
++    const __m256d v_four = _mm256_set1_pd(4.0);
++    const __m256d v_one = _mm256_set1_pd(1.0);
++    const __m256d v_dt = _mm256_set1_pd(dt);
++    for (; x + 8 <= x_end; x += 8) {
++        step_row_avx2_lane(u_m, u_c, u_p, v_m, v_c, v_p, ou, ov, x, v_du, v_dv, v_F, v_fk, v_four,
++                           v_one, v_dt);
++        step_row_avx2_lane(u_m, u_c, u_p, v_m, v_c, v_p, ou, ov, x + 4, v_du, v_dv, v_F, v_fk,
++                           v_four, v_one, v_dt);
++    }
++    for (; x + 4 <= x_end; x += 4) {
++        step_row_avx2_lane(u_m, u_c, u_p, v_m, v_c, v_p, ou, ov, x, v_du, v_dv, v_F, v_fk, v_four,
++                           v_one, v_dt);
++    }
++#elif defined(GRAY_SCOTT_CPU_NEON)
++    const float64x2_t v_du = vdupq_n_f64(D_u);
++    const float64x2_t v_dv = vdupq_n_f64(D_v);
++    const float64x2_t v_F = vdupq_n_f64(F);
++    const float64x2_t v_fk = vdupq_n_f64(fk);
++    const float64x2_t v_four = vdupq_n_f64(4.0);
++    const float64x2_t v_one = vdupq_n_f64(1.0);
++    const float64x2_t v_dt = vdupq_n_f64(dt);
++#define GRAY_SCOTT_CPU_NEON_LANE(off)                                                     \
++    do {                                                                                  \
++        const int xi = (x) + (off);                                                       \
++        const float64x2_t uc = vld1q_f64(u_c + xi);                                       \
++        const float64x2_t vc = vld1q_f64(v_c + xi);                                       \
++        const float64x2_t um = vld1q_f64(u_m + xi);                                       \
++        const float64x2_t up = vld1q_f64(u_p + xi);                                       \
++        const float64x2_t ucl = vld1q_f64(u_c + xi - 1);                                  \
++        const float64x2_t ucr = vld1q_f64(u_c + xi + 1);                                \
++        const float64x2_t vm = vld1q_f64(v_m + xi);                                       \
++        const float64x2_t vp = vld1q_f64(v_p + xi);                                       \
++        const float64x2_t vcl = vld1q_f64(v_c + xi - 1);                                  \
++        const float64x2_t vcr = vld1q_f64(v_c + xi + 1);                                \
++        const float64x2_t lap_u = vsubq_f64(                                              \
++            vaddq_f64(vaddq_f64(um, up), vaddq_f64(ucl, ucr)), vmulq_f64(v_four, uc));    \
++        const float64x2_t lap_v = vsubq_f64(                                              \
++            vaddq_f64(vaddq_f64(vm, vp), vaddq_f64(vcl, vcr)), vmulq_f64(v_four, vc));    \
++        const float64x2_t vv = vmulq_f64(vc, vc);                                         \
++        const float64x2_t uvv = vmulq_f64(uc, vv);                                        \
++        const float64x2_t du =                                                            \
++            vfmaq_f64(vsubq_f64(vmulq_f64(v_F, vsubq_f64(v_one, uc)), uvv), v_du, lap_u); \
++        const float64x2_t dv =                                                            \
++            vfmaq_f64(vsubq_f64(uvv, vmulq_f64(v_fk, vc)), v_dv, lap_v);                \
++        vst1q_f64(ou + xi, vfmaq_f64(uc, v_dt, du));                                      \
++        vst1q_f64(ov + xi, vfmaq_f64(vc, v_dt, dv));                                      \
++    } while (0)
++    for (; x + 8 <= x_end; x += 8) {
++        GRAY_SCOTT_CPU_NEON_LANE(0);
++        GRAY_SCOTT_CPU_NEON_LANE(2);
++        GRAY_SCOTT_CPU_NEON_LANE(4);
++        GRAY_SCOTT_CPU_NEON_LANE(6);
++    }
++#undef GRAY_SCOTT_CPU_NEON_LANE
++    for (; x + 2 <= x_end; x += 2) {
++        const float64x2_t uc = vld1q_f64(u_c + x);
++        const float64x2_t vc = vld1q_f64(v_c + x);
++        const float64x2_t um = vld1q_f64(u_m + x);
++        const float64x2_t up = vld1q_f64(u_p + x);
++        const float64x2_t ucl = vld1q_f64(u_c + x - 1);
++        const float64x2_t ucr = vld1q_f64(u_c + x + 1);
++        const float64x2_t vm = vld1q_f64(v_m + x);
++        const float64x2_t vp = vld1q_f64(v_p + x);
++        const float64x2_t vcl = vld1q_f64(v_c + x - 1);
++        const float64x2_t vcr = vld1q_f64(v_c + x + 1);
++
++        const float64x2_t lap_u = vsubq_f64(
++            vaddq_f64(vaddq_f64(um, up), vaddq_f64(ucl, ucr)), vmulq_f64(v_four, uc));
++        const float64x2_t lap_v = vsubq_f64(
++            vaddq_f64(vaddq_f64(vm, vp), vaddq_f64(vcl, vcr)), vmulq_f64(v_four, vc));
++        const float64x2_t vv = vmulq_f64(vc, vc);
++        const float64x2_t uvv = vmulq_f64(uc, vv);
++        const float64x2_t du =
++            vfmaq_f64(vsubq_f64(vmulq_f64(v_F, vsubq_f64(v_one, uc)), uvv), v_du, lap_u);
++        const float64x2_t dv = vfmaq_f64(vsubq_f64(uvv, vmulq_f64(v_fk, vc)), v_dv, lap_v);
++        vst1q_f64(ou + x, vfmaq_f64(uc, v_dt, du));
++        vst1q_f64(ov + x, vfmaq_f64(vc, v_dt, dv));
++    }
++#endif
++    return x;
++}
++
++inline void step_row(
++    const double* __restrict u_m,
++    const double* __restrict u_c,
++    const double* __restrict u_p,
++    const double* __restrict v_m,
++    const double* __restrict v_c,
++    const double* __restrict v_p,
++    double* __restrict ou,
++    double* __restrict ov,
++    int x_begin,
++    int x_end,
++    double D_u,
++    double D_v,
++    double F,
++    double fk,
++    double dt
++) {
++    const int x_tail = step_row_simd(
++        u_m, u_c, u_p, v_m, v_c, v_p, ou, ov, x_begin, x_end, D_u, D_v, F, fk, dt
++    );
++    step_row_scalar_tail(
++        u_m, u_c, u_p, v_m, v_c, v_p, ou, ov, x_tail, x_end, D_u, D_v, F, fk, dt
++    );
++}
++
++inline void step_row_dx(
++    const double* __restrict u_m,
++    const double* __restrict u_c,
++    const double* __restrict u_p,
++    const double* __restrict v_m,
++    const double* __restrict v_c,
++    const double* __restrict v_p,
++    double* __restrict ou,
++    double* __restrict ov,
++    int x_begin,
++    int x_end,
++    double D_u,
++    double D_v,
++    double F,
++    double fk,
++    double dt,
++    double inv_dx
++) {
++    for (int x = x_begin; x < x_end; ++x) {
++        const double uc = u_c[x];
++        const double vc = v_c[x];
++        const double lap_u =
++            (u_m[x] + u_p[x] + u_c[x - 1] + u_c[x + 1] - 4.0 * uc) * inv_dx;
++        const double lap_v =
++            (v_m[x] + v_p[x] + v_c[x - 1] + v_c[x + 1] - 4.0 * vc) * inv_dx;
++        const double vv = vc * vc;
++        const double uvv = uc * vv;
++        const double du = std::fma(D_u, lap_u, std::fma(-uvv, 1.0, F * (1.0 - uc)));
++        const double dv = std::fma(D_v, lap_v, uvv - fk * vc);
++        ou[x] = std::fma(dt, du, uc);
++        ov[x] = std::fma(dt, dv, vc);
++    }
+ }
+ 
+-inline void calculate_gs_cpu_mt(
+-    double* U, double* V, double D_u, double D_v, double F, double k, double dt, double dx,
+-    int nx, int ny
++}  // namespace detail
++
++inline void step_gray_scott(
++    std::vector<double>& U,
++    std::vector<double>& V,
++    std::vector<double>& U2,
++    std::vector<double>& V2,
++    double D_u,
++    double D_v,
++    double F,
++    double k,
++    double dt,
++    double dx,
++    int nx,
++    int ny
+ ) {
+-    const std::size_t count = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+-    // Allocate U and V temporaries for updates
+-    std::unique_ptr<double[]> DU(new double[count]);
+-    std::unique_ptr<double[]> DV(new double[count]);
+-
+-    // Compute diffusion and concentration fields changes
+-    threads_for(1, ny - 1, [&](int y) {
+-        for (int x = 1; x < nx - 1; ++x) {
+-            const std::size_t i = x + static_cast<std::size_t>(nx) * y;
+-            // Compute diffusion
+-            const double DeltaU = laplacian(U, x, y, dx, nx);
+-            const double DeltaV = laplacian(V, x, y, dx, nx);
+-
+-            // Compute concentration fields changes
+-            const double UVV = U[i] * (V[i] * V[i]);
+-            DU[i] = D_u * DeltaU - UVV + F * (1 - U[i]);
+-            DV[i] = D_v * DeltaV + UVV - (F + k) * V[i];
+-        }
+-    });
+-
+-    // Update concentration fields
+-    threads_for(1, ny - 1, [&](int y) {
+-        for (int x = 1; x < nx - 1; ++x) {
+-            const std::size_t i = x + static_cast<std::size_t>(nx) * y;
+-            U[i] += DU[i] * dt;
+-            V[i] += DV[i] * dt;
+-        }
+-    });
++    const double* __restrict u = U.data();
++    const double* __restrict v = V.data();
++    double* __restrict u2 = U2.data();
++    double* __restrict v2 = V2.data();
++    const std::size_t nxs = static_cast<std::size_t>(nx);
++    const double fk = F + k;
++    const int x_end = nx - 1;
++
++    if (dx == 1.0) {
++        threads_for(1, ny - 1, [&](int y) {
++            const std::size_t row = nxs * static_cast<std::size_t>(y);
++            const double* __restrict u_m = u + row - nxs;
++            const double* __restrict u_c = u + row;
++            const double* __restrict u_p = u + row + nxs;
++            const double* __restrict v_m = v + row - nxs;
++            const double* __restrict v_c = v + row;
++            const double* __restrict v_p = v + row + nxs;
++            double* __restrict ou = u2 + row;
++            double* __restrict ov = v2 + row;
++
++            if (y + 2 < ny - 1) {
++                __builtin_prefetch(u + row + nxs + nxs, 0, 1);
++                __builtin_prefetch(v + row + nxs + nxs, 0, 1);
++            }
++
++            detail::step_row(
++                u_m, u_c, u_p, v_m, v_c, v_p, ou, ov, 1, x_end, D_u, D_v, F, fk, dt
++            );
++        });
++    } else {
++        const double inv_dx = 1.0 / dx;
++        threads_for(1, ny - 1, [&](int y) {
++            const std::size_t row = nxs * static_cast<std::size_t>(y);
++            detail::step_row_dx(
++                u + row - nxs, u + row, u + row + nxs, v + row - nxs, v + row,
++                v + row + nxs, u2 + row, v2 + row, 1, x_end, D_u, D_v, F, fk, dt, inv_dx
++            );
++        });
++    }
++
++    std::swap(U, U2);
++    std::swap(V, V2);
+ }
+ 
+ inline void run(CpuGrayScottState& state, const GrayScottParams& p, int steps) {
++    static thread_local std::vector<double> U2;
++    static thread_local std::vector<double> V2;
++    if (U2.size() != state.U.size()) {
++        U2.resize(state.U.size());
++        V2.resize(state.V.size());
++    }
++    const std::size_t bytes = state.U.size() * sizeof(double);
++    std::memcpy(U2.data(), state.U.data(), bytes);
++    std::memcpy(V2.data(), state.V.data(), bytes);
++
+     for (int step = 0; step < steps; ++step) {
+-        calculate_gs_cpu_mt(
+-            state.U.data(), state.V.data(), p.D_u, p.D_v, p.F, p.k, p.dt, p.dx,
+-            state.nx, state.ny
++        step_gray_scott(
++            state.U, state.V, U2, V2, p.D_u, p.D_v, p.F, p.k, p.dt, p.dx, state.nx,
++            state.ny
+         );
+     }
+ }

@@ -1,0 +1,140 @@
+diff --git a/kernels/gray_scott/cpu/candidate.jl b/kernels/gray_scott/cpu/candidate.jl
+index 8848be3..5dbc706 100644
+--- a/kernels/gray_scott/cpu/candidate.jl
++++ b/kernels/gray_scott/cpu/candidate.jl
+@@ -4,50 +4,111 @@ using Polyester
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# This file is the only source file coding agents may edit for the CPU backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
++# Optimized CPU candidate.  Same update rule, 5-point stencil, fixed (Dirichlet)
++# boundaries and ping-pong timestep semantics as the trusted baseline; results
++# are bitwise identical to the baseline/reference.
++#
++# Optimizations:
++# * No per-step full-array `copyto!`.  Boundary rows/columns are never written
++#   by the update and all four buffers start as copies of the same initial
++#   fields, so the boundaries stay equal in every buffer.  This removes a serial
++#   pass that doubled memory traffic every step.
++# * Parameters hoisted out of the loops (`feed + kill` computed once in `T`,
++#   exactly as the baseline computes it per point).
++# * Bounds checks removed; the contiguous (column-major) inner loop is
++#   vectorized with `@simd`.  `s - 4u` is evaluated as `muladd(-4, u, s)`:
++#   since `4u` is exact in binary floating point, the fused form rounds exactly
++#   once, just like `s - (4u)`, so the result is bit-for-bit unchanged.  No other
++#   reassociation / fastmath is used.
++# * Threading: one flat Polyester `@batch` per timestep over the worker
++#   threads.  Workers pull blocks of columns from a shared atomic counter
++#   (dynamic self-scheduling), so a core that is slowed down (OS noise, other
++#   processes, heterogeneous cores) does not stall the whole step.  Work stays
++#   fully parallel for every grid size (no serial fallback).
++#
++# Bottleneck: the kernel is arithmetic-throughput bound (~23 SIMD flops +
++# 10 loads per point); experiments with temporal blocking (fusing several steps
++# in cache) gave no gain on top of this, so the simpler single-step sweep is
++# used.
++
++# Target number of column blocks handed out per worker thread per step.
++const CHUNKS_PER_THREAD = 8
++
+ mutable struct CandidateState{A}
+     u::A
+     v::A
+     u_next::A
+     v_next::A
++    counter::Vector{Int}   # shared work counter for dynamic scheduling
+ end
+ 
+ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<:AbstractFloat}
+-    return CandidateState(copy(u), copy(v), copy(u), copy(v))
++    uc = Matrix{T}(u)
++    vc = Matrix{T}(v)
++    # Pad the counter to its own cache line(s) to avoid false sharing.
++    return CandidateState(uc, vc, copy(uc), copy(vc), zeros(Int, 16))
++end
++
++# Update interior rows of column `x` for one timestep.
++@inline function update_column!(
++    u_next::AbstractMatrix{T}, v_next::AbstractMatrix{T},
++    u::AbstractMatrix{T}, v::AbstractMatrix{T},
++    x::Int, height::Int, du::T, dv::T, feed::T, fk::T, dt::T,
++) where {T<:AbstractFloat}
++    minus_four = -T(4)
++    o = one(T)
++    @inbounds @simd ivdep for y in 2:height-1
++        u_center = u[y, x]
++        v_center = v[y, x]
++        # == (u[y-1]+u[y+1]+u[x-1]+u[x+1]) - 4*u_center, bitwise (4*u exact).
++        lap_u = muladd(minus_four, u_center,
++                       u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1])
++        lap_v = muladd(minus_four, v_center,
++                       v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1])
++        reaction = u_center * v_center * v_center
++        u_next[y, x] = u_center + dt * (du * lap_u - reaction + feed * (o - u_center))
++        v_next[y, x] = v_center + dt * (dv * lap_v + reaction - fk * v_center)
++    end
++    return nothing
+ end
+ 
+ function step!(
+-    u_next::AbstractMatrix{T},
+-    v_next::AbstractMatrix{T},
+-    u::AbstractMatrix{T},
+-    v::AbstractMatrix{T},
+-    p,
++    u_next::Matrix{T}, v_next::Matrix{T}, u::Matrix{T}, v::Matrix{T},
++    counter::Vector{Int}, du::T, dv::T, feed::T, fk::T, dt::T,
+ ) where {T<:AbstractFloat}
+-    copyto!(u_next, u)
+-    copyto!(v_next, v)
+     height, width = size(u)
+-    @batch for x in 2:width-1
+-        for y in 2:height-1
+-            u_center = u[y, x]
+-            v_center = v[y, x]
+-            lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                    T(4) * u_center
+-            lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                    T(4) * v_center
+-            reaction = u_center * v_center * v_center
+-            u_next[y, x] = u_center +
+-                           p.dt * (p.diffusion_u * lap_u - reaction + p.feed * (one(T) - u_center))
+-            v_next[y, x] = v_center +
+-                           p.dt * (p.diffusion_v * lap_v + reaction - (p.feed + p.kill) * v_center)
++    ninterior = width - 2
++    ninterior <= 0 && return nothing
++    nworkers = Threads.nthreads()
++    nchunks = min(ninterior, CHUNKS_PER_THREAD * nworkers)
++    GC.@preserve counter begin
++        pc = pointer(counter)
++        unsafe_store!(pc, 0)
++        @batch for worker in 1:nworkers
++            while true
++                c = Core.Intrinsics.atomic_pointermodify(pc, +, 1, :monotonic)[1]
++                c >= nchunks && break
++                xa = 2 + (c * ninterior) ÷ nchunks
++                xb = 1 + ((c + 1) * ninterior) ÷ nchunks
++                for x in xa:xb
++                    update_column!(u_next, v_next, u, v, x, height, du, dv, feed, fk, dt)
++                end
++            end
+         end
+     end
+     return nothing
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
++    T = eltype(state.u)
++    du = T(p.diffusion_u)
++    dv = T(p.diffusion_v)
++    feed = T(p.feed)
++    fk = T(p.feed + p.kill)
++    dt = T(p.dt)
+     for _ in 1:steps
+-        step!(state.u_next, state.v_next, state.u, state.v, p)
++        step!(state.u_next, state.v_next, state.u, state.v, state.counter,
++              du, dv, feed, fk, dt)
+         state.u, state.u_next = state.u_next, state.u
+         state.v, state.v_next = state.v_next, state.v
+     end

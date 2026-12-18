@@ -1,0 +1,266 @@
+diff --git a/kernels/gray_scott/cpu/candidate.jl b/kernels/gray_scott/cpu/candidate.jl
+index 8848be3..6801b4f 100644
+--- a/kernels/gray_scott/cpu/candidate.jl
++++ b/kernels/gray_scott/cpu/candidate.jl
+@@ -4,56 +4,231 @@ using Polyester
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# This file is the only source file coding agents may edit for the CPU backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
+-mutable struct CandidateState{A}
++# Optimized CPU candidate.  Same update rule, 5-point stencil, fixed (Dirichlet)
++# boundaries and explicit timestep semantics as the trusted baseline: every
++# interior point of every timestep is computed from the previous timestep with
++# the same arithmetic.  Only the order of evaluation and where intermediate
++# timesteps are stored change, so results are bit-identical to a plain
++# step-by-step sweep with this kernel.
++#
++# Optimizations:
++# * Cache-line aligned, padded layout.  Each field is stored in a matrix whose
++#   column length is padded to whole cache lines, with the data shifted down by
++#   `off = L - 1` rows (L = elements per 64-byte line) so the first interior row
++#   of every column starts on a line boundary (aligned vector loads/stores).
++#   `candidate_fields` returns views of the real `height × width` region.
++# * No per-step full-array `copyto!`: boundary rows/columns are never written
++#   by the update and both full buffers start as copies of the initial fields.
++# * Bounds checks removed, contiguous (column-major) inner loop SIMD vectorized
++#   (`@simd ivdep`), parameters hoisted, multiply-add pairs contracted with
++#   `muladd` keeping the original grouping of every term:
++#       lap    = (n + s + w + e) - 4c          (4c is exact, so this is exact)
++#       u_new  = u + dt * ((du*lap_u - uvv) + feed*(1 - u))
++#       v_new  = v + dt * ((dv*lap_v + uvv) - (feed + kill)*v)
++# * Temporal blocking with column ring buffers.  K timesteps are fused into one
++#   sweep over the columns.  The first fused step reads the full source
++#   arrays, intermediate steps write small per-tile ring buffers (RING columns
++#   per field and level), and the last step writes the full destination
++#   arrays.  At sweep position X, level l (= l-th fused step) computes column
++#   X-l+1, which needs level l-1 at columns X-l..X-l+2: all of them were
++#   produced at this or an earlier sweep position and are still in the ring.
++#   Main-memory traffic drops from (2 reads + 2 writes) per step to the same
++#   per K steps, still as four prefetch-friendly streams; the rings stay
++#   cache resident.
++# * Threading: one flat Polyester `@batch` per block of K steps over column
++#   tiles (one tile per thread).  Tiles only read the source arrays and only
++#   write their own destination columns and private rings, so they are race
++#   free.  Internal tile edges recompute K-l ghost columns at level l
++#   (overlapped tiling); K is chosen from the tile width so the redundancy
++#   stays small, down to K = 1 (a plain parallel step) for tiny grids.
++#   Parallelism over all threads is kept for every grid size.
++#
++# Bottleneck: SIMD floating-point issue throughput of the core (18 vector FP
++# ops per vector of points, 10 loads / 2 stores); with temporal blocking the
++# large grids no longer depend on DRAM bandwidth.
++
++# Maximum number of timesteps fused into one sweep.
++const MAX_TEMPORAL_BLOCK = 4
++# Ring slots per field and level (power of two, ≥ 3 live columns + 1 written).
++const RING = 4
++# Ring columns per tile and field.
++const RING_COLS = (MAX_TEMPORAL_BLOCK - 1) * RING
++# Minimum tile width per fused step beyond the first (bounds ghost recompute,
++# about (K-1)/width extra work per tile; irrelevant with a single tile).
++const TILE_WIDTH_PER_LEVEL = 16
++
++mutable struct CandidateState{T,A<:Matrix{T}}
+     u::A
+     v::A
+     u_next::A
+     v_next::A
++    ring_u::A              # per-tile ring buffers for intermediate timesteps
++    ring_v::A
++    off::Int               # row offset of the real data inside the padded storage
++    height::Int
++    width::Int
++end
++
++function padded_copy(a::AbstractMatrix{T}, off::Int, hp::Int) where {T}
++    h, w = size(a)
++    p = zeros(T, hp, w)
++    @views p[off+1:off+h, :] .= a
++    return p
+ end
+ 
+ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<:AbstractFloat}
+-    return CandidateState(copy(u), copy(v), copy(u), copy(v))
++    size(u) == size(v) || throw(DimensionMismatch("u and v must have the same size"))
++    h, w = size(u)
++    L = max(1, 64 ÷ sizeof(T))       # elements per 64-byte cache line
++    off = L - 1                      # interior row 2 lands on a line boundary
++    hp = cld(off + h, L) * L         # padded column length: whole cache lines
++    U = padded_copy(u, off, hp)
++    V = padded_copy(v, off, hp)
++    ntiles = max(1, Threads.nthreads())
++    ring_u = zeros(T, hp, max(1, RING_COLS * ntiles))
++    ring_v = zeros(T, hp, max(1, RING_COLS * ntiles))
++    return CandidateState{T,Matrix{T}}(U, V, copy(U), copy(V), ring_u, ring_v, off, h, w)
++end
++
++# One timestep for interior rows ylo:yhi of one column.  The input column and
++# its west/east neighbours are columns xc/xw/xe of (u, v); the result goes to
++# column xo of (u_next, v_next), which is never one of the input columns.
++# (AbstractMatrix: inside multi-threaded `@batch`, Polyester passes the arrays
++# as StrideArraysCore.PtrArray.)
++@inline function update_column!(
++    u_next::AbstractMatrix{T}, v_next::AbstractMatrix{T}, xo::Int,
++    u::AbstractMatrix{T}, v::AbstractMatrix{T}, xw::Int, xc::Int, xe::Int,
++    ylo::Int, yhi::Int, du::T, dv::T, feed::T, fk::T, dt::T,
++) where {T<:AbstractFloat}
++    minus_four = -T(4)
++    o = one(T)
++    @inbounds @simd ivdep for y in ylo:yhi
++        uc = u[y, xc]
++        vc = v[y, xc]
++        lap_u = muladd(minus_four, uc, u[y - 1, xc] + u[y + 1, xc] + u[y, xw] + u[y, xe])
++        lap_v = muladd(minus_four, vc, v[y - 1, xc] + v[y + 1, xc] + v[y, xw] + v[y, xe])
++        reaction = uc * vc * vc
++        u_next[y, xo] = muladd(dt, muladd(feed, o - uc, muladd(du, lap_u, -reaction)), uc)
++        v_next[y, xo] = muladd(dt, muladd(-fk, vc, muladd(dv, lap_v, reaction)), vc)
++    end
++    return nothing
++end
++
++# Copy rows r1:r2 of column xs of (su, sv) into column xd of (tu, tv).
++@inline function copy_rows!(tu::AbstractMatrix{T}, tv::AbstractMatrix{T}, xd::Int,
++                            su::AbstractMatrix{T}, sv::AbstractMatrix{T}, xs::Int,
++                            r1::Int, r2::Int) where {T}
++    @inbounds @simd ivdep for y in r1:r2
++        tu[y, xd] = su[y, xs]
++        tv[y, xd] = sv[y, xs]
++    end
++    return nothing
+ end
+ 
+-function step!(
+-    u_next::AbstractMatrix{T},
+-    v_next::AbstractMatrix{T},
+-    u::AbstractMatrix{T},
+-    v::AbstractMatrix{T},
+-    p,
++# Ring column of grid column c at level l (1 ≤ l < K) for ring base `base`.
++@inline ring_col(base::Int, l::Int, c::Int) = base + (l - 1) * RING + (c & (RING - 1)) + 1
++
++# Advance columns a:b by K timesteps: reads (ua, va), writes columns a:b of
++# (ub, vb); intermediate timesteps live in ring columns base+1:base+RING_COLS.
++@inline function advance_tile!(
++    ub, vb, ua, va, ring_u, ring_v, base::Int, a::Int, b::Int, width::Int, K::Int,
++    off::Int, height::Int, du::T, dv::T, feed::T, fk::T, dt::T,
+ ) where {T<:AbstractFloat}
+-    copyto!(u_next, u)
+-    copyto!(v_next, v)
+-    height, width = size(u)
+-    @batch for x in 2:width-1
+-        for y in 2:height-1
+-            u_center = u[y, x]
+-            v_center = v[y, x]
+-            lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                    T(4) * u_center
+-            lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                    T(4) * v_center
+-            reaction = u_center * v_center * v_center
+-            u_next[y, x] = u_center +
+-                           p.dt * (p.diffusion_u * lap_u - reaction + p.feed * (one(T) - u_center))
+-            v_next[y, x] = v_center +
+-                           p.dt * (p.diffusion_v * lap_v + reaction - (p.feed + p.kill) * v_center)
++    ylo = off + 2
++    yhi = off + height - 1
++    rtop = off + 1
++    rbot = off + height
++    for X in max(1, a - (K - 1)):(b + K - 1)
++        for l in 1:K
++            c = X - l + 1
++            # Columns needed at level l: the tile plus K-l ghost columns per side.
++            lo = max(2, a - (K - l))
++            hi = min(width - 1, b + (K - l))
++            if l < K
++                if c == 1 || c == width
++                    # Fixed boundary column, identical in every timestep; the
++                    # next level reads it from the ring like any other column.
++                    copy_rows!(ring_u, ring_v, ring_col(base, l, c), ua, va, c, rtop, rbot)
++                    continue
++                end
++                (lo <= c <= hi) || continue
++                xo = ring_col(base, l, c)
++                # Fixed boundary rows of this grid column.
++                copy_rows!(ring_u, ring_v, xo, ua, va, c, rtop, rtop)
++                copy_rows!(ring_u, ring_v, xo, ua, va, c, rbot, rbot)
++                if l == 1
++                    update_column!(ring_u, ring_v, xo, ua, va, c - 1, c, c + 1,
++                                   ylo, yhi, du, dv, feed, fk, dt)
++                else
++                    update_column!(ring_u, ring_v, xo, ring_u, ring_v,
++                                   ring_col(base, l - 1, c - 1), ring_col(base, l - 1, c),
++                                   ring_col(base, l - 1, c + 1),
++                                   ylo, yhi, du, dv, feed, fk, dt)
++                end
++            else
++                (lo <= c <= hi) || continue
++                if l == 1
++                    update_column!(ub, vb, c, ua, va, c - 1, c, c + 1,
++                                   ylo, yhi, du, dv, feed, fk, dt)
++                else
++                    update_column!(ub, vb, c, ring_u, ring_v,
++                                   ring_col(base, l - 1, c - 1), ring_col(base, l - 1, c),
++                                   ring_col(base, l - 1, c + 1),
++                                   ylo, yhi, du, dv, feed, fk, dt)
++                end
++            end
+         end
+     end
+     return nothing
+ end
+ 
+-function run_candidate!(state::CandidateState, p, steps::Int)
+-    for _ in 1:steps
+-        step!(state.u_next, state.v_next, state.u, state.v, p)
++function advance!(
++    ub::Matrix{T}, vb::Matrix{T}, ua::Matrix{T}, va::Matrix{T},
++    ring_u::Matrix{T}, ring_v::Matrix{T}, ntiles::Int, ninterior::Int, width::Int,
++    K::Int, off::Int, height::Int, du::T, dv::T, feed::T, fk::T, dt::T,
++) where {T<:AbstractFloat}
++    @batch for j in 1:ntiles
++        a = 2 + ((j - 1) * ninterior) ÷ ntiles
++        b = 1 + (j * ninterior) ÷ ntiles
++        if a <= b
++            advance_tile!(ub, vb, ua, va, ring_u, ring_v, (j - 1) * RING_COLS, a, b, width, K,
++                          off, height, du, dv, feed, fk, dt)
++        end
++    end
++    return nothing
++end
++
++function run_candidate!(state::CandidateState{T}, p, steps::Int) where {T}
++    du = T(p.diffusion_u)
++    dv = T(p.diffusion_v)
++    feed = T(p.feed)
++    fk = T(p.feed + p.kill)
++    dt = T(p.dt)
++    height, width = state.height, state.width
++    ninterior = width - 2
++    if ninterior <= 0 || height <= 2
++        # No interior points: every timestep leaves the fields unchanged.
++        return state
++    end
++    # One tile per thread, limited by the ring storage allocated in prepare.
++    ntiles = max(1, min(Threads.nthreads(), size(state.ring_u, 2) ÷ RING_COLS))
++    kcap = ntiles == 1 ? MAX_TEMPORAL_BLOCK :
++           clamp(1 + (ninterior ÷ ntiles) ÷ TILE_WIDTH_PER_LEVEL, 1, MAX_TEMPORAL_BLOCK)
++    remaining = steps
++    while remaining > 0
++        K = min(kcap, remaining)
++        advance!(state.u_next, state.v_next, state.u, state.v, state.ring_u, state.ring_v,
++                 ntiles, ninterior, width, K, state.off, height, du, dv, feed, fk, dt)
+         state.u, state.u_next = state.u_next, state.u
+         state.v, state.v_next = state.v_next, state.v
++        remaining -= K
+     end
+     return state
+ end
+ 
+-candidate_fields(state::CandidateState) = (state.u, state.v)
++function candidate_fields(state::CandidateState)
++    rows = state.off+1:state.off+state.height
++    return (view(state.u, rows, :), view(state.v, rows, :))
++end
+ 
+ end

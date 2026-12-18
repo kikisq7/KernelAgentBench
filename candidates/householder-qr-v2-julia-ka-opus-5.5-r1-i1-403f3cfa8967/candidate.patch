@@ -1,0 +1,416 @@
+diff --git a/qr/optimized/julia/ka/candidate.jl b/qr/optimized/julia/ka/candidate.jl
+index a5fb775..331eaf8 100644
+--- a/qr/optimized/julia/ka/candidate.jl
++++ b/qr/optimized/julia/ka/candidate.jl
+@@ -1,56 +1,349 @@
+ module HouseholderQRCandidate
+ 
+-# GPU Householder QR as supplied, on a KernelAbstractions backend.
+-# Reflectors are applied from the left to the augmented matrix [A | I], so the
+-# right block finishes as Qᵀ and is transposed on the way out.
++# Blocked Householder QR (compact WY, one-panel lookahead) on a
++# KernelAbstractions backend.
+ #
+-# The supplied householder_qr_gpu(A, to_device) is split along the same
+-# prepare / run / fields lines as the Gray-Scott baselines:
+-#   prepare_candidate  uploads [A | I]          (the supplied `to_device` line)
+-#   run_candidate!     the supplied k loop      (timed)
+-#   candidate_factors  Array(B), transpose, triu (the supplied return lines)
+-# Only the timed region changed: the host-device copies are no longer in it,
+-# as in the 2D and 3D Gray-Scott evaluators.
++# Same factorization as the baseline: reflectors are applied from the left to
++# the augmented matrix B = [A | I]. Column k's reflector sends x = B[k:m, k]
++# to -sign(x₁)‖x‖e₁, a column with ‖x‖ = 0 gets the identity, and the right
++# block finishes as Qᵀ. The reflectors are the same; only the order in which
++# they are applied (and so the floating-point summation order) differs.
+ #
+-# One line differs from the supplied kernel. It wrote
+-#   j = k - 1 + @index(Global, Linear)
+-# KernelAbstractions 0.9 only rewrites @index when it is the whole right-hand
+-# side, so on the CPU backend that line is a MethodError. It is split in two.
++# * Nothing returns to the host. The baseline did two `norm`s (device→host
++#   syncs), a device allocation and ~6 launches per column. Here the host only
++#   enqueues kernels and synchronizes once at the end.
++# * Columns are grouped into panels of NB reflectors in compact WY form,
++#   H₁⋯H_nb = I - V T Vᵀ (T upper triangular, NB×NB).
++# * One launch of `qr_step!` per panel p:
++#     - every workgroup owns CW consecutive columns to the right of panel p
++#       (the rest of A and all of the Q block) and applies
++#       H_nb⋯H₁ = I - V Tᵀ Vᵀ to them: W = Vᵀ C (double-buffered shared-memory
++#       chunks), W ← Tᵀ W, then C ← C - V W (registers, prefetched rows);
++#     - workgroup 1's columns are exactly panel p+1, so after its update it
++#       factors that panel in place (each thread owns rows across all NB
++#       panel columns; five barriers per column) and writes the panel's V and
++#       T for the next launch, while the other workgroups are still updating.
++#   That is ⌈min(m,n)/NB⌉ + 1 launches per factorization.
+ 
+ using LinearAlgebra
+ using KernelAbstractions
++using Base.Cartesian: @nexprs
+ 
+ export candidate_factors, prepare_candidate, run_candidate!
+ 
+-@kernel function apply_householder!(B, v, k)
+-    j0 = @index(Global, Linear)          # one thread per active column
+-    j = k - 1 + j0
++const NB = 16                 # reflectors per panel (literal 16 in @nexprs below)
++const CW = 16                 # columns per workgroup in the update
++const NT = 256                # workgroup size
++const RCH = 64                # rows per shared-memory chunk in W = Vᵀ C
++const RCHP = RCH + 1          # padded leading dimension (bank conflicts)
++const LOADS = (RCH * NB) ÷ NT # chunk elements loaded per thread (literal 4 below)
++const VBUF = RCHP * NB        # one staged V or C chunk
++const SBUF = max(4 * VBUF, NT * NB)   # 2 × (V, C) chunks, aliased with panel partials
++const NLG = NT ÷ NB           # lanes folded per group in the panel reductions
+ 
+-    d = zero(eltype(B))
+-    for i in eachindex(v)
+-        d += v[i] * B[k+i-1, j]
++@assert NB == 16 && CW == 16 && LOADS == 4
++@assert NT == NB * CW == NB * NB == NLG * NB
++@assert RCH * CW == 4 * NT    # C ← C - V W: each thread owns one row lane × 4 columns
++
++# Index helpers into the flat shared buffer.
++@inline vs_at(ri, cj, buf) = ri + RCHP * (cj - 1) + buf * (2 * VBUF)
++@inline cs_at(ri, cj, buf) = VBUF + ri + RCHP * (cj - 1) + buf * (2 * VBUF)
++@inline part_at(lane, q) = lane + NT * (q - 1)
++
++# Value of panel slot q at row i during step j of the panel factorization:
++# slots before j are reflector vectors (for T), slots after j are the panel
++# columns still to be reduced.
++Base.@propagate_inbounds function slot_value(B, Vn, i, q, j, nbn, kp)
++    if q < j
++        return Vn[i, q]
++    elseif q > j && q <= nbn
++        return B[i, kp+q-1]
++    else
++        return zero(eltype(B))
++    end
++end
++
++# One launch. Current panel: rows k0:m, nbc reflectors in (Vc, Tc), applied to
++# columns c0:cend in nch row chunks (nch == 0: nothing to apply). Next panel:
++# columns c0:c0+nbn-1 (rows c0:m), factored by workgroup 1 into (Vn, Tn).
++@kernel inbounds=true function qr_step!(B, Vc, Tc, Vn, Tn, k0, nbc, nch, c0, cend, nbn, m)
++    t = @index(Local, Linear)
++    g = @index(Group, Linear)
++
++    S = @localmem eltype(B) (SBUF,)
++    Ws = @localmem eltype(B) (NB, CW)
++    W2 = @localmem eltype(B) (NB, CW)
++    Ts = @localmem eltype(B) (NB, NB)
++    Q = @localmem eltype(B) (NB, NB)
++    D = @localmem eltype(B) (NB,)
++    Pn = @localmem eltype(B) (NT,)
++    Qn = @localmem eltype(B) (NB,)
++    Tp = @localmem eltype(B) (NB, NB)
++    sc = @localmem eltype(B) (4,)
++
++    Ts[t] = Tc[t]
++    Ws[t] = zero(eltype(B))
++    Tp[t] = zero(eltype(B))
++    if nch > 0
++        cfirst = c0 + (g - 1) * CW
++        @nexprs 4 e -> begin
++            idx_e = (t - 1) + NT * (e - 1)
++            ri_e = idx_e % RCH + 1
++            cj_e = idx_e ÷ RCH + 1
++            row_e = k0 + ri_e - 1
++            col_e = cfirst + cj_e - 1
++            S[vs_at(ri_e, cj_e, 0)] = (row_e <= m && cj_e <= nbc) ? Vc[row_e, cj_e] : zero(eltype(B))
++            S[cs_at(ri_e, cj_e, 0)] = (row_e <= m && col_e <= cend) ? B[row_e, col_e] : zero(eltype(B))
++        end
++    end
++    @synchronize
++
++    # ---- update, part 1: W = Vᵀ C, chunk it+1 prefetched during chunk it ----
++    for it in 1:nch
++        cur = (it - 1) % 2
++        more = it < nch
++        i0n = k0 + it * RCH
++        cfirst = c0 + (g - 1) * CW
++        @nexprs 4 e -> begin
++            idx_e = (t - 1) + NT * (e - 1)
++            ri_e = idx_e % RCH + 1
++            cj_e = idx_e ÷ RCH + 1
++            row_e = i0n + ri_e - 1
++            col_e = cfirst + cj_e - 1
++            pv_e = (more && row_e <= m && cj_e <= nbc) ? Vc[row_e, cj_e] : zero(eltype(B))
++            pc_e = (more && row_e <= m && col_e <= cend) ? B[row_e, col_e] : zero(eltype(B))
++        end
++
++        jj = (t - 1) % NB + 1
++        c = (t - 1) ÷ NB + 1
++        a1 = zero(eltype(B))
++        a2 = zero(eltype(B))
++        a3 = zero(eltype(B))
++        a4 = zero(eltype(B))
++        for ri in 1:4:RCH
++            a1 = muladd(S[vs_at(ri, jj, cur)], S[cs_at(ri, c, cur)], a1)
++            a2 = muladd(S[vs_at(ri + 1, jj, cur)], S[cs_at(ri + 1, c, cur)], a2)
++            a3 = muladd(S[vs_at(ri + 2, jj, cur)], S[cs_at(ri + 2, c, cur)], a3)
++            a4 = muladd(S[vs_at(ri + 3, jj, cur)], S[cs_at(ri + 3, c, cur)], a4)
++        end
++        Ws[jj, c] += (a1 + a2) + (a3 + a4)
++
++        if more
++            nxt = 1 - cur
++            @nexprs 4 e -> begin
++                S[vs_at(ri_e, cj_e, nxt)] = pv_e
++                S[cs_at(ri_e, cj_e, nxt)] = pc_e
++            end
++        end
++        @synchronize
++    end
++
++    # ---- update, part 2: W2 = Tᵀ W ------------------------------------------
++    jj = (t - 1) % NB + 1
++    c = (t - 1) ÷ NB + 1
++    a = zero(eltype(B))
++    for l in 1:jj
++        a = muladd(Ts[l, jj], Ws[l, c], a)
+     end
++    W2[jj, c] = a
++    @synchronize
+ 
+-    for i in eachindex(v)
+-        B[k+i-1, j] -= 2 * d * v[i]
++    # ---- update, part 3: C ← C - V W2, no barriers, next row prefetched ------
++    if nch > 0
++        rl = (t - 1) % RCH
++        cl = ((t - 1) ÷ RCH) * 4           # this thread's 4 local columns
++        col = c0 + (g - 1) * CW + cl
++        ok1 = col <= cend
++        ok2 = col + 1 <= cend
++        ok3 = col + 2 <= cend
++        ok4 = col + 3 <= cend
++        @nexprs 16 q -> begin
++            w1_q = W2[q, cl+1]
++            w2_q = W2[q, cl+2]
++            w3_q = W2[q, cl+3]
++            w4_q = W2[q, cl+4]
++        end
++        i = k0 + rl
++        live = i <= m
++        @nexprs 16 q -> v_q = (live && q <= nbc) ? Vc[i, q] : zero(eltype(B))
++        b1 = (live && ok1) ? B[i, col] : zero(eltype(B))
++        b2 = (live && ok2) ? B[i, col+1] : zero(eltype(B))
++        b3 = (live && ok3) ? B[i, col+2] : zero(eltype(B))
++        b4 = (live && ok4) ? B[i, col+3] : zero(eltype(B))
++        while i <= m
++            inext = i + RCH
++            nlive = inext <= m
++            @nexprs 16 q -> nv_q = (nlive && q <= nbc) ? Vc[inext, q] : zero(eltype(B))
++            nb1 = (nlive && ok1) ? B[inext, col] : zero(eltype(B))
++            nb2 = (nlive && ok2) ? B[inext, col+1] : zero(eltype(B))
++            nb3 = (nlive && ok3) ? B[inext, col+2] : zero(eltype(B))
++            nb4 = (nlive && ok4) ? B[inext, col+3] : zero(eltype(B))
++            @nexprs 16 q -> begin
++                b1 = muladd(-v_q, w1_q, b1)
++                b2 = muladd(-v_q, w2_q, b2)
++                b3 = muladd(-v_q, w3_q, b3)
++                b4 = muladd(-v_q, w4_q, b4)
++            end
++            ok1 && (B[i, col] = b1)
++            ok2 && (B[i, col+1] = b2)
++            ok3 && (B[i, col+2] = b3)
++            ok4 && (B[i, col+3] = b4)
++            @nexprs 16 q -> v_q = nv_q
++            b1 = nb1
++            b2 = nb2
++            b3 = nb3
++            b4 = nb4
++            i = inext
++        end
++    end
++    @synchronize
++
++    # ---- workgroup 1: factor the next panel, columns c0:c0+nbn-1 ------------
++    # Norm² of its first column, folded to NB partials in Qn.
++    if g == 1 && nbn > 0
++        acc = zero(eltype(B))
++        i = c0 + t - 1
++        while i <= m
++            x = B[i, c0]
++            acc = muladd(x, x, acc)
++            i += NT
++        end
++        Pn[t] = acc
++    end
++    @synchronize
++
++    if g == 1 && t <= NB
++        a = zero(eltype(B))
++        for l in 0:(NLG-1)
++            a += Pn[t+NB*l]
++        end
++        Qn[t] = a
++    end
++    @synchronize
++
++    for j in 1:nbn
++        # (1) reflector u of column kc; per-thread partial dot products of u
++        #     with every panel slot (rows kc+t-1, kc+t-1+NT, ...)
++        if g == 1
++            kc = c0 + j - 1
++            s2 = zero(eltype(B))
++            for q in 1:NB
++                s2 += Qn[q]
++            end
++            s = sqrt(s2)
++            x1 = B[kc, kc]
++            alpha = x1 + copysign(s, x1)
++            tau = iszero(s) ? zero(eltype(B)) : inv(s * (s + abs(x1)))
++            if t == 1
++                sc[1] = tau
++                sc[2] = alpha
++                sc[3] = iszero(s) ? x1 : -copysign(s, x1)
++            end
++            if t < j
++                Vn[c0+t-1, j] = zero(eltype(B))
++            end
++            @nexprs 16 q -> d_q = zero(eltype(B))
++            i = kc + t - 1
++            while i <= m
++                u = i == kc ? alpha : B[i, kc]
++                Vn[i, j] = u
++                @nexprs 16 q -> d_q = muladd(u, slot_value(B, Vn, i, q, j, nbn, c0), d_q)
++                i += NT
++            end
++            @nexprs 16 q -> S[part_at(t, q)] = d_q
++        end
++        @synchronize
++
++        # (2) fold NT lanes to NB groups per slot
++        if g == 1
++            lg = (t - 1) % NB + 1
++            c = (t - 1) ÷ NB + 1
++            a = zero(eltype(B))
++            for l in 0:(NLG-1)
++                a += S[part_at(lg + NB * l, c)]
++            end
++            Q[lg, c] = a
++        end
++        @synchronize
++
++        # (3) finish the dot products
++        if g == 1 && t <= NB
++            a = zero(eltype(B))
++            for l in 1:NB
++                a += Q[l, t]
++            end
++            D[t] = a
++        end
++        @synchronize
++
++        # (4) T column j, the R diagonal, and the update of later panel columns
++        if g == 1
++            kc = c0 + j - 1
++            tau = sc[1]
++            alpha = sc[2]
++            if t < j
++                a = zero(eltype(B))
++                for q in t:(j-1)
++                    a = muladd(Tp[t, q], D[q], a)
++                end
++                Tp[t, j] = -tau * a
++            elseif t == j
++                Tp[j, j] = tau
++                B[kc, kc] = sc[3]
++            end
++            @nexprs 16 q -> f_q = (q > j && q <= nbn) ? tau * D[q] : zero(eltype(B))
++            sq = zero(eltype(B))
++            i = kc + t - 1
++            while i <= m && j < nbn
++                u = i == kc ? alpha : B[i, kc]
++                @nexprs 16 q -> y_q = (q > j && q <= nbn) ? B[i, c0+q-1] : zero(eltype(B))
++                @nexprs 16 q -> y_q = muladd(-f_q, u, y_q)
++                @nexprs 16 q -> ((q > j && q <= nbn) && (B[i, c0+q-1] = y_q))
++                if i > kc
++                    z = zero(eltype(B))
++                    @nexprs 16 q -> (z = q == j + 1 ? y_q : z)
++                    sq = muladd(z, z, sq)
++                end
++                i += NT
++            end
++            Pn[t] = sq
++        end
++        @synchronize
++
++        # (5) fold the next column's norm² to NB partials
++        if g == 1 && t <= NB
++            a = zero(eltype(B))
++            for l in 0:(NLG-1)
++                a += Pn[t+NB*l]
++            end
++            Qn[t] = a
++        end
++        @synchronize
++    end
++
++    if g == 1 && nbn > 0
++        Tn[t] = Tp[t]
+     end
+ end
+ 
+-function householder_qr_gpu!(B, m, n)
++function householder_qr_gpu!(B, V1, T1, V2, T2, m, n)
+     backend = get_backend(B)
+-    apply! = apply_householder!(backend, 64)
+-
+-    for k in 1:min(m, n)
+-        v = B[k:end, k]                  # independent copy on the GPU
+-        s = norm(v)
+-        iszero(s) && continue
++    step! = qr_step!(backend, NT)
++    kmax = min(m, n)
++    cend = size(B, 2)
+ 
+-        v ./= s
+-        head = @view v[1:1]              # one-element GPU view
+-        head .+= copysign.(one(s), head)
+-        v ./= norm(v)
++    # Factor the first panel (no update to apply yet).
++    step!(B, V2, T2, V1, T1, 1, 0, 0, 1, cend, min(NB, kmax), m; ndrange=NT)
+ 
+-        apply!(B, v, k; ndrange=size(B, 2) - k + 1)
++    Vc, Tc, Vn, Tn = V1, T1, V2, T2
++    for k0 in 1:NB:kmax
++        nbc = min(NB, kmax - k0 + 1)
++        c0 = k0 + nbc
++        nbn = c0 <= kmax ? min(NB, kmax - c0 + 1) : 0
++        nch = cld(m - k0 + 1, RCH)
++        ngroups = cld(cend - c0 + 1, CW)
++        step!(B, Vc, Tc, Vn, Tn, k0, nbc, nch, c0, cend, nbn, m; ndrange=ngroups * NT)
++        Vc, Tc, Vn, Tn = Vn, Tn, Vc, Tc
+     end
+ 
+     KernelAbstractions.synchronize(backend)
+@@ -68,16 +361,25 @@ struct CandidateState{T,D}
+     m::Int
+     n::Int
+     B::D
++    V1::D
++    T1::D
++    V2::D
++    T2::D
+ end
+ 
+ function prepare_candidate(A::AbstractMatrix{T}; backend=KernelAbstractions.CPU()) where {T<:AbstractFloat}
+     m, n = size(A)
+     B = to_device(backend, hcat(Matrix{T}(A), Matrix{T}(I, m, m)))
+-    return CandidateState{T,typeof(B)}(m, n, B)
++    # Double-buffered panel reflectors V (m×NB) and triangular factors T (NB×NB).
++    V1 = to_device(backend, zeros(T, m, NB))
++    T1 = to_device(backend, zeros(T, NB, NB))
++    V2 = to_device(backend, zeros(T, m, NB))
++    T2 = to_device(backend, zeros(T, NB, NB))
++    return CandidateState{T,typeof(B)}(m, n, B, V1, T1, V2, T2)
+ end
+ 
+ function run_candidate!(state::CandidateState)
+-    householder_qr_gpu!(state.B, state.m, state.n)
++    householder_qr_gpu!(state.B, state.V1, state.T1, state.V2, state.T2, state.m, state.n)
+     return state
+ end
+ 

@@ -1,0 +1,530 @@
+diff --git a/qr/optimized/julia/cpu/candidate.jl b/qr/optimized/julia/cpu/candidate.jl
+index 3b47547..f0b71e1 100644
+--- a/qr/optimized/julia/cpu/candidate.jl
++++ b/qr/optimized/julia/cpu/candidate.jl
+@@ -1,53 +1,496 @@
+ module HouseholderQRCandidate
+ 
+-# CPU Householder QR as supplied: unblocked, with an explicit full Q.
+-# A = Q * R, Q is m×m and orthogonal, R is m×n and upper triangular.
+-# The reflector is the stable choice H x = -sign(x_1) ||x|| e_1.
+-# A zero active column is left unchanged.
+-# householder_qr is the supplied function, line for line.
++# Blocked (compact-WY) Householder QR with an explicit full Q, threaded with
++# Julia threads.  Same factorization as the baseline:
++#   A = Q * R, Q = H_1 H_2 ... H_p, H_k = I - 2 v_k v_k',
++#   v_k = normalize(x/||x|| + copysign(1, x_1) e_1), H_k x = -sign(x_1) ||x|| e_1,
++#   a zero active column is skipped (H_k = I).
++#
++# * Panels of NB columns are factored with the unblocked algorithm (serial).
++# * The block of reflectors is H_k...H_{k+b-1} = I - V T V' (T upper triangular).
++# * Trailing update R ← (I - V T' V') R and the backward accumulation of Q
++#   (Q ← (I - V T V') Q on the trailing square, dorgqr-style) are done by
++#   column chunks in parallel, each chunk with register-tiled 4x4 kernels:
++#   W = V'C, W = op(T) W, C -= V W.  No synchronization inside a block update.
+ 
+ using LinearAlgebra
++using Polyester: @batch
+ 
+ export candidate_factors, prepare_candidate, run_candidate!
+ 
+-function householder_qr(A::AbstractMatrix{T}) where {T<:Real}
+-    R = Matrix{float(T)}(A)
+-    m, n = size(R)
+-    Q = Matrix{eltype(R)}(I, m, m)
+-
+-    for k in 1:min(m, n)
+-        v = R[k:end, k]                  # copy the active column
+-        s = norm(v)
+-        iszero(s) && continue
+-
+-        v ./= s
+-        v[1] += copysign(one(s), v[1])   # avoid cancellation
+-        v ./= norm(v)
+-
+-        B = @view R[k:end, k:end]
+-        U = @view Q[:, k:end]
+-        B .-= 2 .* (v * (v' * B))        # R ← H R
+-        U .-= 2 .* ((U * v) * v')        # Q ← Q H
+-    end
+-
+-    return Q, triu!(R)
+-end
++const NB = 32          # panel width (multiple of 4)
+ 
+ mutable struct CandidateState{T}
+     A::Matrix{T}
+     Q::Matrix{T}
+     R::Matrix{T}
++    V::Matrix{T}              # m × pp Householder vectors (zero above diagonal, zero padding)
++    Tall::Matrix{T}           # NB × pp, block j holds its T factor in columns of the block
++    W::Vector{Matrix{T}}      # per-task NB × 4 workspaces
++    counter::Threads.Atomic{Int}
++    flag::Threads.Atomic{Int} # "next panel is factored" flag of the current R step
++    qnext::Vector{Int}        # per 4-column Q group: next block to apply (0 = done)
++    qstart::Vector{Int}       # per Q group: first (highest) block it needs
++    ready::Vector{Int}        # stack of Q groups that may be worked on (guarded by lock)
++    nready::Base.RefValue{Int}
++    order::Vector{Int}        # final Q phase order
++    lock::Threads.SpinLock
+ end
+ 
+ function prepare_candidate(A::AbstractMatrix{<:Real})
+     M = Matrix{float(eltype(A))}(A)
+     m, n = size(M)
+     T = eltype(M)
+-    return CandidateState(M, Matrix{T}(undef, m, m), Matrix{T}(undef, m, n))
++    p = min(m, n)
++    pp = cld(p, 4) * 4
++    nt = Threads.nthreads()
++    nq = cld(m, 4)
++    # Buffers are zero-filled (written) here so that the OS maps their pages now and the
++    # timed factorization does not pay first-touch page faults.  This is allocation only.
++    z(dims...) = fill!(Matrix{T}(undef, dims...), zero(T))
++    return CandidateState(M, z(m, m), z(m, n), z(m, pp), z(NB, pp),
++                          [z(NB, 4) for _ in 1:nt], Threads.Atomic{Int}(0),
++                          Threads.Atomic{Int}(0), zeros(Int, nq), zeros(Int, nq),
++                          zeros(Int, nq), Ref(0), zeros(Int, nq), Threads.SpinLock())
++end
++
++# ---------------------------------------------------------------------------
++# Kernels on a 4-column group C[:, j:j+3], rows r0:r1, reflectors V[:, vk:vk+bk-1]
++# ---------------------------------------------------------------------------
++
++@inline function vtc4!(W, V, C, r0, r1, vk, bk, j)
++    T = eltype(C)
++    @inbounds for l in 0:4:bk-1
++        a11 = a21 = a31 = a41 = zero(T)
++        a12 = a22 = a32 = a42 = zero(T)
++        a13 = a23 = a33 = a43 = zero(T)
++        a14 = a24 = a34 = a44 = zero(T)
++        c1 = vk + l
++        @simd for i in r0:r1
++            v1 = V[i, c1]; v2 = V[i, c1+1]; v3 = V[i, c1+2]; v4 = V[i, c1+3]
++            x1 = C[i, j]; x2 = C[i, j+1]; x3 = C[i, j+2]; x4 = C[i, j+3]
++            a11 = muladd(v1, x1, a11); a21 = muladd(v2, x1, a21)
++            a31 = muladd(v3, x1, a31); a41 = muladd(v4, x1, a41)
++            a12 = muladd(v1, x2, a12); a22 = muladd(v2, x2, a22)
++            a32 = muladd(v3, x2, a32); a42 = muladd(v4, x2, a42)
++            a13 = muladd(v1, x3, a13); a23 = muladd(v2, x3, a23)
++            a33 = muladd(v3, x3, a33); a43 = muladd(v4, x3, a43)
++            a14 = muladd(v1, x4, a14); a24 = muladd(v2, x4, a24)
++            a34 = muladd(v3, x4, a34); a44 = muladd(v4, x4, a44)
++        end
++        W[l+1, 1] = a11; W[l+2, 1] = a21; W[l+3, 1] = a31; W[l+4, 1] = a41
++        W[l+1, 2] = a12; W[l+2, 2] = a22; W[l+3, 2] = a32; W[l+4, 2] = a42
++        W[l+1, 3] = a13; W[l+2, 3] = a23; W[l+3, 3] = a33; W[l+4, 3] = a43
++        W[l+1, 4] = a14; W[l+2, 4] = a24; W[l+3, 4] = a34; W[l+4, 4] = a44
++    end
++    return nothing
++end
++
++@inline function cmvw4!(C, V, W, r0, r1, vk, bk, j)
++    @inbounds for l in 0:4:bk-1
++        y11 = W[l+1, 1]; y21 = W[l+2, 1]; y31 = W[l+3, 1]; y41 = W[l+4, 1]
++        y12 = W[l+1, 2]; y22 = W[l+2, 2]; y32 = W[l+3, 2]; y42 = W[l+4, 2]
++        y13 = W[l+1, 3]; y23 = W[l+2, 3]; y33 = W[l+3, 3]; y43 = W[l+4, 3]
++        y14 = W[l+1, 4]; y24 = W[l+2, 4]; y34 = W[l+3, 4]; y44 = W[l+4, 4]
++        c1 = vk + l
++        @simd ivdep for i in r0:r1
++            v1 = V[i, c1]; v2 = V[i, c1+1]; v3 = V[i, c1+2]; v4 = V[i, c1+3]
++            C[i, j]   = muladd(-v4, y41, muladd(-v3, y31, muladd(-v2, y21, muladd(-v1, y11, C[i, j]))))
++            C[i, j+1] = muladd(-v4, y42, muladd(-v3, y32, muladd(-v2, y22, muladd(-v1, y12, C[i, j+1]))))
++            C[i, j+2] = muladd(-v4, y43, muladd(-v3, y33, muladd(-v2, y23, muladd(-v1, y13, C[i, j+2]))))
++            C[i, j+3] = muladd(-v4, y44, muladd(-v3, y34, muladd(-v2, y24, muladd(-v1, y14, C[i, j+3]))))
++        end
++    end
++    return nothing
++end
++
++# Single column versions (remainder columns).
++@inline function vtc1!(W, V, C, r0, r1, vk, bk, j)
++    T = eltype(C)
++    @inbounds for l in 0:4:bk-1
++        a1 = a2 = a3 = a4 = zero(T)
++        c1 = vk + l
++        @simd for i in r0:r1
++            x = C[i, j]
++            a1 = muladd(V[i, c1], x, a1); a2 = muladd(V[i, c1+1], x, a2)
++            a3 = muladd(V[i, c1+2], x, a3); a4 = muladd(V[i, c1+3], x, a4)
++        end
++        W[l+1, 1] = a1; W[l+2, 1] = a2; W[l+3, 1] = a3; W[l+4, 1] = a4
++    end
++    return nothing
++end
++
++@inline function cmvw1!(C, V, W, r0, r1, vk, bk, j)
++    @inbounds for l in 0:4:bk-1
++        y1 = W[l+1, 1]; y2 = W[l+2, 1]; y3 = W[l+3, 1]; y4 = W[l+4, 1]
++        c1 = vk + l
++        @simd ivdep for i in r0:r1
++            C[i, j] = muladd(-V[i, c1+3], y4, muladd(-V[i, c1+2], y3,
++                      muladd(-V[i, c1+1], y2, muladd(-V[i, c1], y1, C[i, j]))))
++        end
++    end
++    return nothing
++end
++
++# W[1:bk, 1:nc] ← T' W (transT) or T W, with T = Tall[1:bk, tk+1:tk+bk] upper triangular.
++@inline function tmul!(W, Tall, tk, bk, nc, transT::Bool)
++    T = eltype(W)
++    @inbounds for c in 1:nc
++        if transT
++            for l in bk:-1:1
++                s = zero(T)
++                @simd for p in 1:l
++                    s = muladd(Tall[p, tk+l], W[p, c], s)
++                end
++                W[l, c] = s
++            end
++        else
++            for l in 1:bk
++                s = zero(T)
++                for p in l:bk
++                    s = muladd(Tall[l, tk+p], W[p, c], s)
++                end
++                W[l, c] = s
++            end
++        end
++    end
++    return nothing
++end
++
++# One group of (up to) 4 columns j:min(j+3, jhi) of C[r0:r1, :] ← (I - V op(T) V') C.
++@inline function update_group!(C, V, Tall, W, r0, r1, vk, bk, j, jhi, transT::Bool)
++    tk = vk - 1
++    if j + 3 <= jhi
++        vtc4!(W, V, C, r0, r1, vk, bk, j)
++        tmul!(W, Tall, tk, bk, 4, transT)
++        cmvw4!(C, V, W, r0, r1, vk, bk, j)
++    else
++        for jj in j:jhi
++            vtc1!(W, V, C, r0, r1, vk, bk, jj)
++            tmul!(W, Tall, tk, bk, 1, transT)
++            cmvw1!(C, V, W, r0, r1, vk, bk, jj)
++        end
++    end
++    return nothing
++end
++
++function update_cols!(C, V, Tall, W, r0, r1, vk, bk, jlo, jhi, transT::Bool)
++    j = jlo
++    while j <= jhi
++        update_group!(C, V, Tall, W, r0, r1, vk, bk, j, jhi, transT)
++        j += 4
++    end
++    return nothing
++end
++
++# Zero this block's T storage (including padding) and factor the panel.
++function factor_panel!(R, V, Tall, W, k, b, m)
++    T = eltype(R)
++    bk = cld(b, 4) * 4
++    @inbounds for c in k:k+bk-1, r in 1:NB
++        Tall[r, c] = zero(T)
++    end
++    panel!(R, V, Tall, W, k, b, m)
++    return nothing
++end
++
++# ---------------------------------------------------------------------------
++# Q = H_1 ... H_p, accumulated per 4-column group.  Column c only needs the blocks up to
++# the one containing c (later reflectors are zero in row c), applied last to first, so a
++# group becomes workable as soon as its panel is factored.  Groups are worked on by idle
++# threads during the R factorization and finished afterwards.
++# ---------------------------------------------------------------------------
++
++# Apply block blk of reflectors (columns k:k+b-1 of V) to Q columns c0:c1.
++@inline function q_apply_block!(Q, V, Tall, W, blk, p, m, c0, c1)
++    k = (blk - 1) * NB + 1
++    b = min(NB, p - k + 1)
++    bk = cld(b, 4) * 4
++    update_cols!(Q, V, Tall, W, k, m, k, bk, c0, c1, false)
++    return nothing
++end
++
++@inline function q_init_group!(Q, c0, c1, m)
++    T = eltype(Q)
++    @inbounds for j in c0:c1
++        @simd for i in 1:m
++            Q[i, j] = ifelse(i == j, one(T), zero(T))
++        end
++    end
++    return nothing
++end
++
++# Work on Q group g until done or until `flag` is set (checked between blocks).
++function q_work_group!(st, W, g, p, m, stoppable::Bool)
++    Q, V, Tall, qnext = st.Q, st.V, st.Tall, st.qnext
++    c0 = 4 * (g - 1) + 1
++    c1 = min(c0 + 3, m)
++    @inbounds begin
++        blk = qnext[g]
++        blk == st.qstart[g] && q_init_group!(Q, c0, c1, m)
++        while blk >= 1
++            q_apply_block!(Q, V, Tall, W, blk, p, m, c0, c1)
++            blk -= 1
++            stoppable && st.flag[] != 0 && break
++        end
++        qnext[g] = blk
++    end
++    return blk
++end
++
++function pop_ready!(st)
++    lock(st.lock)
++    n = st.nready[]
++    g = 0
++    if n > 0
++        g = @inbounds st.ready[n]
++        st.nready[] = n - 1
++    end
++    unlock(st.lock)
++    return g
++end
++
++function push_ready!(st, g)
++    lock(st.lock)
++    n = st.nready[] + 1
++    @inbounds st.ready[n] = g
++    st.nready[] = n
++    unlock(st.lock)
++    return nothing
++end
++
++# R step with lookahead.  Block (k, b) is factored.  Thread 1 updates the next panel's
++# columns knext:knext+bnext-1 and factors that panel; meanwhile all threads take 4-column
++# groups of the remaining trailing columns from an atomic counter, and then fill idle time
++# with Q-group work until the next panel is ready.
++# (The @batch bodies only capture the state struct and integers; arrays are unpacked inside
++# plain functions so the kernels always see ordinary Matrix arguments.)
++function r_step_task!(st, t, k, bk, m, n, p, knext, bnext, jrest, ngroups)
++    R, V, Tall, counter, flag = st.R, st.V, st.Tall, st.counter, st.flag
++    W = st.W[t]
++    if t == 1 && bnext > 0
++        update_cols!(R, V, Tall, W, k, m, k, bk, knext, knext + bnext - 1, true)
++        factor_panel!(R, V, Tall, W, knext, bnext, m)
++        flag[] = 1
++    end
++    while true
++        g = Threads.atomic_add!(counter, 1)
++        g >= ngroups && break
++        update_group!(R, V, Tall, W, k, m, k, bk, jrest + 4g, n, true)
++    end
++    while flag[] == 0
++        gq = pop_ready!(st)
++        gq == 0 && break
++        q_work_group!(st, W, gq, p, m, true) >= 1 && push_ready!(st, gq)
++    end
++    return nothing
++end
++
++function r_step!(st, k, b, m, n, p, bnext)
++    bk = cld(b, 4) * 4
++    knext = k + b
++    jrest = knext + bnext
++    ngroups = n >= jrest ? cld(n - jrest + 1, 4) : 0
++    st.counter[] = 0
++    st.flag[] = bnext > 0 ? 0 : 1
++    @batch per=thread for t in 1:length(st.W)
++        r_step_task!(st, t, k, bk, m, n, p, knext, bnext, jrest, ngroups)
++    end
++    return nothing
++end
++
++# Make the Q groups whose first block is `blk` available.
++function release_q_groups!(st, blk)
++    qs = st.qstart
++    @inbounds for g in eachindex(qs)
++        qs[g] == blk && push_ready!(st, g)
++    end
++    return nothing
++end
++
++# Finish all Q groups, the ones with the most remaining blocks first.
++function q_finish!(st, m, p)
++    nblk = cld(p, NB)
++    qnext, order, counter = st.qnext, st.order, st.counter
++    nord = 0
++    @inbounds for blk in nblk:-1:1, g in eachindex(qnext)
++        if qnext[g] == blk
++            nord += 1
++            order[nord] = g
++        end
++    end
++    counter[] = 0
++    @batch per=thread for t in 1:length(st.W)
++        q_finish_task!(st, t, nord, p, m)
++    end
++    return nothing
++end
++
++function q_finish_task!(st, t, nord, p, m)
++    W = st.W[t]
++    while true
++        i = Threads.atomic_add!(st.counter, 1)
++        i >= nord && break
++        q_work_group!(st, W, @inbounds(st.order[i+1]), p, m, false)
++    end
++    return nothing
++end
++
++# ---------------------------------------------------------------------------
++# Panel factorization (unblocked), builds V and T for columns k:k+b-1.
++# ---------------------------------------------------------------------------
++
++@inline function colnorm(R, r0, r1, j)
++    T = eltype(R)
++    s = zero(T)
++    @inbounds @simd for i in r0:r1
++        s = muladd(R[i, j], R[i, j], s)
++    end
++    if isfinite(s) && (s > floatmin(T) || iszero(s) && all(iszero, @view R[r0:r1, j]))
++        return sqrt(s)
++    end
++    return norm(@view R[r0:r1, j])   # scaled fallback for extreme ranges
++end
++
++# Left-looking panel in 4-column sub-panels.  For sub-panel [j0, j1]:
++#   1. apply the panel's earlier reflectors (block form, leading T) with the 4x4 kernels;
++#   2. factor the (<= 4) columns with the unblocked algorithm;
++#   3. build their T columns from W = V[:, k:j0+3]' V[:, j0:j0+3] (one kernel pass).
++function panel!(R, V, Tall, W, k, b, m)
++    T = eltype(R)
++    tk = k - 1
++    kend = k + b - 1
++    j0 = k
++    @inbounds while j0 <= kend
++        j1 = min(j0 + 3, kend)
++        nprev = j0 - k                       # multiple of 4
++        nprev > 0 && update_cols!(R, V, Tall, W, k, m, k, nprev, j0, j1, true)
++        for j in j0:j1
++            jj = j - k + 1
++            for i in k:j-1
++                V[i, j] = zero(T)
++            end
++            s = colnorm(R, j, m, j)
++            if iszero(s)
++                for i in j:m
++                    V[i, j] = zero(T)
++                end
++                Tall[jj, tk+jj] = zero(T)
++            else
++                x1 = R[j, j]
++                sg = copysign(one(T), x1)
++                # ||x/s + sg e1||^2 = 2 + 2|x1|/s
++                nv = sqrt(T(2) + T(2) * (abs(x1) / s))
++                sc = one(T) / (s * nv)
++                V[j, j] = (x1 / s + sg) / nv
++                @simd for i in j+1:m
++                    V[i, j] = R[i, j] * sc
++                end
++                # apply H_j to the remaining sub-panel columns
++                for c in j+1:j1
++                    d = zero(T)
++                    @simd for i in j:m
++                        d = muladd(V[i, j], R[i, c], d)
++                    end
++                    d *= T(2)
++                    @simd ivdep for i in j:m
++                        R[i, c] = muladd(-d, V[i, j], R[i, c])
++                    end
++                end
++                R[j, j] = -copysign(s, x1)
++                for i in j+1:m
++                    R[i, j] = zero(T)
++                end
++                Tall[jj, tk+jj] = T(2)
++            end
++        end
++        # T columns: T[1:jj-1, jj] = -tau T[1:jj-1, 1:jj-1] (V[:, k:j-1]' v_j)
++        vtc4!(W, V, V, j0, m, k, nprev + 4, j0)
++        for j in j0:j1
++            jj = j - k + 1
++            c = j - j0 + 1
++            tau = Tall[jj, tk+jj]
++            if iszero(tau)
++                for q in 1:jj-1
++                    Tall[q, tk+jj] = zero(T)
++                end
++            else
++                for q in 1:jj-1
++                    s2 = zero(T)
++                    for r in q:jj-1
++                        s2 = muladd(Tall[q, tk+r], W[r, c], s2)
++                    end
++                    Tall[q, tk+jj] = -tau * s2
++                end
++            end
++        end
++        j0 += 4
++    end
++    return nothing
++end
++
++function copy_task!(st, t, nt)
++    A, R = st.A, st.R
++    m, n = size(A)
++    @inbounds for j in t:nt:n
++        @simd for i in 1:m
++            R[i, j] = A[i, j]
++        end
++    end
++    return nothing
++end
++
++function householder_qr!(st::CandidateState{T}) where {T}
++    A, Q, R, V, Tall, Wb = st.A, st.Q, st.R, st.V, st.Tall, st.W
++    m, n = size(A)
++    p = min(m, n)
++    pp = size(V, 2)
++    nblk = cld(p, NB)
++    # Q group bookkeeping
++    @inbounds for g in eachindex(st.qnext)
++        c1 = min(4g, m)
++        st.qstart[g] = st.qnext[g] = min(nblk, cld(c1, NB))
++    end
++    st.nready[] = 0
++    # R ← A (parallel over columns)
++    nt = length(Wb)
++    @batch per=thread for t in 1:nt
++        copy_task!(st, t, nt)
++    end
++    # padding columns of V / T
++    @inbounds for j in p+1:pp
++        for i in 1:m
++            V[i, j] = zero(T)
++        end
++        for i in 1:NB
++            Tall[i, j] = zero(T)
++        end
++    end
++    if p == 0
++        q_init_group!(Q, 1, m, m)
++        return nothing
++    end
++
++    # Factor R (lookahead pipeline), Q groups filled in by idle threads
++    factor_panel!(R, V, Tall, Wb[1], 1, min(NB, p), m)
++    k = 1
++    blk = 1
++    while k <= p
++        release_q_groups!(st, blk)
++        b = min(NB, p - k + 1)
++        bnext = clamp(p - (k + b) + 1, 0, NB)
++        r_step!(st, k, b, m, n, p, bnext)
++        k += b
++        blk += 1
++    end
++
++    # Remaining Q work
++    q_finish!(st, m, p)
++    return nothing
+ end
+ 
+ function run_candidate!(state::CandidateState)
+-    state.Q, state.R = householder_qr(state.A)
++    householder_qr!(state)
+     return state
+ end
+ 

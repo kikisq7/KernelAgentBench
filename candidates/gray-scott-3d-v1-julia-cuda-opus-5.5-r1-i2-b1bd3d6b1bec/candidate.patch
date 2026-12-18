@@ -1,0 +1,362 @@
+diff --git a/kernels/gray_scott_3d/cuda/candidate.jl b/kernels/gray_scott_3d/cuda/candidate.jl
+index 71579e9..689bc25 100644
+--- a/kernels/gray_scott_3d/cuda/candidate.jl
++++ b/kernels/gray_scott_3d/cuda/candidate.jl
+@@ -1,70 +1,319 @@
+ module GrayScottCandidate
+ 
+-# Two CUDA launches per step. A block barrier does not order the neighbouring
+-# block, so U and V are not updated in the same launch that reads them.
+-# Work group is 8×8×8 (512 threads). Indices are 1-based.
++# Two time steps per CUDA launch (temporal blocking), ping-pong buffers.
++#
++# Semantics are exactly the baseline's: every step reads only the fields at
++# the start of that step and writes a *different* buffer. A launch reads
++# (U, V) at step n and writes (Un, Vn) at step n+2; the intermediate step n+1
++# lives only in shared memory / registers of the block that needs it. It is
++# computed (redundantly on a one-cell halo) with the same expression as
++# the baseline, so the result is bit-identical to running two steps.
++# An odd step count finishes with one single-step launch.
++#
++# Ghost cells: both buffer pairs start as copies of the initial fields and no
++# kernel ever writes a face cell. The intermediate step uses the input value
++# on faces (faces are frozen), so face values never change.
++#
++# Arithmetic, per step (same order as the baseline):
++#   lap = (dxx + dyy) + dzz,  d** = (A[-] - 2A + A[+]) * (1/dx)
++#   uvv = U*(V*V)
++#   dU  = D_u*lapU - uvv + F*(1-U);   U' = U + dU*dt
++#   dV  = D_v*lapV + uvv - (F+k)*V;   V' = V + dV*dt
++# The only change is /dx -> *(1/dx) (exact for dx = 1, ≤1 ulp otherwise).
++#
++# Fused-kernel work mapping (2.5D blocking): a block owns a TX × OY output
++# tile in x-y and marches along z over a chunk of planes. Threads are
++# TX × (OY+2): thread (tx, ty) owns the step-1 cell (gx, gy) of the
++# (TX+2) × (OY+2) step-1 region; the two x-halo columns are computed by a few
++# extra threads. Per plane zs:
++#   phase A: step-1 value at plane zs  -> shared ring slot (3 slots)
++#   barrier
++#   phase B: step-2 value at plane zs-1 from the shared slot of zs-1 (x/y
++#            neighbours) and the thread's own step-1 column in registers.
++# With 3 slots one barrier per plane suffices: the slot written in phase A
++# of plane zs+1 was last read in phase B of plane zs-1, which every thread
++# finished before the barrier of plane zs.
++# Input U/V are read through the read-only path with the own column kept in
++# registers and prefetched one plane ahead. DRAM traffic per two steps is one
++# read and one write of U and V (vs. two of each for single-step launches).
+ 
+ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, z, dx)
+-    @inbounds d_ax = (A[x - 1, y, z] - (2 * A[x, y, z]) + A[x + 1, y, z]) / dx
+-    @inbounds d_ay = (A[x, y - 1, z] - (2 * A[x, y, z]) + A[x, y + 1, z]) / dx
+-    @inbounds d_az = (A[x, y, z - 1] - (2 * A[x, y, z]) + A[x, y, z + 1]) / dx
+-    return (d_ax + d_ay) + d_az
++# ---------------------------------------------------------------------------
++# Shared pointwise update (one step for one cell, given its 7-point stencil).
++# ---------------------------------------------------------------------------
++@inline function react(uc, uxm, uxp, uym, uyp, uzm, uzp,
++                       vc, vxm, vxp, vym, vyp, vzm, vzp,
++                       D_u, D_v, F, Fk, dt, inv_dx)
++    d_ax = (uxm - (2 * uc) + uxp) * inv_dx
++    d_ay = (uym - (2 * uc) + uyp) * inv_dx
++    d_az = (uzm - (2 * uc) + uzp) * inv_dx
++    lapU = (d_ax + d_ay) + d_az
++    e_ax = (vxm - (2 * vc) + vxp) * inv_dx
++    e_ay = (vym - (2 * vc) + vyp) * inv_dx
++    e_az = (vzm - (2 * vc) + vzp) * inv_dx
++    lapV = (e_ax + e_ay) + e_az
++    uvv = uc * (vc * vc)
++    dU = D_u * lapU - uvv + F * (1 - uc)
++    dV = D_v * lapV + uvv - Fk * vc
++    return uc + dU * dt, vc + dV * dt
+ end
+ 
+-function calculate!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny, nz)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-    z = (blockIdx().z - 1) * blockDim().z + threadIdx().z
+-    if (1 < x < nx) && (1 < y < ny) && (1 < z < nz)
+-        ΔU = laplacian(U, x, y, z, dx)
+-        ΔV = laplacian(V, x, y, z, dx)
+-        UVV = @inbounds U[x, y, z] * (V[x, y, z] * V[x, y, z])
+-        @inbounds DU[x, y, z] = D_u * ΔU - UVV + F * (1 - U[x, y, z])
+-        @inbounds DV[x, y, z] = D_v * ΔV + UVV - (F + k) * V[x, y, z]
++@inline ld(A, i, ok, ::Type{T}) where {T} = ok ? (@inbounds A[i]) : zero(T)
++
++# ---------------------------------------------------------------------------
++# Single-step kernel (used for an odd remaining step).
++# ---------------------------------------------------------------------------
++const TX = 32
++const TY1 = 8
++
++@inline function column!(Un, Vn, U, V, D_u, D_v, F, Fk, dt, inv_dx, x, y, z0, z1, nx, ny)
++    sy = nx
++    sz = nx * ny
++    i = x + sy * (y - 1) + sz * (z0 - 1)
++    @inbounds begin
++        um = U[i - sz]
++        uc = U[i]
++        vm = V[i - sz]
++        vc = V[i]
++        z = z0
++        while z <= z1
++            up = U[i + sz]
++            vp = V[i + sz]
++            nu, nv = react(uc, U[i - 1], U[i + 1], U[i - sy], U[i + sy], um, up,
++                           vc, V[i - 1], V[i + 1], V[i - sy], V[i + sy], vm, vp,
++                           D_u, D_v, F, Fk, dt, inv_dx)
++            Un[i] = nu
++            Vn[i] = nv
++            um = uc
++            uc = up
++            vm = vc
++            vc = vp
++            i += sz
++            z += 1
++        end
+     end
+-    return
++    return nothing
+ end
+ 
+-function update!(U, V, DU, DV, dt, nx, ny, nz)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-    z = (blockIdx().z - 1) * blockDim().z + threadIdx().z
+-    if (1 < x < nx) && (1 < y < ny) && (1 < z < nz)
+-        @inbounds U[x, y, z] += DU[x, y, z] * dt
+-        @inbounds V[x, y, z] += DV[x, y, z] * dt
++function step_kernel!(Un, Vn, U, V, D_u, D_v, F, Fk, dt, inv_dx, nx, ny, nz, zchunk)
++    x = (Int(blockIdx().x) - 1) * TX + Int(threadIdx().x)
++    y = (Int(blockIdx().y) - 1) * TY1 + Int(threadIdx().y)
++    z0 = 2 + (Int(blockIdx().z) - 1) * zchunk
++    z1 = min(z0 + zchunk - 1, nz - 1)
++    if (1 < x < nx) && (1 < y < ny) && (z0 <= z1)
++        column!(Un, Vn, CUDA.Const(U), CUDA.Const(V), D_u, D_v, F, Fk, dt, inv_dx, x, y, z0, z1, nx, ny)
+     end
+-    return
++    return nothing
+ end
+ 
+-struct CandidateState{A}
++# ---------------------------------------------------------------------------
++# Fused two-step kernel.
++# ---------------------------------------------------------------------------
++const OY = 8           # output rows per tile
++const SX = TX + 2      # step-1 region width  (shared plane width)
++const SY = OY + 2      # step-1 region height (= thread rows)
++const NTHREADS2 = TX * SY
++
++struct GPUBarrier end
++@inline barrier!(::GPUBarrier) = sync_threads()
++
++# Body of the fused kernel for one thread. `sh` is the block's shared buffer
++# sh[1:SX, 1:SY, slot, field]; `bar` is the block barrier. Every thread of a
++# block runs the same number of loop iterations and barriers.
++@inline function fused_body!(Un, Vn, U, V, sh, D_u, D_v, F, Fk, dt, inv_dx,
++                             nx, ny, nz, zchunk, bx, by, bz, tx, ty, bar)
++    T = typeof(D_u)
++    sy = nx
++    sz = nx * ny
++    z0 = 2 + (bz - 1) * zchunk
++    z1 = min(z0 + zchunk - 1, nz - 1)
++
++    # Main cell of this thread (step-1 region column tx+1, row ty).
++    gx = (bx - 1) * TX + tx
++    gy = (by - 1) * OY + ty - 1
++    indom = (1 <= gx <= nx) & (1 <= gy <= ny)
++    inxy = (1 < gx < nx) & (1 < gy < ny)
++    outcell = inxy & (2 <= ty <= OY + 1)
++    i = indom ? gx + sy * (gy - 1) + sz * (z0 - 2) : 1   # index at plane z0-1
++
++    # Extra x-halo cell (left column 1 / right column SX of the region).
++    l = (tx - 1) + TX * (ty - 1)
++    hact = l < 2 * SY
++    hleft = l < SY
++    hrow = hleft ? l + 1 : l - SY + 1
++    hcol = hleft ? 1 : SX
++    hgx = hleft ? (bx - 1) * TX : (bx - 1) * TX + TX + 1
++    hgy = (by - 1) * OY + hrow - 1
++    hdom = hact & (1 <= hgx <= nx) & (1 <= hgy <= ny)
++    hinxy = hdom & (1 < hgx < nx) & (1 < hgy < ny)
++    hi = hdom ? hgx + sy * (hgy - 1) + sz * (z0 - 2) : 1
++
++    zs = z0 - 1
++    um = ld(U, i - sz, indom & (zs > 1), T)
++    uc = ld(U, i, indom, T)
++    up = ld(U, i + sz, indom, T)
++    vm = ld(V, i - sz, indom & (zs > 1), T)
++    vc = ld(V, i, indom, T)
++    vp = ld(V, i + sz, indom, T)
++    sum_ = zero(T)   # step-1 U at zs-2
++    suc = zero(T)    # step-1 U at zs-1
++    svm = zero(T)
++    svc = zero(T)
++    slot = 1
++    pslot = 3
++    zlast = z1 + 1
++    while zs <= zlast
++        # Prefetch the own column one plane ahead (plane zs+2).
++        nxt_ok = indom & (zs + 2 <= nz)
++        un = ld(U, i + 2 * sz, nxt_ok, T)
++        vn = ld(V, i + 2 * sz, nxt_ok, T)
++        zint = (1 < zs) & (zs < nz)
++
++        # ---- phase A: step-1 value at plane zs -------------------------------
++        if inxy & zint
++            su, sv = @inbounds react(uc, U[i - 1], U[i + 1], U[i - sy], U[i + sy], um, up,
++                                     vc, V[i - 1], V[i + 1], V[i - sy], V[i + sy], vm, vp,
++                                     D_u, D_v, F, Fk, dt, inv_dx)
++        else
++            su, sv = uc, vc
++        end
++        @inbounds sh[tx + 1, ty, slot, 1] = su
++        @inbounds sh[tx + 1, ty, slot, 2] = sv
++        if hact
++            if hinxy & zint
++                hu, hv = @inbounds react(U[hi], U[hi - 1], U[hi + 1], U[hi - sy], U[hi + sy], U[hi - sz], U[hi + sz],
++                                         V[hi], V[hi - 1], V[hi + 1], V[hi - sy], V[hi + sy], V[hi - sz], V[hi + sz],
++                                         D_u, D_v, F, Fk, dt, inv_dx)
++            else
++                hu = ld(U, hi, hdom, T)
++                hv = ld(V, hi, hdom, T)
++            end
++            @inbounds sh[hcol, hrow, slot, 1] = hu
++            @inbounds sh[hcol, hrow, slot, 2] = hv
++        end
++
++        barrier!(bar)
++
++        # ---- phase B: step-2 value at plane zs-1 -----------------------------
++        if outcell & (zs > z0)
++            c = tx + 1
++            ou, ov = @inbounds react(suc, sh[c - 1, ty, pslot, 1], sh[c + 1, ty, pslot, 1],
++                                     sh[c, ty - 1, pslot, 1], sh[c, ty + 1, pslot, 1], sum_, su,
++                                     svc, sh[c - 1, ty, pslot, 2], sh[c + 1, ty, pslot, 2],
++                                     sh[c, ty - 1, pslot, 2], sh[c, ty + 1, pslot, 2], svm, sv,
++                                     D_u, D_v, F, Fk, dt, inv_dx)
++            @inbounds Un[i - sz] = ou
++            @inbounds Vn[i - sz] = ov
++        end
++
++        sum_ = suc
++        suc = su
++        svm = svc
++        svc = sv
++        um = uc
++        uc = up
++        up = un
++        vm = vc
++        vc = vp
++        vp = vn
++        i += sz
++        hi += sz
++        pslot = slot
++        slot = slot == 3 ? 1 : slot + 1
++        zs += 1
++    end
++    return nothing
++end
++
++function fused_kernel!(Un, Vn, U, V, D_u::T, D_v::T, F::T, Fk::T, dt::T, inv_dx::T,
++                       nx, ny, nz, zchunk) where {T}
++    sh = CuStaticSharedArray(T, (SX, SY, 3, 2))
++    fused_body!(Un, Vn, CUDA.Const(U), CUDA.Const(V), sh, D_u, D_v, F, Fk, dt, inv_dx,
++                nx, ny, nz, zchunk,
++                Int(blockIdx().x), Int(blockIdx().y), Int(blockIdx().z),
++                Int(threadIdx().x), Int(threadIdx().y), GPUBarrier())
++    return nothing
++end
++
++# ---------------------------------------------------------------------------
++# Host side.
++# ---------------------------------------------------------------------------
++mutable struct CandidateState{A}
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    Un::A
++    Vn::A
+ end
+ 
+ function prepare_candidate(U::AbstractArray{<:AbstractFloat,3}, V::AbstractArray{<:AbstractFloat,3})
+     U_gpu = CuArray(U)
+     V_gpu = CuArray(V)
+-    return CandidateState(U_gpu, V_gpu, similar(U_gpu), similar(V_gpu))
++    # Second pair starts as an exact copy so its ghost faces are the initial values.
++    return CandidateState(U_gpu, V_gpu, copy(U_gpu), copy(V_gpu))
++end
++
++# Number of z-chunks for a launch of `ntiles` x-y tiles over `nzi` interior
++# planes with `slots` resident blocks. Models a block's cost as its planes
++# plus a fixed pipeline overhead, and the launch as whole waves of blocks.
++function choose_zchunk(nzi, ntiles, slots, overhead)
++    best_cost = typemax(Int)
++    best = nzi
++    for nchunks in 1:nzi
++        zchunk = cld(nzi, nchunks)
++        cld(nzi, zchunk) == nchunks || continue
++        cost = cld(ntiles * nchunks, slots) * (zchunk + overhead)
++        if cost < best_cost
++            best_cost = cost
++            best = zchunk
++        end
++    end
++    return best, cld(nzi, best)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny, nz = size(state.U)
+-    threads = (8, 8, 8)
+-    blocks = (cld(nx, 8), cld(ny, 8), cld(nz, 8))
++    (nx < 3 || ny < 3 || nz < 3 || steps <= 0) && return state
+     T = eltype(state.U)
+-    for _ in 1:steps
+-        @cuda threads=threads blocks=blocks calculate!(
+-            state.DU, state.DV, state.U, state.V, T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dx), nx, ny, nz,
++    D_u, D_v, F, k, dt = T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dt)
++    Fk = F + k
++    inv_dx = one(T) / T(p.dx)
++    nsm = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
++    npairs, odd = divrem(steps, 2)
++
++    if npairs > 0
++        kernel2 = @cuda launch=false maxthreads=NTHREADS2 blocks_per_sm=3 fused_kernel!(
++            state.Un, state.Vn, state.U, state.V, D_u, D_v, F, Fk, dt, inv_dx, nx, ny, nz, 1,
++        )
++        per_sm = max(1, CUDA.active_blocks(kernel2.fun, NTHREADS2))
++        ntiles = cld(nx, TX) * cld(ny, OY)
++        zchunk, nchunks = choose_zchunk(nz - 2, ntiles, nsm * per_sm, 4)
++        blocks = (cld(nx, TX), cld(ny, OY), nchunks)
++        for _ in 1:npairs
++            kernel2(
++                state.Un, state.Vn, state.U, state.V, D_u, D_v, F, Fk, dt, inv_dx, nx, ny, nz, zchunk;
++                threads=(TX, SY), blocks=blocks,
++            )
++            state.U, state.Un = state.Un, state.U
++            state.V, state.Vn = state.Vn, state.V
++        end
++    end
++
++    if odd == 1
++        kernel1 = @cuda launch=false step_kernel!(
++            state.Un, state.Vn, state.U, state.V, D_u, D_v, F, Fk, dt, inv_dx, nx, ny, nz, 1,
+         )
+-        @cuda threads=threads blocks=blocks update!(
+-            state.U, state.V, state.DU, state.DV, T(p.dt), nx, ny, nz,
++        per_sm = max(1, CUDA.active_blocks(kernel1.fun, TX * TY1))
++        ntiles = cld(nx, TX) * cld(ny, TY1)
++        zchunk, nchunks = choose_zchunk(nz - 2, ntiles, nsm * per_sm, 1)
++        kernel1(
++            state.Un, state.Vn, state.U, state.V, D_u, D_v, F, Fk, dt, inv_dx, nx, ny, nz, zchunk;
++            threads=(TX, TY1), blocks=(cld(nx, TX), cld(ny, TY1), nchunks),
+         )
++        state.U, state.Un = state.Un, state.U
++        state.V, state.Vn = state.Vn, state.V
+     end
+     return state
+ end

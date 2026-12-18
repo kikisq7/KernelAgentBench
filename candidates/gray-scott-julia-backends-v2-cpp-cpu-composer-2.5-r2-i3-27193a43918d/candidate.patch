@@ -1,0 +1,96 @@
+diff --git a/cpp/gray_scott/cpu/candidate.hpp b/cpp/gray_scott/cpu/candidate.hpp
+index 3cc6742..e80c1d3 100644
+--- a/cpp/gray_scott/cpu/candidate.hpp
++++ b/cpp/gray_scott/cpu/candidate.hpp
+@@ -2,38 +2,75 @@
+ 
+ #include "types.hpp"
+ 
+-// Editable C++ CPU candidate. Starts identical to baseline.hpp.
+-// Keep the Gray-Scott update, five-point stencil, fixed boundaries, and one
+-// step of Jacobi semantics. Timing is host CPU only.
++#include <cstring>
+ 
+ namespace gray_scott_cpu_candidate {
+ 
++template <typename T>
++inline void copy_fixed_boundaries_uv(
++    const T* u_src,
++    const T* v_src,
++    T* u_dst,
++    T* v_dst,
++    int height,
++    int width
++) {
++    const std::size_t w = static_cast<std::size_t>(width);
++    const std::size_t row_bytes = w * sizeof(T);
++    const std::size_t last_row = (static_cast<std::size_t>(height) - 1) * w;
++    std::memcpy(u_dst, u_src, row_bytes);
++    std::memcpy(u_dst + last_row, u_src + last_row, row_bytes);
++    std::memcpy(v_dst, v_src, row_bytes);
++    std::memcpy(v_dst + last_row, v_src + last_row, row_bytes);
++    for (int y = 1; y < height - 1; ++y) {
++        const std::size_t row = static_cast<std::size_t>(y) * w;
++        const std::size_t last_col = row + w - 1;
++        u_dst[row] = u_src[row];
++        u_dst[last_col] = u_src[last_col];
++        v_dst[row] = v_src[row];
++        v_dst[last_col] = v_src[last_col];
++    }
++}
++
+ template <typename T>
+ inline void run(CpuGrayScottState<T>& state, CpuGrayScottParams<T> params, int steps) {
+     const int height = state.height;
+     const int width = state.width;
++    const std::size_t stride = static_cast<std::size_t>(width);
++
++    const T dt = params.dt;
++    const T diffusion_u = params.diffusion_u;
++    const T diffusion_v = params.diffusion_v;
++    const T feed = params.feed;
++    const T feed_kill = params.feed + params.kill;
++
+     for (int step = 0; step < steps; ++step) {
+-        state.u_next = state.u;
+-        state.v_next = state.v;
++        copy_fixed_boundaries_uv(
++            state.u.data(),
++            state.v.data(),
++            state.u_next.data(),
++            state.v_next.data(),
++            height,
++            width
++        );
++
+         cpu_parallel_rows(1, height - 1, [&](int y_begin, int y_end) {
+             for (int y = y_begin; y < y_end; ++y) {
+-                for (int x = 1; x < width - 1; ++x) {
+-                    const std::size_t index = static_cast<std::size_t>(y * width + x);
++                const std::size_t row = static_cast<std::size_t>(y) * stride;
++                const std::size_t x_end = row + stride - 1;
++                for (std::size_t index = row + 1; index < x_end; ++index) {
+                     const T u_center = state.u[index];
+                     const T v_center = state.v[index];
+-                    const T lap_u = state.u[index - static_cast<std::size_t>(width)] +
+-                        state.u[index + static_cast<std::size_t>(width)] +
++                    const T lap_u = state.u[index - stride] + state.u[index + stride] +
+                         state.u[index - 1] + state.u[index + 1] - T(4) * u_center;
+-                    const T lap_v = state.v[index - static_cast<std::size_t>(width)] +
+-                        state.v[index + static_cast<std::size_t>(width)] +
++                    const T lap_v = state.v[index - stride] + state.v[index + stride] +
+                         state.v[index - 1] + state.v[index + 1] - T(4) * v_center;
+                     const T reaction = u_center * v_center * v_center;
+-                    state.u_next[index] = u_center + params.dt * (
+-                        params.diffusion_u * lap_u - reaction + params.feed * (T(1) - u_center)
++                    state.u_next[index] = u_center + dt * (
++                        diffusion_u * lap_u - reaction + feed * (T(1) - u_center)
+                     );
+-                    state.v_next[index] = v_center + params.dt * (
+-                        params.diffusion_v * lap_v + reaction -
+-                        (params.feed + params.kill) * v_center
++                    state.v_next[index] = v_center + dt * (
++                        diffusion_v * lap_v + reaction - feed_kill * v_center
+                     );
+                 }
+             }

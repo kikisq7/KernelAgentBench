@@ -22,6 +22,16 @@ models:
     model_id: claude-opus-5-5
     effort: high
     newest: true
+  # The same Opus inside NVlabs Kernel Design Agents (KDA): its basic-flow prompt
+  # with the Task Contract filled from this file, plus the KernelWiki and
+  # ncu-report skills. Same loop and scoring as opus-5.5. Needs scripts/fetch_kda.sh.
+  - alias: kda-opus-5.5
+    match: "^claude-opus-5-5$"
+    provider: anthropic
+    model_id: claude-opus-5-5
+    effort: high
+    scaffold: kda
+    newest: true
   - alias: gpt-6-astra
     match: "^gpt-6-astra$"
     provider: openai

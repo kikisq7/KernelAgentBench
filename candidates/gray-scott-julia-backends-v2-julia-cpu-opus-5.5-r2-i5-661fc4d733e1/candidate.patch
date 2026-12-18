@@ -1,0 +1,257 @@
+diff --git a/kernels/gray_scott/cpu/candidate.jl b/kernels/gray_scott/cpu/candidate.jl
+index 8848be3..3abf2c3 100644
+--- a/kernels/gray_scott/cpu/candidate.jl
++++ b/kernels/gray_scott/cpu/candidate.jl
+@@ -4,56 +4,220 @@ using Polyester
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# This file is the only source file coding agents may edit for the CPU backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
+-mutable struct CandidateState{A}
++# Optimized CPU candidate.  Same update rule, 5-point stencil, fixed (Dirichlet)
++# boundaries and ping-pong timestep semantics as the trusted baseline: every
++# interior point of step t+1 is computed from the step-t fields only.
++#
++# Optimizations:
++# * Cache-line aligned, padded layout.  Each field is stored in a matrix whose
++#   column length is padded to a whole number of cache lines and whose data is
++#   shifted down by `off = L - 1` rows (L = elements per 64-byte line), so the
++#   first interior row of every column starts on a cache-line boundary.
++#   `candidate_fields` returns views of the real `height × width` region.
++# * No per-step full-array `copyto!`: boundary rows/columns are never written
++#   by the update and all buffers start as copies of the same initial fields,
++#   so boundaries stay equal in every buffer.
++# * Temporal blocking (wavefront over columns).  Timesteps are processed in
++#   groups of up to `TIME_BLOCK`.  Each worker sweeps its block of columns
++#   left to right once per group: at sweep position x it computes step t+1 of
++#   column x, step t+2 of column x-1, ..., and the final step of column
++#   x-(K-1).  Intermediate steps live in small per-worker 3-column ring
++#   buffers (L1 resident), so the big arrays are read and written once per
++#   group instead of once per step.  Each column block recomputes the halo
++#   columns of the intermediate steps it needs (identical values), so blocks
++#   are fully independent and need no synchronization inside a group.
++#   Leftover steps (steps mod TIME_BLOCK) use a shallower group.
++# * Bounds checks removed, contiguous (column-major) inner loop SIMD
++#   vectorized (`@simd ivdep`) over raw column pointers, parameters hoisted.
++# * Multiply-add pairs contracted with `muladd` (FMA), keeping the original
++#   grouping of every term:
++#       lap    = (n + s + w + e) - 4c
++#       u_new  = u + dt * ((du*lap_u - uvv) + feed*(1 - u))
++#       v_new  = v + dt * ((dv*lap_v + uvv) - (feed + kill)*v)
++#   The u update carries the exactly negated partial sums (negation is exact
++#   and rounding is sign-symmetric), so no separate negate instruction is
++#   needed: bit-identical to the plain FMA form, ~1 ulp from the baseline.
++# * Threading: one flat Polyester `@batch` per step group over the worker
++#   threads; workers pull column blocks from a shared atomic counter (dynamic
++#   self-scheduling).  Fully parallel for every grid size.
++#
++# Bottleneck: SIMD floating-point issue throughput of the core (17 vector FP
++# ops per vector of points); main-memory / L2 traffic is cut by TIME_BLOCK.
++
++# Maximum number of timesteps fused into one sweep.
++const TIME_BLOCK = 3
++# Column blocks handed out per worker thread per sweep (each block recomputes
++# a few halo columns of the intermediate steps).
++const CHUNKS_PER_THREAD = 4
++
++mutable struct CandidateState{T,A<:Matrix{T}}
+     u::A
+     v::A
+     u_next::A
+     v_next::A
++    scratch::Array{T,3}    # per-worker ring buffers: (hp, 6*(TIME_BLOCK-1), nworkers)
++    off::Int               # row offset of the real data inside the padded storage
++    height::Int
++    width::Int
++    counter::Vector{Int}   # shared work counter for dynamic scheduling
+ end
+ 
++function padded_copy(a::AbstractMatrix{T}, off::Int, hp::Int) where {T}
++    h, w = size(a)
++    p = zeros(T, hp, w)
++    @views p[off+1:off+h, :] .= a
++    return p
++end
++
++scratch_columns() = 6 * max(1, TIME_BLOCK - 1)
++
+ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<:AbstractFloat}
+-    return CandidateState(copy(u), copy(v), copy(u), copy(v))
++    size(u) == size(v) || throw(DimensionMismatch("u and v must have the same size"))
++    h, w = size(u)
++    L = max(1, 64 ÷ sizeof(T))       # elements per 64-byte cache line
++    off = L - 1                      # interior row 2 lands on a line boundary
++    hp = cld(off + h, L) * L         # padded column length: whole cache lines
++    U = padded_copy(u, off, hp)
++    V = padded_copy(v, off, hp)
++    scratch = zeros(T, hp, scratch_columns(), Threads.nthreads())
++    # Pad the counter to its own cache line(s) to avoid false sharing.
++    return CandidateState{T,Matrix{T}}(U, V, copy(U), copy(V), scratch, off, h, w, zeros(Int, 16))
+ end
+ 
+-function step!(
+-    u_next::AbstractMatrix{T},
+-    v_next::AbstractMatrix{T},
+-    u::AbstractMatrix{T},
+-    v::AbstractMatrix{T},
+-    p,
++# Update rows ylo:yhi of one column.  `puw/puc/pue` (`pvw/pvc/pve`) point to the
++# west/center/east columns of the old u (v) field; results go to `pun`/`pvn`.
++@noinline function update_column!(
++    pun::Ptr{T}, pvn::Ptr{T},
++    puw::Ptr{T}, puc::Ptr{T}, pue::Ptr{T},
++    pvw::Ptr{T}, pvc::Ptr{T}, pve::Ptr{T},
++    ylo::Int, yhi::Int, ndu::T, dv::T, nfeed::T, nfk::T, ndt::T, dt::T,
+ ) where {T<:AbstractFloat}
+-    copyto!(u_next, u)
+-    copyto!(v_next, v)
+-    height, width = size(u)
+-    @batch for x in 2:width-1
+-        for y in 2:height-1
+-            u_center = u[y, x]
+-            v_center = v[y, x]
+-            lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                    T(4) * u_center
+-            lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                    T(4) * v_center
+-            reaction = u_center * v_center * v_center
+-            u_next[y, x] = u_center +
+-                           p.dt * (p.diffusion_u * lap_u - reaction + p.feed * (one(T) - u_center))
+-            v_next[y, x] = v_center +
+-                           p.dt * (p.diffusion_v * lap_v + reaction - (p.feed + p.kill) * v_center)
++    minus_four = -T(4)
++    o = one(T)
++    @inbounds @simd ivdep for y in ylo:yhi
++        uc = unsafe_load(puc, y)
++        vc = unsafe_load(pvc, y)
++        lap_u = muladd(minus_four, uc,
++            unsafe_load(puc, y - 1) + unsafe_load(puc, y + 1) + unsafe_load(puw, y) + unsafe_load(pue, y))
++        lap_v = muladd(minus_four, vc,
++            unsafe_load(pvc, y - 1) + unsafe_load(pvc, y + 1) + unsafe_load(pvw, y) + unsafe_load(pve, y))
++        reaction = uc * vc * vc
++        # nt = -(du*lap_u - uvv);  ns = -((du*lap_u - uvv) + feed*(1 - u))   (exact negations)
++        nt = muladd(ndu, lap_u, reaction)
++        ns = muladd(nfeed, o - uc, nt)
++        unsafe_store!(pun, muladd(ndt, ns, uc), y)
++        unsafe_store!(pvn, muladd(dt, muladd(nfk, vc, muladd(dv, lap_v, reaction)), vc), y)
++    end
++    return nothing
++end
++
++@inline colptr(p::Ptr{T}, ld::Int, x::Int) where {T} = p + (x - 1) * ld * sizeof(T)
++
++# Column x of the u (v) field after `level` fused steps of this sweep.  Level 0
++# is the input field; boundary columns never change, so they are always read
++# from the input; intermediate interior columns live in the worker's ring.
++@inline function level_u(pu::Ptr{T}, pr::Ptr{T}, ld::Int, width::Int, level::Int, x::Int) where {T}
++    (level == 0 || x == 1 || x == width) && return colptr(pu, ld, x)
++    return colptr(pr, ld, 1 + 6 * (level - 1) + x % 3)
++end
++@inline function level_v(pv::Ptr{T}, pr::Ptr{T}, ld::Int, width::Int, level::Int, x::Int) where {T}
++    (level == 0 || x == 1 || x == width) && return colptr(pv, ld, x)
++    return colptr(pr, ld, 4 + 6 * (level - 1) + x % 3)
++end
++
++# `nsteps` (1 ≤ nsteps ≤ TIME_BLOCK) timesteps: (pu, pv) -> (pun, pvn).
++function fused_steps!(
++    pun::Ptr{T}, pvn::Ptr{T}, pu::Ptr{T}, pv::Ptr{T}, ld::Int, pscratch::Ptr{T},
++    off::Int, height::Int, width::Int, pc::Ptr{Int}, nsteps::Int,
++    ndu::T, dv::T, nfeed::T, nfk::T, ndt::T, dt::T,
++) where {T<:AbstractFloat}
++    ninterior = width - 2
++    ylo = off + 2
++    yhi = off + height - 1
++    ytop = off + 1             # boundary rows of a column
++    ybot = off + height
++    nworkers = Threads.nthreads()
++    nchunks = min(ninterior, CHUNKS_PER_THREAD * nworkers)
++    nscr = scratch_columns()
++    unsafe_store!(pc, 0)
++    @batch for worker in 1:nworkers
++        pr = pscratch + (worker - 1) * nscr * ld * sizeof(T)   # this worker's rings
++        while true
++            c = Core.Intrinsics.atomic_pointermodify(pc, +, 1, :monotonic)[1]
++            c >= nchunks && break
++            xa = 2 + (c * ninterior) ÷ nchunks
++            xb = 1 + ((c + 1) * ninterior) ÷ nchunks
++            # Wavefront: at sweep position x, level l (1..nsteps) updates column
++            # x - (l - 1), needed on [xa - (nsteps - l), xb + (nsteps - l)].
++            for x in xa-(nsteps-1):xb+(nsteps-1)
++                for l in 1:nsteps
++                    xl = x - (l - 1)
++                    halo = nsteps - l
++                    (xl < max(2, xa - halo) || xl > min(width - 1, xb + halo)) && continue
++                    if l == nsteps
++                        du_ = colptr(pun, ld, xl)
++                        dv_ = colptr(pvn, ld, xl)
++                    else
++                        du_ = level_u(pu, pr, ld, width, l, xl)
++                        dv_ = level_v(pv, pr, ld, width, l, xl)
++                        # fixed boundary rows of the intermediate column
++                        sux = colptr(pu, ld, xl)
++                        svx = colptr(pv, ld, xl)
++                        unsafe_store!(du_, unsafe_load(sux, ytop), ytop)
++                        unsafe_store!(du_, unsafe_load(sux, ybot), ybot)
++                        unsafe_store!(dv_, unsafe_load(svx, ytop), ytop)
++                        unsafe_store!(dv_, unsafe_load(svx, ybot), ybot)
++                    end
++                    update_column!(
++                        du_, dv_,
++                        level_u(pu, pr, ld, width, l - 1, xl - 1),
++                        level_u(pu, pr, ld, width, l - 1, xl),
++                        level_u(pu, pr, ld, width, l - 1, xl + 1),
++                        level_v(pv, pr, ld, width, l - 1, xl - 1),
++                        level_v(pv, pr, ld, width, l - 1, xl),
++                        level_v(pv, pr, ld, width, l - 1, xl + 1),
++                        ylo, yhi, ndu, dv, nfeed, nfk, ndt, dt)
++                end
++            end
+         end
+     end
+     return nothing
+ end
+ 
+-function run_candidate!(state::CandidateState, p, steps::Int)
+-    for _ in 1:steps
+-        step!(state.u_next, state.v_next, state.u, state.v, p)
+-        state.u, state.u_next = state.u_next, state.u
+-        state.v, state.v_next = state.v_next, state.v
++function run_candidate!(state::CandidateState{T}, p, steps::Int) where {T}
++    ndu = -T(p.diffusion_u)
++    dv = T(p.diffusion_v)
++    nfeed = -T(p.feed)
++    nfk = -T(p.feed + p.kill)
++    dt = T(p.dt)
++    ndt = -dt
++    (state.width <= 2 || state.height <= 2) && return state
++    ld = size(state.u, 1)
++    nworkers = Threads.nthreads()
++    if size(state.scratch, 3) < nworkers
++        state.scratch = zeros(T, ld, scratch_columns(), nworkers)
++    end
++    remaining = steps
++    GC.@preserve state begin
++        pc = pointer(state.counter)
++        pscratch = pointer(state.scratch)
++        while remaining > 0
++            nsteps = min(remaining, TIME_BLOCK)
++            fused_steps!(pointer(state.u_next), pointer(state.v_next),
++                         pointer(state.u), pointer(state.v), ld, pscratch,
++                         state.off, state.height, state.width, pc, nsteps,
++                         ndu, dv, nfeed, nfk, ndt, dt)
++            state.u, state.u_next = state.u_next, state.u
++            state.v, state.v_next = state.v_next, state.v
++            remaining -= nsteps
++        end
+     end
+     return state
+ end
+ 
+-candidate_fields(state::CandidateState) = (state.u, state.v)
++function candidate_fields(state::CandidateState)
++    rows = state.off+1:state.off+state.height
++    return (view(state.u, rows, :), view(state.v, rows, :))
++end
+ 
+ end

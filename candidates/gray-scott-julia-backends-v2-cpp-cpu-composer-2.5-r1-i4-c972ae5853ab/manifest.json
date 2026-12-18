@@ -1,0 +1,59 @@
+{
+  "baseline_commit": "0e81d5e67265583bac1282f330a76afdea6b7f7b",
+  "candidate_id": "gray-scott-julia-backends-v2-cpp-cpu-composer-2.5-r1-i4-c972ae5853ab",
+  "created_at": "2026-11-09T02:09:15.572143Z",
+  "evaluation": {
+    "atol": 2e-05,
+    "correctness_dtypes": [
+      "Float32",
+      "Float64"
+    ],
+    "correctness_shapes": [
+      [
+        31,
+        29
+      ],
+      [
+        64,
+        64
+      ],
+      [
+        127,
+        65
+      ]
+    ],
+    "dtype": "Float32",
+    "float64_atol": 1e-12,
+    "float64_rtol": 1e-10,
+    "max_regression_fraction": 0.03,
+    "min_relative_improvement": 0.05,
+    "performance_shapes": [
+      [
+        256,
+        256
+      ],
+      [
+        512,
+        512
+      ],
+      [
+        1024,
+        1024
+      ]
+    ],
+    "repetitions": 3,
+    "rtol": 0.0002,
+    "steps": 200,
+    "warmups": 1
+  },
+  "iteration": 4,
+  "language": "cpp-cpu",
+  "parent_candidate_id": "gray-scott-julia-backends-v2-cpp-cpu-composer-2.5-r1-i3-12d6a9d261bf",
+  "patch_file": "candidate.patch",
+  "patch_sha256": "c972ae5853ab8b827475966569c998ed9077a9f28dda6953204fc70afec59b1c",
+  "prompt_sha256": "d1e304d28e4fdc9b0b103b5704c226e327ee2936db072540c915aa2696cad9be",
+  "schema_version": "2.1",
+  "study_hash": "d37b6daffb9dc8120ec64f515fc2211fb9d80f9a938086507e9d8c15748a07b4",
+  "task_version": "gray-scott-2d-five-point-v1",
+  "trial_id": "gray-scott-julia-backends-v2-cpp-cpu-composer-2.5-r1"
+}

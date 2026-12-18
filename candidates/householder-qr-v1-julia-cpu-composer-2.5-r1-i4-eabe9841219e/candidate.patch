@@ -1,0 +1,159 @@
+diff --git a/qr/optimized/julia/cpu/candidate.jl b/qr/optimized/julia/cpu/candidate.jl
+index 141f0be..34403cb 100644
+--- a/qr/optimized/julia/cpu/candidate.jl
++++ b/qr/optimized/julia/cpu/candidate.jl
+@@ -6,52 +6,136 @@ module HouseholderQRCandidate
+ # A zero active column is left unchanged.
+ 
+ using LinearAlgebra
++using LinearAlgebra.BLAS
+ 
+ export candidate_factors, prepare_candidate, run_candidate!
+ 
+-function householder_qr(A::AbstractMatrix{T}) where {T<:Real}
+-    R = Matrix{float(T)}(A)
++function __init__()
++    if BLAS.get_num_threads() != 1
++        BLAS.set_num_threads(1)
++    end
++end
++
++function init_identity!(Q::Matrix{T}) where {T}
++    m = size(Q, 1)
++    fill!(Q, zero(T))
++    @inbounds for i in 1:m
++        Q[i, i] = one(T)
++    end
++    return Q
++end
++
++const _BIG_PANEL = 512
++
++@inline function reflector_apply_r!(B::SubArray{T,2}, vb, w::SubArray{T,1}) where {T<:Real}
++    len, ncol = size(B)
++    wv = @view w[1:ncol]
++    mul!(wv, B', vb)
++    if len * ncol ≥ _BIG_PANEL
++        gemm!('N', 'T', T(-2), vb, wv, one(T), B)
++    else
++        B .-= 2 .* (vb * wv')
++    end
++    return nothing
++end
++
++@inline function reflector_apply_q!(U::SubArray{T,2}, vb, tmp::AbstractVector{T}) where {T<:Real}
++    m, ncol = size(U)
++    tv = @view tmp[1:m]
++    mul!(tv, U, vb)
++    if m * ncol ≥ _BIG_PANEL
++        gemm!('N', 'T', T(-2), tv, vb, one(T), U)
++    else
++        U .-= 2 .* (tv * vb')
++    end
++    return nothing
++end
++
++function householder_qr!(Q::Matrix{T}, R::Matrix{T}, A::AbstractMatrix{T}, v::Vector{T}, w::Vector{T}, tmp::Vector{T}) where {T<:Real}
++    copyto!(R, A)
++    init_identity!(Q)
+     m, n = size(R)
+-    Q = Matrix{eltype(R)}(I, m, m)
+-    FT = eltype(R)
++    mn = min(m, n)
++    FT = T
++    nt = Threads.nthreads()
+ 
+-    for k in 1:min(m, n)
+-        # Owning copy. The trailing update below writes this column.
+-        v = FT.(R[k:end, k])
+-        s = norm(v)
++    @inbounds for k in 1:mn
++        len = m - k + 1
++        @simd for i in 1:len
++            v[i] = R[k + i - 1, k]
++        end
++        s = norm(@view v[1:len])
+         iszero(s) && continue
+ 
+-        v ./= s
+-        v[1] += copysign(one(s), v[1])
+-        v ./= norm(v)
++        @simd for i in 1:len
++            v[i] /= s
++        end
++        @inbounds v1 = v[1]
++        v[1] = v1 + copysign(one(FT), v1)
++        σ = norm(@view v[1:len])
++        iszero(σ) && continue
++        @simd for i in 1:len
++            v[i] /= σ
++        end
+ 
++        vb = @view v[1:len]
+         B = @view R[k:end, k:end]
+         U = @view Q[:, k:end]
+-        B .-= 2 .* (v * (v' * B))
+-        U .-= 2 .* ((U * v) * v')
++        ncol_r = n - k + 1
++        ncol_q = m - k + 1
++        panel_r = len * ncol_r
++        panel_q = m * ncol_q
++        panel_ops = panel_r + panel_q
++        wv = @view w[1:ncol_r]
++        tq = @view tmp[1:m]
++
++        if nt > 1 && panel_ops ≥ 2048
++            if panel_q >= panel_r
++                tQ = Threads.@spawn reflector_apply_q!(U, vb, tq)
++                reflector_apply_r!(B, vb, wv)
++                fetch(tQ)
++            else
++                tR = Threads.@spawn reflector_apply_r!(B, vb, wv)
++                reflector_apply_q!(U, vb, tq)
++                fetch(tR)
++            end
++        else
++            reflector_apply_r!(B, vb, wv)
++            reflector_apply_q!(U, vb, tq)
++        end
+     end
+ 
+-    return Q, triu!(R)
++    return triu!(R)
+ end
+ 
+ mutable struct CandidateState{T}
+     A::Matrix{T}
+     Q::Matrix{T}
+     R::Matrix{T}
++    v::Vector{T}
++    w::Vector{T}
++    tmp::Vector{T}
+ end
+ 
+ function prepare_candidate(A::AbstractMatrix{<:Real})
+     M = Matrix{float(eltype(A))}(A)
+     m, n = size(M)
+     T = eltype(M)
+-    return CandidateState(M, Matrix{T}(undef, m, m), Matrix{T}(undef, m, n))
++    return CandidateState(
++        M,
++        Matrix{T}(undef, m, m),
++        Matrix{T}(undef, m, n),
++        Vector{T}(undef, m),
++        Vector{T}(undef, n),
++        Vector{T}(undef, m),
++    )
+ end
+ 
+ function run_candidate!(state::CandidateState)
+-    state.Q, state.R = householder_qr(state.A)
++    householder_qr!(state.Q, state.R, state.A, state.v, state.w, state.tmp)
+     return state
+ end
+ 
+ candidate_factors(state::CandidateState) = state.Q, state.R
+ 
+-end
++end
+\ No newline at end of file

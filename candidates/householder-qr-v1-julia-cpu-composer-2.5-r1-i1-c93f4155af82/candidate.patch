@@ -1,0 +1,110 @@
+diff --git a/qr/optimized/julia/cpu/candidate.jl b/qr/optimized/julia/cpu/candidate.jl
+index 141f0be..cb66c4f 100644
+--- a/qr/optimized/julia/cpu/candidate.jl
++++ b/qr/optimized/julia/cpu/candidate.jl
+@@ -9,49 +9,87 @@ using LinearAlgebra
+ 
+ export candidate_factors, prepare_candidate, run_candidate!
+ 
+-function householder_qr(A::AbstractMatrix{T}) where {T<:Real}
+-    R = Matrix{float(T)}(A)
++function __init__()
++    if BLAS.get_num_threads() != 1
++        BLAS.set_num_threads(1)
++    end
++end
++
++function init_identity!(Q::Matrix{T}) where {T}
++    m = size(Q, 1)
++    fill!(Q, zero(T))
++    @inbounds for i in 1:m
++        Q[i, i] = one(T)
++    end
++    return Q
++end
++
++function householder_qr!(Q::Matrix{T}, R::Matrix{T}, A::AbstractMatrix{T}, v::Vector{T}) where {T<:Real}
++    copyto!(R, A)
++    init_identity!(Q)
+     m, n = size(R)
+-    Q = Matrix{eltype(R)}(I, m, m)
+-    FT = eltype(R)
++    mn = min(m, n)
++    FT = T
+ 
+-    for k in 1:min(m, n)
+-        # Owning copy. The trailing update below writes this column.
+-        v = FT.(R[k:end, k])
+-        s = norm(v)
++    for k in 1:mn
++        len = m - k + 1
++        @inbounds @simd for i in 1:len
++            v[i] = R[k + i - 1, k]
++        end
++        s = norm(@view v[1:len])
+         iszero(s) && continue
+ 
+-        v ./= s
+-        v[1] += copysign(one(s), v[1])
+-        v ./= norm(v)
++        @inbounds @simd for i in 1:len
++            v[i] /= s
++        end
++        @inbounds v1 = v[1]
++        v[1] = v1 + copysign(one(FT), v1)
++        σ = norm(@view v[1:len])
++        iszero(σ) && continue
++        @inbounds @simd for i in 1:len
++            v[i] /= σ
++        end
+ 
++        vb = @view v[1:len]
+         B = @view R[k:end, k:end]
+         U = @view Q[:, k:end]
+-        B .-= 2 .* (v * (v' * B))
+-        U .-= 2 .* ((U * v) * v')
++        ncol_r = n - k + 1
++        ncol_q = m - k + 1
++        panel_ops = len * ncol_r + m * ncol_q
++
++        if Threads.nthreads() > 1 && panel_ops ≥ 2048
++            tB = Threads.@spawn B .-= 2 .* (vb * (vb' * B))
++            tU = Threads.@spawn U .-= 2 .* ((U * vb) * vb')
++            fetch(tB)
++            fetch(tU)
++        else
++            B .-= 2 .* (vb * (vb' * B))
++            U .-= 2 .* ((U * vb) * vb')
++        end
+     end
+ 
+-    return Q, triu!(R)
++    return triu!(R)
+ end
+ 
+ mutable struct CandidateState{T}
+     A::Matrix{T}
+     Q::Matrix{T}
+     R::Matrix{T}
++    v::Vector{T}
+ end
+ 
+ function prepare_candidate(A::AbstractMatrix{<:Real})
+     M = Matrix{float(eltype(A))}(A)
+     m, n = size(M)
+     T = eltype(M)
+-    return CandidateState(M, Matrix{T}(undef, m, m), Matrix{T}(undef, m, n))
++    return CandidateState(M, Matrix{T}(undef, m, m), Matrix{T}(undef, m, n), Vector{T}(undef, m))
+ end
+ 
+ function run_candidate!(state::CandidateState)
+-    state.Q, state.R = householder_qr(state.A)
++    householder_qr!(state.Q, state.R, state.A, state.v)
+     return state
+ end
+ 
+ candidate_factors(state::CandidateState) = state.Q, state.R
+ 
+-end
++end
+\ No newline at end of file

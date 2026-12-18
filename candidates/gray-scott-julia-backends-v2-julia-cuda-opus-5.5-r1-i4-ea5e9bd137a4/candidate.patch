@@ -1,0 +1,258 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index d04d218..186e775 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -5,7 +5,23 @@ using CUDA
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+ # This file is the only source file coding agents may edit for the CUDA.jl backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
++#
++# Optimization: register-tiled temporal blocking (K exact Jacobi steps per launch).
++#
++# Each thread block owns a TH × TW tile of the grid (TH = 32R rows, TW = NW·C
++# columns) held entirely in registers: thread (lane, warp w) owns rows
++# lane·R .. lane·R+R-1 and columns w·C .. w·C+C-1 of the tile. Every timestep
++#   * vertical neighbours come from the thread's own registers or a warp shuffle,
++#   * horizontal neighbours come from the thread's own registers, or, for its
++#     first/last column, from a small double-buffered shared-memory edge
++#     exchange with the neighbouring warp (one `sync_threads` per step),
++#   * every cell applies the unchanged Gray-Scott update on the unchanged 5-point
++#     stencil to the previous time level only (Jacobi semantics); cells that are
++#     not interior to the global domain keep their value (fixed boundary).
++# Tile-edge cells lack true neighbours, so after s steps the outer s rings of the
++# tile are stale; tiles therefore overlap by a K-cell halo and only the inner
++# (TH-2K) × (TW-2K) region — which is exactly what the step-by-step solver
++# produces — is written back. Fields are double buffered across launches.
+ mutable struct CandidateState{A}
+     u::A
+     v::A
+@@ -18,43 +34,198 @@ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<
+     return CandidateState(u_gpu, v_gpu, copy(u_gpu), copy(v_gpu))
+ end
+ 
+-function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
+-    y = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    x = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-    height, width = size(u)
+-    if 1 < y < height && 1 < x < width
+-        u_center = u[y, x]
+-        v_center = v[y, x]
+-        lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                4 * u_center
+-        lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                4 * v_center
+-        reaction = u_center * v_center * v_center
+-        u_next[y, x] = u_center +
+-                       dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
+-        v_next[y, x] = v_center +
+-                       dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++const FULL_MASK = 0xffffffff
++
++# (R rows per lane, C columns per thread, NW warps per block, K steps per launch),
++# chosen by element size only (register / shared-memory budget).
++tile_config(::Type{T}) where {T} =
++    sizeof(T) <= 4 ? (Val(4), Val(8), Val(8), Val(4)) : (Val(4), Val(4), Val(4), Val(4))
++
++val_param(::Val{N}) where {N} = N
++
++@inline shfl_prev(x) = shfl_up_sync(FULL_MASK, x, 1)    # value of lane-1 (lane 0: own)
++@inline shfl_next(x) = shfl_down_sync(FULL_MASK, x, 1)  # value of lane+1 (lane 31: own)
++
++# The exact Gray-Scott update of the trusted baseline (same expression and
++# evaluation order).
++@inline function gs_update(uc, vc, u_up, u_dn, u_lf, u_rt, v_up, v_dn, v_lf, v_rt,
++                           diffusion_u, diffusion_v, feed, kill, dt)
++    lap_u = u_up + u_dn + u_lf + u_rt - 4 * uc
++    lap_v = v_up + v_dn + v_lf + v_rt - 4 * vc
++    reaction = uc * vc * vc
++    un = uc + dt * (diffusion_u * lap_u - reaction + feed * (1 - uc))
++    vn = vc + dt * (diffusion_v * lap_v + reaction - (feed + kill) * vc)
++    return un, vn
++end
++
++# One timestep of one owned column (`cu`, `cv`: NTuple{R} of this lane's rows),
++# given the left/right neighbour columns. Non-interior cells keep their value.
++@inline function step_column(lu, lv, cu, cv, ru, rv, col_in, row_in, prm, ::Val{R}) where {R}
++    diffusion_u, diffusion_v, feed, kill, dt = prm
++    u_up = shfl_prev(cu[R])
++    v_up = shfl_prev(cv[R])
++    u_dn = shfl_next(cu[1])
++    v_dn = shfl_next(cv[1])
++    cells = ntuple(@inline(r -> begin
++        uc = cu[r]
++        vc = cv[r]
++        uU = r == 1 ? u_up : cu[r - 1]
++        vU = r == 1 ? v_up : cv[r - 1]
++        uD = r == R ? u_dn : cu[r + 1]
++        vD = r == R ? v_dn : cv[r + 1]
++        un, vn = gs_update(uc, vc, uU, uD, lu[r], ru[r], vU, vD, lv[r], rv[r],
++                           diffusion_u, diffusion_v, feed, kill, dt)
++        interior = col_in & row_in[r]
++        (ifelse(interior, un, uc), ifelse(interior, vn, vc))
++    end), Val(R))
++    return (ntuple(@inline(r -> cells[r][1]), Val(R)),
++            ntuple(@inline(r -> cells[r][2]), Val(R)))
++end
++
++# One timestep of all C owned columns. `LU/LV` is the column left of the first
++# owned column, `RU/RV` the column right of the last one.
++@inline function step_tile(U, V, LU, LV, RU, RV, col_in, row_in, prm,
++                           vR::Val{R}, ::Val{C}) where {R,C}
++    cols = ntuple(@inline(c -> begin
++        lu = c == 1 ? LU : U[c - 1]
++        lv = c == 1 ? LV : V[c - 1]
++        ru = c == C ? RU : U[c + 1]
++        rv = c == C ? RV : V[c + 1]
++        step_column(lu, lv, U[c], V[c], ru, rv, col_in[c], row_in, prm, vR)
++    end), Val(C))
++    return (ntuple(@inline(c -> cols[c][1]), Val(C)),
++            ntuple(@inline(c -> cols[c][2]), Val(C)))
++end
++
++@inline function shared_store!(buf, idx::Integer, val)
++    @inbounds buf[idx] = val
++    return nothing
++end
++@inline shared_load(buf, idx::Integer) = @inbounds buf[idx]
++
++# One timestep of the whole block: publish the first (left) and last (right)
++# owned columns to edge plane set `pbase`, barrier, fetch the neighbouring warps'
++# edges, update. Edge planes are double buffered (parity flips every step), so a
++# single barrier per step is enough.
++@inline function exchange_and_step(sbuf, pbase, own, lft, rgt, U, V, col_in, row_in, prm,
++                                   ::Val{HALF}, vR::Val{R}, vC::Val{C}) where {HALF,R,C}
++    ntuple(@inline(r -> begin
++        o = own + (r - 1) * 32
++        shared_store!(sbuf, pbase + o, U[1][r])
++        shared_store!(sbuf, pbase + HALF + o, V[1][r])
++        shared_store!(sbuf, pbase + 2 * HALF + o, U[C][r])
++        shared_store!(sbuf, pbase + 3 * HALF + o, V[C][r])
++        nothing
++    end), vR)
++    sync_threads()
++    # Left neighbour column = right edge of warp w-1; right = left edge of warp w+1.
++    LU = ntuple(@inline(r -> shared_load(sbuf, pbase + 2 * HALF + lft + (r - 1) * 32)), vR)
++    LV = ntuple(@inline(r -> shared_load(sbuf, pbase + 3 * HALF + lft + (r - 1) * 32)), vR)
++    RU = ntuple(@inline(r -> shared_load(sbuf, pbase + rgt + (r - 1) * 32)), vR)
++    RV = ntuple(@inline(r -> shared_load(sbuf, pbase + HALF + rgt + (r - 1) * 32)), vR)
++    return step_tile(U, V, LU, LV, RU, RV, col_in, row_in, prm, vR, vC)
++end
++
++# Write back the inner region (tile rows/cols K .. end-K-1) of interior cells.
++@inline function store_tile!(u_out, v_out, U, V, w, lane, col0, row0, height, width,
++                             vR::Val{R}, vC::Val{C}, ::Val{NW}, ::Val{K}) where {R,C,NW,K}
++    TH = 32 * R
++    TW = NW * C
++    ntuple(@inline(c -> begin
++        tc = w * C + c - 1
++        gx = col0 + c - 1
++        cst = (K <= tc) & (tc < TW - K) & (gx <= width - 1)
++        base = (gx - 1) * height + row0 - 1
++        ntuple(@inline(r -> begin
++            tr = lane * R + r - 1
++            if cst & (K <= tr) & (tr < TH - K) & (row0 + r - 1 <= height - 1)
++                @inbounds u_out[base + r] = U[c][r]
++                @inbounds v_out[base + r] = V[c][r]
++            end
++            nothing
++        end), vR)
++        nothing
++    end), vC)
++    return nothing
++end
++
++function tile_kernel!(u_out, v_out, u_in, v_in, diffusion_u, diffusion_v, feed, kill, dt,
++                      nsteps::Int, nby::Int,
++                      vR::Val{R}, vC::Val{C}, ::Val{NW}, ::Val{K}) where {R,C,NW,K}
++    T = eltype(u_in)
++    TH = 32 * R                  # tile rows
++    TW = NW * C                  # tile columns
++    HALF = NW * TH               # one edge plane (one side, one field)
++    sbuf = CuStaticSharedArray(T, 8 * NW * 32 * R)   # 2 parities × 2 sides × 2 fields
++
++    lane = Int(threadIdx().x) - 1
++    w = Int(threadIdx().y) - 1
++    b = Int(blockIdx().x) - 1
++    by = b % nby
++    bx = b ÷ nby
++    height, width = size(u_in)
++    ty0 = 2 + by * (TH - 2 * K) - K     # global row of tile row 0
++    tx0 = 2 + bx * (TW - 2 * K) - K     # global column of tile column 0
++    row0 = ty0 + lane * R               # global row of this thread's first row
++    col0 = tx0 + w * C                  # global column of this thread's first column
++
++    row_ok = ntuple(@inline(r -> (1 <= row0 + r - 1) & (row0 + r - 1 <= height)), vR)
++    row_in = ntuple(@inline(r -> (2 <= row0 + r - 1) & (row0 + r - 1 <= height - 1)), vR)
++    col_in = ntuple(@inline(c -> (2 <= col0 + c - 1) & (col0 + c - 1 <= width - 1)), vC)
++
++    # Load the tile (cells outside the domain are zero and never stored).
++    U = ntuple(@inline(c -> begin
++        gx = col0 + c - 1
++        cok = (1 <= gx) & (gx <= width)
++        base = (gx - 1) * height + row0 - 1
++        ntuple(@inline(r -> (cok & row_ok[r]) ? (@inbounds u_in[base + r]) : zero(T)), vR)
++    end), vC)
++    V = ntuple(@inline(c -> begin
++        gx = col0 + c - 1
++        cok = (1 <= gx) & (gx <= width)
++        base = (gx - 1) * height + row0 - 1
++        ntuple(@inline(r -> (cok & row_ok[r]) ? (@inbounds v_in[base + r]) : zero(T)), vR)
++    end), vC)
++
++    prm = (diffusion_u, diffusion_v, feed, kill, dt)
++    # Edge-plane slots: this thread's own rows in warp `w`, and the rows of the
++    # neighbouring warps (clamped at the tile edge, where values are stale anyway).
++    own = w * TH + lane + 1
++    lft = max(w - 1, 0) * TH + lane + 1
++    rgt = min(w + 1, NW - 1) * TH + lane + 1
++
++    pbase = 0
++    s = 0
++    while s < nsteps
++        U, V = exchange_and_step(sbuf, pbase, own, lft, rgt, U, V, col_in, row_in, prm,
++                                 Val(HALF), vR, vC)
++        pbase = 4 * HALF - pbase        # flip parity (one barrier per step suffices)
++        s += 1
+     end
++
++    store_tile!(u_out, v_out, U, V, w, lane, col0, row0, height, width, vR, vC, Val(NW), Val(K))
+     return
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    threads = (16, 16)
+-    blocks = cld.(size(state.u), threads)
+-    for _ in 1:steps
+-        @cuda threads=threads blocks=blocks candidate_kernel!(
+-            state.u_next,
+-            state.v_next,
+-            state.u,
+-            state.v,
+-            p.diffusion_u,
+-            p.diffusion_v,
+-            p.feed,
+-            p.kill,
+-            p.dt,
+-        )
++    steps > 0 || return state
++    T = eltype(state.u)
++    vR, vC, vNW, vK = tile_config(T)
++    R, C, NW, K = val_param(vR), val_param(vC), val_param(vNW), val_param(vK)
++    height, width = size(state.u)
++    nby = cld(height - 2, 32 * R - 2 * K)
++    nbx = cld(width - 2, NW * C - 2 * K)
++    args(nsteps) = (state.u_next, state.v_next, state.u, state.v,
++                    p.diffusion_u, p.diffusion_v, p.feed, p.kill, p.dt,
++                    nsteps, nby, vR, vC, vNW, vK)
++    kernel = @cuda launch=false maxregs=128 tile_kernel!(args(K)...)
++    remaining = steps
++    while remaining > 0
++        nsteps = min(K, remaining)
++        kernel(args(nsteps)...; threads=(32, NW), blocks=nbx * nby)
+         state.u, state.u_next = state.u_next, state.u
+         state.v, state.v_next = state.v_next, state.v
++        remaining -= nsteps
+     end
+     return state
+ end

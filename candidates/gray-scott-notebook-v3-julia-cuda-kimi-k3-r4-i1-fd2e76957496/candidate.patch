@@ -1,0 +1,140 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index ca326d5..e490e2a 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -1,75 +1,89 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized candidate. The baseline runs two launches per step: a stencil pass
++# that writes DU/DV to global memory and a second pass that reads them back and
++# adds dt*(DU,DV) to U/V. Here both passes are fused into a single kernel that
++# reads the step-n fields once and writes the step-n+1 fields into a second
++# pair of buffers (ping-pong). The intermediate DU/DV never touch global
++# memory, so per-cell traffic drops from ~10 array accesses to 4.
++#
++# The update rule, five-point Laplacian, fixed ghost cells, and timestep
++# semantics are unchanged: every step-n+1 value depends only on step-n values.
++# The ghost ring is never written; both buffer pairs start as copies of the
++# initial fields, so the fixed boundary values are preserved exactly.
++# Arithmetic inside each expression keeps the baseline's operation order, and
++# inv_dx = 1/dx is exact for dx = 1.0, so results match the baseline
++# bit-for-bit at the default parameters.
+ 
+ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
+-end
+-
+-function calculate_gs_cuda!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
+-
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++function fused_gs_cuda!(U_next, V_next, U, V, D_u, D_v, F, k, dt, inv_dx, nx, ny)
++    # Map threads to interior cells; the outer ghost ring is never written.
++    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x + 1
++    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y + 1
++
++    if (x < nx) && (y < ny)
++        @inbounds begin
++            Uc = U[x, y]
++            Vc = V[x, y]
++
++            # Five-point Laplacians, same operation order as the baseline.
++            ΔU = (U[x-1, y] - (2 * Uc) + U[x+1, y]) * inv_dx +
++                 (U[x, y-1] - (2 * Uc) + U[x, y+1]) * inv_dx
++            ΔV = (V[x-1, y] - (2 * Vc) + V[x+1, y]) * inv_dx +
++                 (V[x, y-1] - (2 * Vc) + V[x, y+1]) * inv_dx
++
++            # Reaction terms, same operation order as the baseline.
++            UVV = Uc * (Vc * Vc)
++            DU = D_u * ΔU - UVV + F * (1 - Uc)
++            DV = D_v * ΔV + UVV - (F + k) * Vc
++
++            # Fused explicit Euler update (dt = 1.0 in the scored runs).
++            U_next[x, y] = Uc + DU * dt
++            V_next[x, y] = Vc + DV * dt
++        end
+     end
+ 
+     return
+ end
+ 
+-function update_gs_cuda!(U, V, DU, DV, dt, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
+-    end
+-
+-    return
+-end
+-
+-struct CandidateState{A}
++mutable struct CandidateState{A}
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    U_next::A
++    V_next::A
+ end
+ 
+ function prepare_candidate(U::AbstractMatrix{Float64}, V::AbstractMatrix{Float64})
+     # Transfer to the GPU
+     U_gpu = CuArray(U)
+     V_gpu = CuArray(V)
+-    return CandidateState(U_gpu, V_gpu, similar(U_gpu), similar(V_gpu))
++    # The second buffer pair starts as a copy so both pairs carry the fixed
++    # ghost ring; the fused kernel only ever writes interior cells.
++    return CandidateState(U_gpu, V_gpu, copy(U_gpu), copy(V_gpu))
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
++    inv_dx = 1 / p.dx
++    threads = (32, 8)
++    blocks = (cld(nx - 2, threads[1]), cld(ny - 2, threads[2]))
++    # Resolve and compile the kernel once, then relaunch it with low overhead.
++    kernel = @cuda launch = false fused_gs_cuda!(
++        state.U_next, state.V_next, state.U, state.V,
++        p.D_u, p.D_v, p.F, p.k, p.dt, inv_dx, nx, ny,
++    )
+     for _ in 1:steps
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) calculate_gs_cuda!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny,
+-        )
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) update_gs_cuda!(
+-            state.U, state.V, state.DU, state.DV, p.dt, nx, ny,
++        kernel(
++            state.U_next, state.V_next, state.U, state.V,
++            p.D_u, p.D_v, p.F, p.k, p.dt, inv_dx, nx, ny;
++            threads = threads, blocks = blocks,
+         )
++        # Ping-pong: the freshly written pair becomes the source of step n+2.
++        state.U, state.U_next = state.U_next, state.U
++        state.V, state.V_next = state.V_next, state.V
+     end
+     return state
+ end

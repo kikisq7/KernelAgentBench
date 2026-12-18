@@ -1,0 +1,130 @@
+diff --git a/python/gray_scott/cpu/candidate.py b/python/gray_scott/cpu/candidate.py
+index f40a9fe..4093ef1 100644
+--- a/python/gray_scott/cpu/candidate.py
++++ b/python/gray_scott/cpu/candidate.py
+@@ -11,52 +11,92 @@ import numpy as np
+ from numba import njit, prange
+ 
+ 
+-@njit
+-def laplacian(A, x, y, dx):
+-    DAx = (A[y, x - 1] - (2 * A[y, x]) + A[y, x + 1]) / dx
+-    DAy = (A[y - 1, x] - (2 * A[y, x]) + A[y + 1, x]) / dx
+-    return DAx + DAy
+-
+-
+-@njit(parallel=True)
+-def calculate_gs_cpu_mt(U, V, D_u, D_v, F, k, dt, dx, nx, ny):
+-    # Allocate U and V temporaries for updates
+-    DU = np.empty((ny, nx))
+-    DV = np.empty((ny, nx))
+-
+-    # Compute diffusion and concentration fields changes
+-    for y in prange(1, ny - 1):
+-        for x in range(1, nx - 1):
+-            # Compute diffusion
+-            ΔU = laplacian(U, x, y, dx)
+-            ΔV = laplacian(V, x, y, dx)
+-
+-            # Compute concentration fields changes
+-            UVV = U[y, x] * (V[y, x] ** 2)
+-            DU[y, x] = D_u * ΔU - UVV + F * (1 - U[y, x])
+-            DV[y, x] = D_v * ΔV + UVV - (F + k) * V[y, x]
+-
+-    # Update concentration fields
+-    for y in prange(1, ny - 1):
+-        for x in range(1, nx - 1):
+-            U[y, x] += DU[y, x] * dt
+-            V[y, x] += DV[y, x] * dt
++@njit(parallel=True, cache=True, boundscheck=False, nogil=True, fastmath=True)
++def gray_scott_steps(
++    U,
++    V,
++    U_alt,
++    V_alt,
++    D_u,
++    D_v,
++    F,
++    k,
++    dt,
++    dx,
++    nx,
++    ny,
++    steps,
++):
++    inv_dx = 1.0 / dx
++    Fk = F + k
++    dt_D_u = dt * D_u
++    dt_D_v = dt * D_v
++    dt_F = dt * F
++    dt_Fk = dt * Fk
++    cur_U, cur_V = U, V
++    nxt_U, nxt_V = U_alt, V_alt
++    for _ in range(steps):
++        for y in prange(1, ny - 1):
++            for x in range(1, nx - 1):
++                u = cur_U[y, x]
++                v = cur_V[y, x]
++                lap_u = inv_dx * (
++                    cur_U[y, x - 1]
++                    + cur_U[y, x + 1]
++                    + cur_U[y - 1, x]
++                    + cur_U[y + 1, x]
++                    - 4.0 * u
++                )
++                lap_v = inv_dx * (
++                    cur_V[y, x - 1]
++                    + cur_V[y, x + 1]
++                    + cur_V[y - 1, x]
++                    + cur_V[y + 1, x]
++                    - 4.0 * v
++                )
++                vv = v * v
++                uvv = u * vv
++                nxt_U[y, x] = u + dt_D_u * lap_u - dt * uvv + dt_F * (1.0 - u)
++                nxt_V[y, x] = v + dt_D_v * lap_v + dt * uvv - dt_Fk * v
++        cur_U, cur_V, nxt_U, nxt_V = nxt_U, nxt_V, cur_U, cur_V
++    if steps % 2 == 1:
++        for y in prange(ny):
++            for x in range(nx):
++                U[y, x] = U_alt[y, x]
++                V[y, x] = V_alt[y, x]
+ 
+ 
+ @dataclass
+ class CandidateState:
+     U: np.ndarray
+     V: np.ndarray
++    U_alt: np.ndarray
++    V_alt: np.ndarray
+ 
+ 
+ def prepare_candidate(U: np.ndarray, V: np.ndarray) -> CandidateState:
+-    return CandidateState(U.copy(), V.copy())
++    u = U.copy()
++    v = V.copy()
++    return CandidateState(u, v, u.copy(), v.copy())
+ 
+ 
+ def run_candidate(state: CandidateState, p, steps: int) -> CandidateState:
+     ny, nx = state.U.shape
+-    for _ in range(steps):
+-        calculate_gs_cpu_mt(state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dt, p.dx, nx, ny)
++    gray_scott_steps(
++        state.U,
++        state.V,
++        state.U_alt,
++        state.V_alt,
++        p.D_u,
++        p.D_v,
++        p.F,
++        p.k,
++        p.dt,
++        p.dx,
++        nx,
++        ny,
++        steps,
++    )
+     return state
+ 
+ 

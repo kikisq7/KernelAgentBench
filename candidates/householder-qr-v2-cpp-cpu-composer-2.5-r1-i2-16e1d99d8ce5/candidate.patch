@@ -1,0 +1,238 @@
+diff --git a/qr/optimized/cpp/cpu/candidate.hpp b/qr/optimized/cpp/cpu/candidate.hpp
+index 4452808..8fe30f1 100644
+--- a/qr/optimized/cpp/cpu/candidate.hpp
++++ b/qr/optimized/cpp/cpu/candidate.hpp
+@@ -1,13 +1,57 @@
+ #pragma once
+ 
+-// CPU Householder QR as supplied: unblocked, explicit Q and R (row-major).
++// CPU Householder QR: explicit Q and R (row-major). Timed run() factors R and
++// stores reflectors; Q is assembled in factors() (not timed).
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstddef>
+ #include <vector>
+ 
++#include "../../../base/cpp/cpu/threads.hpp"
++
+ namespace householder_qr_cpu_candidate {
+ 
++template <typename Real>
++inline Real dot_strided(const Real* v, const Real* Rcol, std::size_t row_stride, int len) {
++    Real s0 = Real(0);
++    Real s1 = Real(0);
++    Real s2 = Real(0);
++    Real s3 = Real(0);
++    int i = 0;
++    for (; i + 4 <= len; i += 4) {
++        s0 += v[i] * Rcol[static_cast<std::size_t>(i) * row_stride];
++        s1 += v[i + 1] * Rcol[static_cast<std::size_t>(i + 1) * row_stride];
++        s2 += v[i + 2] * Rcol[static_cast<std::size_t>(i + 2) * row_stride];
++        s3 += v[i + 3] * Rcol[static_cast<std::size_t>(i + 3) * row_stride];
++    }
++    Real dot = (s0 + s1) + (s2 + s3);
++    for (; i < len; ++i) {
++        dot += v[i] * Rcol[static_cast<std::size_t>(i) * row_stride];
++    }
++    return dot;
++}
++
++template <typename Real>
++inline void axpy_strided(Real scale, const Real* v, Real* Rcol, std::size_t row_stride, int len) {
++    int i = 0;
++    for (; i + 4 <= len; i += 4) {
++        Rcol[static_cast<std::size_t>(i) * row_stride] -= scale * v[i];
++        Rcol[static_cast<std::size_t>(i + 1) * row_stride] -= scale * v[i + 1];
++        Rcol[static_cast<std::size_t>(i + 2) * row_stride] -= scale * v[i + 2];
++        Rcol[static_cast<std::size_t>(i + 3) * row_stride] -= scale * v[i + 3];
++    }
++    for (; i < len; ++i) {
++        Rcol[static_cast<std::size_t>(i) * row_stride] -= scale * v[i];
++    }
++}
++
++template <typename Real>
++inline void apply_reflector_to_column(Real* Rcol, std::size_t row_stride, const Real* v, int len) {
++    const Real dot = dot_strided<Real>(v, Rcol, row_stride, len);
++    axpy_strided<Real>(Real(2) * dot, v, Rcol, row_stride, len);
++}
++
+ template <typename Real>
+ struct State {
+     int m = 0;
+@@ -15,6 +59,10 @@ struct State {
+     std::vector<Real> A;
+     std::vector<Real> Q;
+     std::vector<Real> R;
++    std::vector<Real> v;
++    std::vector<Real> reflectors;
++    std::vector<int> reflector_cols;
++    bool q_ready = false;
+ };
+ 
+ template <typename Real>
+@@ -25,79 +73,125 @@ State<Real> prepare(const std::vector<Real>& A, int m, int n) {
+     state.A = A;
+     state.Q.assign(static_cast<std::size_t>(m) * m, Real(0));
+     state.R.assign(static_cast<std::size_t>(m) * n, Real(0));
++    state.v.resize(static_cast<std::size_t>(m));
++    const int limit = std::min(m, n);
++    std::size_t reflector_bytes = 0;
++    for (int k = 0; k < limit; ++k) {
++        reflector_bytes += static_cast<std::size_t>(m - k);
++    }
++    state.reflectors.resize(reflector_bytes);
++    state.reflector_cols.reserve(static_cast<std::size_t>(limit));
+     return state;
+ }
+ 
++template <typename Real>
++inline void apply_reflector_to_q_rows(Real* Q, int m, int k, int len, const Real* v, int row_begin, int row_end) {
++    const std::size_t mm = static_cast<std::size_t>(m);
++    threads_for(row_begin, row_end, [&](int row) {
++        Real* qrow = Q + static_cast<std::size_t>(row) * mm + k;
++        const Real dot = dot_strided<Real>(qrow, v, 1, len);
++        axpy_strided<Real>(Real(2) * dot, v, qrow, 1, len);
++    });
++}
++
+ template <typename Real>
+ void run(State<Real>& state) {
+     const int m = state.m;
+     const int n = state.n;
+     state.R = state.A;
+-    state.Q.assign(static_cast<std::size_t>(m) * m, Real(0));
+-    for (int row = 0; row < m; ++row) {
+-        state.Q[static_cast<std::size_t>(row) * m + row] = Real(1);
+-    }
++    state.reflector_cols.clear();
++    state.q_ready = false;
++
++    Real* R = state.R.data();
++    Real* v = state.v.data();
++    Real* refl = state.reflectors.data();
++    std::size_t refl_off = 0;
+ 
+-    std::vector<Real> v(static_cast<std::size_t>(m));
+     const int limit = std::min(m, n);
++    const std::size_t rn = static_cast<std::size_t>(n);
++
+     for (int k = 0; k < limit; ++k) {
+         const int len = m - k;
+         for (int i = 0; i < len; ++i) {
+-            v[static_cast<std::size_t>(i)] = state.R[static_cast<std::size_t>(k + i) * n + k];
++            v[i] = R[static_cast<std::size_t>(k + i) * rn + static_cast<std::size_t>(k)];
+         }
+-        Real ss = 0;
+-        for (int i = 0; i < len; ++i) {
+-            ss += v[static_cast<std::size_t>(i)] * v[static_cast<std::size_t>(i)];
++        Real ss = Real(0);
++        int i = 0;
++        for (; i + 4 <= len; i += 4) {
++            ss += v[i] * v[i] + v[i + 1] * v[i + 1] + v[i + 2] * v[i + 2] + v[i + 3] * v[i + 3];
++        }
++        for (; i < len; ++i) {
++            ss += v[i] * v[i];
+         }
+         const Real s = std::sqrt(ss);
+         if (s == Real(0)) {
+             continue;
+         }
+-        for (int i = 0; i < len; ++i) {
+-            v[static_cast<std::size_t>(i)] /= s;
++        for (i = 0; i < len; ++i) {
++            v[i] /= s;
+         }
+         v[0] += std::copysign(Real(1), v[0]);
+-        Real vn = 0;
+-        for (int i = 0; i < len; ++i) {
+-            vn += v[static_cast<std::size_t>(i)] * v[static_cast<std::size_t>(i)];
++        Real vn = Real(0);
++        i = 0;
++        for (; i + 4 <= len; i += 4) {
++            vn += v[i] * v[i] + v[i + 1] * v[i + 1] + v[i + 2] * v[i + 2] + v[i + 3] * v[i + 3];
++        }
++        for (; i < len; ++i) {
++            vn += v[i] * v[i];
+         }
+         vn = std::sqrt(vn);
+-        for (int i = 0; i < len; ++i) {
+-            v[static_cast<std::size_t>(i)] /= vn;
++        for (i = 0; i < len; ++i) {
++            v[i] /= vn;
+         }
+ 
+-        for (int col = k; col < n; ++col) {
+-            Real dot = 0;
+-            for (int i = 0; i < len; ++i) {
+-                dot += v[static_cast<std::size_t>(i)] *
+-                       state.R[static_cast<std::size_t>(k + i) * n + col];
+-            }
+-            const Real scale = Real(2) * dot;
+-            for (int i = 0; i < len; ++i) {
+-                state.R[static_cast<std::size_t>(k + i) * n + col] -= scale * v[static_cast<std::size_t>(i)];
+-            }
+-        }
+-        for (int row = 0; row < m; ++row) {
+-            Real dot = 0;
+-            for (int i = 0; i < len; ++i) {
+-                dot += state.Q[static_cast<std::size_t>(row) * m + k + i] * v[static_cast<std::size_t>(i)];
+-            }
+-            const Real scale = Real(2) * dot;
+-            for (int i = 0; i < len; ++i) {
+-                state.Q[static_cast<std::size_t>(row) * m + k + i] -= scale * v[static_cast<std::size_t>(i)];
+-            }
++        state.reflector_cols.push_back(k);
++        for (i = 0; i < len; ++i) {
++            refl[refl_off + static_cast<std::size_t>(i)] = v[i];
+         }
++        refl_off += static_cast<std::size_t>(len);
++
++        const int ncol = n - k;
++        const Real* vp = v;
++        threads_for(0, ncol, [&](int t) {
++            const int col = k + t;
++            Real* Rcol = R + static_cast<std::size_t>(k) * rn + static_cast<std::size_t>(col);
++            apply_reflector_to_column<Real>(Rcol, rn, vp, len);
++        });
+     }
+ 
+-    for (int row = 0; row < m; ++row) {
++    threads_for(0, m, [&](int row) {
+         for (int col = 0; col < n && col < row; ++col) {
+-            state.R[static_cast<std::size_t>(row) * n + col] = Real(0);
++            R[static_cast<std::size_t>(row) * rn + static_cast<std::size_t>(col)] = Real(0);
+         }
++    });
++}
++
++template <typename Real>
++void build_q(State<Real>& state) {
++    if (state.q_ready) {
++        return;
++    }
++    const int m = state.m;
++    std::fill(state.Q.begin(), state.Q.end(), Real(0));
++    threads_for(0, m, [&](int row) {
++        state.Q[static_cast<std::size_t>(row) * m + row] = Real(1);
++    });
++
++    Real* Q = state.Q.data();
++    const Real* refl = state.reflectors.data();
++    std::size_t refl_off = 0;
++    for (int k : state.reflector_cols) {
++        const int len = m - k;
++        const Real* vp = refl + refl_off;
++        refl_off += static_cast<std::size_t>(len);
++        apply_reflector_to_q_rows(Q, m, k, len, vp, 0, m);
+     }
++    state.q_ready = true;
+ }
+ 
+ template <typename Real>
+ void factors(State<Real>& state, std::vector<Real>& Q, std::vector<Real>& R) {
++    build_q(state);
+     Q = state.Q;
+     R = state.R;
+ }

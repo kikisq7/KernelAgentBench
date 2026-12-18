@@ -1,0 +1,292 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index ca326d5..5b9ff5e 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -1,75 +1,242 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized CUDA.jl Gray-Scott solver.
++#
++# Same update rule, five-point Laplacian, fixed ghost ring and explicit
++# timestep semantics as baseline.jl, but:
++#
++#   * The DU/DV two-pass scheme is fused into one update that reads step-n
++#     fields and writes step-(n+1) fields into a separate (ping-pong) buffer, so
++#     no cell ever sees a partially updated neighbour.
++#   * Temporal blocking: each thread block loads a (SX x SY) tile of U and V
++#     (its output tile plus a halo of TB cells) and advances it TB timesteps
++#     on chip before writing the interior (SX-2TB) x (SY-2TB) cells back.
++#     After sub-step s only cells at least s cells from the tile edge hold
++#     valid values, so the halo absorbs the shrinking valid region. Halo cells
++#     are recomputed redundantly by neighbouring blocks; nothing is exchanged
++#     between blocks inside a launch. Every step-(n+1) value is still computed
++#     only from step-n values.
++#   * Register blocking: each thread owns a CX x RY patch of *contiguous* cells
++#     and keeps it in registers for all TB sub-steps. Neighbours inside the
++#     patch come from registers; only the patch's outer ring is exchanged with
++#     neighbouring threads through shared memory (12 of 16 cells stored, 16
++#     halo values loaded per field), instead of reloading every stencil point
++#     from shared memory. The shared layout stores column c of every thread in
++#     its own plane, so each half-warp touches 16 consecutive doubles
++#     (conflict-free).
++#   * The per-cell update  u + dt*(Du*lap(u) - u v^2 + F(1-u))  is evaluated in
++#     an algebraically identical, reassociated form with the constant factors
++#     folded on the host (fewer FP64 instructions per cell).
+ 
+ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
+-end
+-
+-function calculate_gs_cuda!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
+-
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++# Thread block: NTX x NTY threads; each thread owns CX x RY cells.
++const NTX = 16
++const NTY = 16
++const CX = 4
++const RY = 4
++const SX = NTX * CX             # 64  tile width
++const SY = NTY * RY             # 64  tile height
++const TB = 4                    # timesteps per launch (= halo width)
++const OX = SX - 2 * TB          # 56  output tile width
++const OY = SY - 2 * TB          # 56  output tile height
++const PW = NTX + 2              # plane row pitch: thread index 0 .. NTX+1
++const PH = SY + 2               # plane rows 0 .. SY+1 (padding row on each side)
++const FLEN = PW * PH * CX       # doubles per field
++const SHMEM = 2 * FLEN * sizeof(Float64)   # 76032 B (dynamic shared memory)
++const BLOCKS_PER_SM = 2          # launch bound: <= 128 registers per thread
++
++# Shared slot of tile cell in plane c (= column within the owning thread),
++# tile row ly (0 .. SY+1) and owning-thread column index t (0 .. NTX+1).
++# Tile column lx = (t - 1) * CX + c.
++@inline sidx(c, ly, t) = 1 + t + PW * (ly + PH * (c - 1))
++
++@inline function store_ring!(sU, sV, st, tx, ly0)
++    ntuple(Val(RY)) do r
++        @inline
++        ntuple(Val(CX)) do c
++            @inline
++            if r == 1 || r == RY || c == 1 || c == CX
++                i = sidx(c, ly0 + r, tx)
++                @inbounds sU[i] = st[r][c][1]
++                @inbounds sV[i] = st[r][c][2]
++            end
++            nothing
++        end
+     end
+-
+-    return
++    return nothing
+ end
+ 
+-function update_gs_cuda!(U, V, DU, DV, dt, nx, ny)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
++function gs_tiled_kernel!(Uo, Vo, Ui, Vi, cu0, cv0, cdu, cdv, cF, dt, nx, ny, nsub)
++    tx = Int(threadIdx().x)
++    ty = Int(threadIdx().y)
++    lx0 = (tx - 1) * CX            # owned tile columns lx0 + 1 : lx0 + CX
++    ly0 = (ty - 1) * RY            # owned tile rows    ly0 + 1 : ly0 + RY
++    # Global coordinate of owned cell (c, r) is (gx0 + c, gy0 + r).
++    gx0 = (Int(blockIdx().x) - 1) * OX + 1 - TB + lx0
++    gy0 = (Int(blockIdx().y) - 1) * OY + 1 - TB + ly0
++
++    sU = CuDynamicSharedArray(Float64, FLEN)
++    sV = CuDynamicSharedArray(Float64, FLEN, FLEN * sizeof(Float64))
++
++    # Per column / row: distance to the tile edge, or -1 for ghost/outside
++    # cells (never updated). A cell may be advanced at sub-step s iff
++    # min(dcol, drow) >= s; after sub-step s exactly those cells are valid.
++    dcol = ntuple(Val(CX)) do c
++        @inline
++        lx = lx0 + c
++        gx = gx0 + c
++        ifelse(1 < gx < nx, min(lx - 1, SX - lx), -1) % Int32
++    end
++    drow = ntuple(Val(RY)) do r
++        @inline
++        ly = ly0 + r
++        gy = gy0 + r
++        ifelse(1 < gy < ny, min(ly - 1, SY - ly), -1) % Int32
++    end
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++    # Load the patch (zeros outside the domain; those cells are never updated
++    # and only neighbour never-updated cells).
++    st = ntuple(Val(RY)) do r
++        @inline
++        gy = gy0 + r
++        ntuple(Val(CX)) do c
++            @inline
++            gx = gx0 + c
++            u = 0.0
++            v = 0.0
++            if (1 <= gx <= nx) & (1 <= gy <= ny)
++                @inbounds u = Ui[gx, gy]
++                @inbounds v = Vi[gx, gy]
++            end
++            (u, v)
++        end
++    end
++    store_ring!(sU, sV, st, tx, ly0)
++    sync_threads()
++
++    for s in Int32(1):nsub
++        cur = st
++        new = ntuple(Val(RY)) do r
++            @inline
++            ly = ly0 + r
++            ntuple(Val(CX)) do c
++                @inline
++                uc, vc = cur[r][c]
++                @inbounds begin
++                    if c == 1
++                        j = sidx(CX, ly, tx - 1)
++                        uL = sU[j]; vL = sV[j]
++                    else
++                        uL, vL = cur[r][c-1]
++                    end
++                    if c == CX
++                        j = sidx(1, ly, tx + 1)
++                        uR = sU[j]; vR = sV[j]
++                    else
++                        uR, vR = cur[r][c+1]
++                    end
++                    if r == 1
++                        j = sidx(c, ly0, tx)
++                        uT = sU[j]; vT = sV[j]
++                    else
++                        uT, vT = cur[r-1][c]
++                    end
++                    if r == RY
++                        j = sidx(c, ly0 + RY + 1, tx)
++                        uB = sU[j]; vB = sV[j]
++                    else
++                        uB, vB = cur[r+1][c]
++                    end
++                end
++                # u + dt*(Du/dx*((uL+uR+uT+uB) - 4u) - u v^2 + F(1-u))
++                #   = u*cu0 + cF + cdu*(uL+uR+uT+uB) - dt*u v^2
++                # v + dt*(Dv/dx*((vL+vR+vT+vB) - 4v) + u v^2 - (F+k) v)
++                #   = v*cv0 + cdv*(vL+vR+vT+vB) + dt*u v^2
++                sumU = (uL + uR) + (uT + uB)
++                sumV = (vL + vR) + (vT + vB)
++                uvv = uc * (vc * vc)
++                un = muladd(-dt, uvv, muladd(cdu, sumU, muladd(uc, cu0, cF)))
++                vn = muladd(dt, uvv, muladd(cdv, sumV, vc * cv0))
++                active = min(dcol[c], drow[r]) >= s
++                (ifelse(active, un, uc), ifelse(active, vn, vc))
++            end
++        end
++        st = new
++        if s < nsub
++            # Everyone has read the step-(s-1) ring before anyone overwrites it,
++            # and the step-s ring is complete before anyone reads it.
++            sync_threads()
++            store_ring!(sU, sV, st, tx, ly0)
++            sync_threads()
++        end
+     end
+ 
++    # Write the output region straight from registers. (`fin` is assigned once,
++    # so the closure below captures it by value; `st` is reassigned above.)
++    fin = st
++    ntuple(Val(RY)) do r
++        @inline
++        gy = gy0 + r
++        ntuple(Val(CX)) do c
++            @inline
++            if min(dcol[c], drow[r]) >= TB
++                gx = gx0 + c
++                @inbounds Uo[gx, gy] = fin[r][c][1]
++                @inbounds Vo[gx, gy] = fin[r][c][2]
++            end
++            nothing
++        end
++    end
+     return
+ end
+ 
+-struct CandidateState{A}
++mutable struct CandidateState{A}
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    U2::A
++    V2::A
+ end
+ 
+ function prepare_candidate(U::AbstractMatrix{Float64}, V::AbstractMatrix{Float64})
+-    # Transfer to the GPU
+     U_gpu = CuArray(U)
+     V_gpu = CuArray(V)
+-    return CandidateState(U_gpu, V_gpu, similar(U_gpu), similar(V_gpu))
++    # The second buffers start as copies so their ghost ring already holds the
++    # fixed boundary values (the kernel never writes ghost cells).
++    return CandidateState(U_gpu, V_gpu, copy(U_gpu), copy(V_gpu))
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    for _ in 1:steps
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) calculate_gs_cuda!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny,
+-        )
+-        @cuda threads=(16, 16) blocks=(cld(nx, 16), cld(ny, 16)) update_gs_cuda!(
+-            state.U, state.V, state.DU, state.DV, p.dt, nx, ny,
+-        )
++    (nx < 3 || ny < 3) && return state
++    D_u = Float64(p.D_u)
++    D_v = Float64(p.D_v)
++    F = Float64(p.F)
++    k = Float64(p.k)
++    dt = Float64(p.dt)
++    dx = Float64(p.dx)
++    cdu = dt * (D_u / dx)
++    cdv = dt * (D_v / dx)
++    cF = dt * F
++    cu0 = 1.0 - dt * F - 4.0 * cdu
++    cv0 = 1.0 - dt * (F + k) - 4.0 * cdv
++    blocks = (cld(nx - 2, OX), cld(ny - 2, OY))
++
++    kernel = @cuda launch=false maxthreads=NTX * NTY blocks_per_sm=BLOCKS_PER_SM gs_tiled_kernel!(
++        state.U2, state.V2, state.U, state.V, cu0, cv0, cdu, cdv, cF, dt, nx, ny, Int32(TB),
++    )
++    CUDA.attributes(kernel.fun)[CUDA.FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = SHMEM
++
++    remaining = steps
++    while remaining > 0
++        nsub = min(remaining, TB)
++        kernel(state.U2, state.V2, state.U, state.V, cu0, cv0, cdu, cdv, cF, dt, nx, ny, Int32(nsub);
++               threads=(NTX, NTY), blocks=blocks, shmem=SHMEM)
++        state.U, state.U2 = state.U2, state.U
++        state.V, state.V2 = state.V2, state.V
++        remaining -= nsub
+     end
+     return state
+ end

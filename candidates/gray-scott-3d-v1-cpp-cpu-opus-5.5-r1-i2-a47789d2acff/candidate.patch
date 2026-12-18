@@ -1,0 +1,424 @@
+diff --git a/cpp/gray_scott_3d/cpu/candidate.hpp b/cpp/gray_scott_3d/cpu/candidate.hpp
+index d202da5..f60dbe2 100644
+--- a/cpp/gray_scott_3d/cpu/candidate.hpp
++++ b/cpp/gray_scott_3d/cpu/candidate.hpp
+@@ -3,52 +3,346 @@
+ #include "../notebook.hpp"
+ #include "threads.hpp"
+ 
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstddef>
++#include <cstdlib>
++#include <cstring>
+ #include <memory>
++#include <thread>
++#include <vector>
+ 
+-// Two-pass 7-point step. Ghosts on all six faces are not written.
++// Two-pass 7-point step, computed out of place: every step reads the fields
++// as they were at the start of the step and writes a different buffer, so no
++// cell ever sees a neighbour's new value. Ghosts on all six faces are never
++// written. The arithmetic is the baseline's, operation for operation, so the
++// result is bitwise identical to the baseline in Float32 and Float64.
++//
++// Parallel scheme: temporal blocking with dynamic scheduling. A task is
++// (step s, slab b of z-planes). Tasks are handed out from one ticket counter
++// in a skewed wavefront order, so a few consecutive steps sweep through z
++// together and each step reads planes the previous step wrote moments ago
++// (still in L2). A task waits only for its three neighbouring slabs of step
++// s-1, so a slow or preempted thread holds back only its own neighbourhood.
+ 
+ namespace gray_scott_cpu_candidate {
+ 
+ template <typename Real>
+-inline Real laplacian(const Real* a, int x, int y, int z, Real dx, int nx, int ny) {
+-    const auto at = [&](int i, int j, int k) { return a[field_index(i, j, k, nx, ny)]; };
+-    const Real two = static_cast<Real>(2);
+-    const Real d_ax = (at(x - 1, y, z) - (two * at(x, y, z)) + at(x + 1, y, z)) / dx;
+-    const Real d_ay = (at(x, y - 1, z) - (two * at(x, y, z)) + at(x, y + 1, z)) / dx;
+-    const Real d_az = (at(x, y, z - 1) - (two * at(x, y, z)) + at(x, y, z + 1)) / dx;
+-    return (d_ax + d_ay) + d_az;
++struct Coeffs {
++    Real d_u, d_v, feed, fk, dt, inv_dx, dx;
++};
++
++// How the per-axis second difference is divided by dx. Division by a power of
++// two equals multiplication by its exact reciprocal bit for bit, and division
++// by one is the identity, so only a general dx needs a real divide.
++enum DxMode { kDxOne = 0, kDxRecip = 1, kDxDivide = 2 };
++
++// 16-byte SIMD vectors through the GCC/Clang vector extension (NEON on arm64,
++// SSE on x86-64). Lane-wise IEEE arithmetic; -ffp-contract=off keeps the
++// multiplies and adds separate.
++typedef double VecD __attribute__((vector_size(16)));
++typedef float VecF __attribute__((vector_size(16)));
++template <typename Real> struct VecOf;
++template <> struct VecOf<double> {
++    typedef VecD type;
++    static constexpr int width = 2;
++    static VecD splat(double a) { return VecD{a, a}; }
++};
++template <> struct VecOf<float> {
++    typedef VecF type;
++    static constexpr int width = 4;
++    static VecF splat(float a) { return VecF{a, a, a, a}; }
++};
++
++template <typename V>
++inline V vload(const void* p) {
++    V r;
++    std::memcpy(&r, p, sizeof(V));
++    return r;
++}
++template <typename V>
++inline void vstore(void* p, const V& r) {
++    std::memcpy(p, &r, sizeof(V));
++}
++
++template <typename T>
++struct Consts {
++    T d_u, d_v, feed, fk, dt, inv_dx, dx, one, two;
++};
++
++// Same operations, in the same order, as the baseline:
++//   d_a = ((a[-1] - 2*a[0]) + a[+1]) / dx per axis, lap = (d_x + d_y) + d_z
++//   uvv = U*(V*V)
++//   dU  = (D_u*lapU - uvv) + F*(1-U)
++//   dV  = (D_v*lapV + uvv) - (F+k)*V
++//   U'  = U + dU*dt,  V' = V + dV*dt
++// The dU/dV temporaries stay in registers and the new values go to a separate
++// buffer, which is the two-pass update without the round trip through memory.
++// T is Real or a SIMD vector of Real. sy/sz are the source strides.
++template <int Mode, bool UnitDt, typename T, typename Real>
++inline void cell_at(const Real* u, const Real* v, Real* un, Real* vn, std::size_t sy, std::size_t sz,
++                    const Consts<T>& k) {
++    const T uc = vload<T>(u);
++    const T vc = vload<T>(v);
++    const T tu = k.two * uc;
++    const T tv = k.two * vc;
++    T ux = (vload<T>(u - 1) - tu) + vload<T>(u + 1);
++    T uy = (vload<T>(u - sy) - tu) + vload<T>(u + sy);
++    T uz = (vload<T>(u - sz) - tu) + vload<T>(u + sz);
++    T vx = (vload<T>(v - 1) - tv) + vload<T>(v + 1);
++    T vy = (vload<T>(v - sy) - tv) + vload<T>(v + sy);
++    T vz = (vload<T>(v - sz) - tv) + vload<T>(v + sz);
++    if (Mode == kDxRecip) {
++        ux = ux * k.inv_dx; uy = uy * k.inv_dx; uz = uz * k.inv_dx;
++        vx = vx * k.inv_dx; vy = vy * k.inv_dx; vz = vz * k.inv_dx;
++    } else if (Mode == kDxDivide) {
++        ux = ux / k.dx; uy = uy / k.dx; uz = uz / k.dx;
++        vx = vx / k.dx; vy = vy / k.dx; vz = vz / k.dx;
++    }
++    const T lu = (ux + uy) + uz;
++    const T lv = (vx + vy) + vz;
++    const T uvv = uc * (vc * vc);
++    const T du = (k.d_u * lu - uvv) + k.feed * (k.one - uc);
++    const T dv = (k.d_v * lv + uvv) - k.fk * vc;
++    if (UnitDt) {
++        vstore<T>(un, uc + du);
++        vstore<T>(vn, vc + dv);
++    } else {
++        vstore<T>(un, uc + du * k.dt);
++        vstore<T>(vn, vc + dv * k.dt);
++    }
++}
++
++// One interior row of n cells. Rows with n >= W end with an overlapping vector
++// that recomputes a few cells; they are a pure function of the source buffer,
++// so the second store writes the same bits.
++template <typename Real, int Mode, bool UnitDt>
++inline void row_kernel(const Real* u, const Real* v, Real* un, Real* vn, std::size_t sy, std::size_t sz, int n,
++                       const Consts<typename VecOf<Real>::type>& kv, const Consts<Real>& ks) {
++    typedef typename VecOf<Real>::type V;
++    constexpr int W = VecOf<Real>::width;
++    if (n < W) {
++        for (int x = 0; x < n; ++x) {
++            cell_at<Mode, UnitDt, Real, Real>(u + x, v + x, un + x, vn + x, sy, sz, ks);
++        }
++        return;
++    }
++    int x = 0;
++    for (; x + 2 * W <= n; x += 2 * W) {
++        cell_at<Mode, UnitDt, V, Real>(u + x, v + x, un + x, vn + x, sy, sz, kv);
++        cell_at<Mode, UnitDt, V, Real>(u + x + W, v + x + W, un + x + W, vn + x + W, sy, sz, kv);
++    }
++    if (x + W <= n) {
++        cell_at<Mode, UnitDt, V, Real>(u + x, v + x, un + x, vn + x, sy, sz, kv);
++        x += W;
++    }
++    if (x < n) {
++        x = n - W;
++        cell_at<Mode, UnitDt, V, Real>(u + x, v + x, un + x, vn + x, sy, sz, kv);
++    }
++}
++
++inline void spin_pause(int& spins) {
++    if (++spins > 4096) {
++        std::this_thread::yield();
++        return;
++    }
++#if defined(__aarch64__) || defined(__arm64__)
++    asm volatile("yield" ::: "memory");
++#elif defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#endif
++}
++
++struct SpinBarrier {
++    explicit SpinBarrier(int n) : count(n) {}
++    void wait() {
++        const unsigned gen = generation.load(std::memory_order_acquire);
++        if (arrived.fetch_add(1, std::memory_order_acq_rel) == count - 1) {
++            arrived.store(0, std::memory_order_relaxed);
++            generation.store(gen + 1, std::memory_order_release);
++            return;
++        }
++        int spins = 0;
++        while (generation.load(std::memory_order_acquire) == gen) {
++            spin_pause(spins);
++        }
++    }
++    const int count;
++    alignas(128) std::atomic<int> arrived{0};
++    alignas(128) std::atomic<unsigned> generation{0};
++};
++
++struct alignas(128) PaddedInt {
++    std::atomic<int> value{0};
++};
++
++inline int tune(const char* name, int fallback) {
++    const char* e = std::getenv(name);
++    return e ? std::atoi(e) : fallback;
+ }
+ 
++// Scratch for the two internal ping-pong buffers, kept between calls so the
++// pages are not faulted in again on every call. Only scratch lives here; every
++// call rewrites what it reads (ghosts) before reading it.
++inline void* scratch_bytes(std::size_t bytes) {
++    static std::unique_ptr<unsigned char[]> block;
++    static std::size_t capacity = 0;
++    if (bytes > capacity || tune("GS_FRESH", 0)) {
++        block.reset();
++        block.reset(new unsigned char[bytes + 256]);
++        capacity = bytes;
++    }
++    const std::uintptr_t raw = reinterpret_cast<std::uintptr_t>(block.get());
++    return reinterpret_cast<void*>((raw + 255) & ~static_cast<std::uintptr_t>(255));
++}
++
++// A field pair in some layout: U row at u + y*sy + z*sz, V row at v + same.
+ template <typename Real>
+-inline void calculate(Real* u, Real* v, const GrayScottParams& p, int nx, int ny, int nz) {
+-    const Real d_u = static_cast<Real>(p.D_u);
+-    const Real d_v = static_cast<Real>(p.D_v);
+-    const Real feed = static_cast<Real>(p.F);
+-    const Real kill = static_cast<Real>(p.k);
+-    const Real dt = static_cast<Real>(p.dt);
+-    const Real dx = static_cast<Real>(p.dx);
+-    const Real one = static_cast<Real>(1);
+-    const std::size_t count = static_cast<std::size_t>(nx) * ny * nz;
+-    std::unique_ptr<Real[]> du(new Real[count]);
+-    std::unique_ptr<Real[]> dv(new Real[count]);
+-    threads_for(1, nz - 1, [&](int z) {
+-        for (int y = 1; y < ny - 1; ++y) {
+-            for (int x = 1; x < nx - 1; ++x) {
+-                const std::size_t i = field_index(x, y, z, nx, ny);
+-                const Real lap_u = laplacian(u, x, y, z, dx, nx, ny);
+-                const Real lap_v = laplacian(v, x, y, z, dx, nx, ny);
+-                const Real uvv = u[i] * (v[i] * v[i]);
+-                du[i] = d_u * lap_u - uvv + feed * (one - u[i]);
+-                dv[i] = d_v * lap_v + uvv - (feed + kill) * v[i];
++struct Layout {
++    Real* u;
++    Real* v;
++    std::size_t sy, sz;
++    std::size_t at(int y, int z) const { return sy * static_cast<std::size_t>(y) + sz * static_cast<std::size_t>(z); }
++};
++
++template <typename Real, int Mode, bool UnitDt>
++inline void run_impl(Real* u, Real* v, int nx, int ny, int nz, const Coeffs<Real>& c, int steps) {
++    typedef typename VecOf<Real>::type V;
++    const Consts<Real> ks{c.d_u, c.d_v, c.feed, c.fk, c.dt, c.inv_dx, c.dx, static_cast<Real>(1), static_cast<Real>(2)};
++    const Consts<V> kv{VecOf<Real>::splat(c.d_u), VecOf<Real>::splat(c.d_v), VecOf<Real>::splat(c.feed),
++                       VecOf<Real>::splat(c.fk), VecOf<Real>::splat(c.dt), VecOf<Real>::splat(c.inv_dx),
++                       VecOf<Real>::splat(c.dx), VecOf<Real>::splat(static_cast<Real>(1)),
++                       VecOf<Real>::splat(static_cast<Real>(2))};
++
++    // Caller layout, and the internal layout: each (y, z) row holds the U row
++    // then the V row, each padded to whole cache lines; planes get an extra
++    // line when their size is a large power-of-two multiple (cache aliasing).
++    const Layout<Real> user{u, v, static_cast<std::size_t>(nx), static_cast<std::size_t>(nx) * ny};
++    const std::size_t line = 128 / sizeof(Real);
++    const std::size_t L = (static_cast<std::size_t>(nx) + line - 1) / line * line;
++    const std::size_t psy = 2 * L;
++    std::size_t psz = psy * static_cast<std::size_t>(ny);
++    if ((psz * sizeof(Real)) % 4096 == 0) psz += line;
++    const std::size_t total = psz * static_cast<std::size_t>(nz) + line;
++    Real* const base = static_cast<Real*>(scratch_bytes((2 * total + 8 * line) * sizeof(Real)));
++    const Layout<Real> pbuf[2] = {
++        {base, base + L, psy, psz},
++        {base + total + 3 * line, base + total + 3 * line + L, psy, psz},
++    };
++
++    // Step s reads layout src(s) and writes dst(s). Step 0 reads the caller's
++    // arrays; with two or more steps the last step writes them back, which is
++    // safe because every step-0 read of those planes finished before (the
++    // dependency chain below covers it). One step goes through pbuf[1].
++    const bool direct_out = steps >= 2;
++    auto src_of = [&](int s) -> const Layout<Real>& { return s == 0 ? user : pbuf[s & 1]; };
++    auto dst_of = [&](int s) -> const Layout<Real>& {
++        return (direct_out && s == steps - 1) ? user : pbuf[(s + 1) & 1];
++    };
++
++    const int n = nx - 2;
++    const int team = std::max(1, cpu_thread_team().size());
++
++    // Task (s, b) covers interior planes [1 + b*thick, 1 + (b+1)*thick). It
++    // reads slabs b-1..b+1 of src(s) and writes slab b of dst(s). It may run
++    // once step s-1 has finished slabs b-1, b, b+1: that is the read after
++    // write on src(s), and also the write after read on dst(s), whose last
++    // readers are exactly those three step s-1 tasks. done[b] counts finished
++    // steps on slab b; neighbouring slabs never differ by more than one.
++    const int interior = nz - 2;
++    const int plane_cells = (nx - 2) * (ny - 2);
++    int thick = tune("GS_THICK", 0);
++    if (thick <= 0) thick = plane_cells >= 6000 ? 1 : 2;
++    thick = std::max(1, std::min(interior, thick));
++    const int nb = (interior + thick - 1) / thick;
++    const int depth = std::max(1, tune("GS_DEPTH", 8));  // steps per pass
++    const int skew = std::max(1, tune("GS_SKEW", 3));    // slab lag between consecutive steps
++    // Ticket order: passes of `depth` steps; inside a pass, skewed diagonals
++    // key = b + skew*j (j = step within the pass), oldest step first. Every
++    // dependency of a task has a smaller ticket, so claiming tickets in order
++    // and then waiting on dependencies cannot deadlock.
++    std::vector<int> order;
++    order.reserve(static_cast<std::size_t>(steps) * nb * 2);
++    for (int s0 = 0; s0 < steps; s0 += depth) {
++        const int kp = std::min(depth, steps - s0);
++        for (int key = 0; key <= (nb - 1) + skew * (kp - 1); ++key) {
++            for (int j = 0; j < kp; ++j) {
++                const int b = key - skew * j;
++                if (b >= 0 && b < nb) {
++                    order.push_back(s0 + j);
++                    order.push_back(b);
++                }
+             }
+         }
+-    });
+-    threads_for(1, nz - 1, [&](int z) {
+-        for (int y = 1; y < ny - 1; ++y) {
+-            for (int x = 1; x < nx - 1; ++x) {
+-                const std::size_t i = field_index(x, y, z, nx, ny);
+-                u[i] += du[i] * dt;
+-                v[i] += dv[i] * dt;
++    }
++    const int tasks = static_cast<int>(order.size() / 2);
++    std::unique_ptr<PaddedInt[]> done_storage(new PaddedInt[nb + 2]);
++    PaddedInt* const done = done_storage.get() + 1;
++    done[-1].value.store(1 << 30, std::memory_order_relaxed);
++    done[nb].value.store(1 << 30, std::memory_order_relaxed);
++    for (int b = 0; b < nb; ++b) done[b].value.store(0, std::memory_order_relaxed);
++    PaddedInt ticket;
++    SpinBarrier barrier(team);
++
++    threads_for(0, team, [&](int tid) {
++        // Ghost cells of both internal buffers take the caller's ghost values.
++        for (int z = tid; z < nz; z += team) {
++            const bool face = z == 0 || z == nz - 1;
++            for (int y = 0; y < ny; ++y) {
++                const std::size_t g = user.at(y, z);
++                for (int k = 0; k < 2; ++k) {
++                    const std::size_t o = pbuf[k].at(y, z);
++                    if (face || y == 0 || y == ny - 1) {
++                        std::memcpy(pbuf[k].u + o, u + g, sizeof(Real) * nx);
++                        std::memcpy(pbuf[k].v + o, v + g, sizeof(Real) * nx);
++                    } else {
++                        pbuf[k].u[o] = u[g];
++                        pbuf[k].v[o] = v[g];
++                        pbuf[k].u[o + nx - 1] = u[g + nx - 1];
++                        pbuf[k].v[o + nx - 1] = v[g + nx - 1];
++                    }
++                }
++            }
++        }
++        barrier.wait();
++        for (;;) {
++            const int t = ticket.value.fetch_add(1, std::memory_order_relaxed);
++            if (t >= tasks) break;
++            const int s = order[2 * static_cast<std::size_t>(t)];
++            const int b = order[2 * static_cast<std::size_t>(t) + 1];
++            for (int nbh = -1; nbh <= 1; ++nbh) {
++                const std::atomic<int>& d = done[b + nbh].value;
++                if (d.load(std::memory_order_acquire) < s) {
++                    int spins = 0;
++                    while (d.load(std::memory_order_acquire) < s) spin_pause(spins);
++                }
++            }
++            const Layout<Real>& src = src_of(s);
++            const Layout<Real>& dst = dst_of(s);
++            const int z0 = 1 + b * thick;
++            const int z1 = std::min(nz - 1, z0 + thick);
++            // y outer, z inner: the rows a slab needs from its z neighbours stay
++            // in L1 across the slab.
++            for (int y = 1; y < ny - 1; ++y) {
++                for (int z = z0; z < z1; ++z) {
++                    const std::size_t i = src.at(y, z) + 1;
++                    const std::size_t o = dst.at(y, z) + 1;
++                    row_kernel<Real, Mode, UnitDt>(src.u + i, src.v + i, dst.u + o, dst.v + o, src.sy, src.sz, n, kv,
++                                                   ks);
++                }
++            }
++            done[b].value.store(s + 1, std::memory_order_release);
++        }
++        if (!direct_out) {
++            barrier.wait();
++            const Layout<Real>& fin = pbuf[steps & 1];
++            for (int z = 1 + tid; z < nz - 1; z += team) {
++                for (int y = 1; y < ny - 1; ++y) {
++                    std::memcpy(u + user.at(y, z) + 1, fin.u + fin.at(y, z) + 1, sizeof(Real) * n);
++                    std::memcpy(v + user.at(y, z) + 1, fin.v + fin.at(y, z) + 1, sizeof(Real) * n);
++                }
+             }
+         }
+     });
+@@ -56,8 +350,35 @@ inline void calculate(Real* u, Real* v, const GrayScottParams& p, int nx, int ny
+ 
+ template <typename Real>
+ inline void run_buffer(Real* u, Real* v, int nx, int ny, int nz, const GrayScottParams& p, int steps) {
+-    for (int step = 0; step < steps; ++step) {
+-        calculate(u, v, p, nx, ny, nz);
++    if (steps <= 0 || nx < 3 || ny < 3 || nz < 3) return;
++    Coeffs<Real> c;
++    c.d_u = static_cast<Real>(p.D_u);
++    c.d_v = static_cast<Real>(p.D_v);
++    c.feed = static_cast<Real>(p.F);
++    c.fk = c.feed + static_cast<Real>(p.k);
++    c.dt = static_cast<Real>(p.dt);
++    c.dx = static_cast<Real>(p.dx);
++    c.inv_dx = static_cast<Real>(1) / c.dx;
++    int mode = kDxDivide;
++    if (c.dx == static_cast<Real>(1)) {
++        mode = kDxOne;
++    } else if (std::isfinite(c.dx) && c.dx != static_cast<Real>(0)) {
++        int e = 0;
++        const Real m = std::frexp(c.dx, &e);
++        // Power of two whose reciprocal is a normal number: a/dx == a*(1/dx).
++        if ((m == static_cast<Real>(0.5) || m == static_cast<Real>(-0.5)) &&
++            std::fpclassify(c.inv_dx) == FP_NORMAL && c.inv_dx * c.dx == static_cast<Real>(1)) {
++            mode = kDxRecip;
++        }
++    }
++    const bool unit_dt = c.dt == static_cast<Real>(1);
++    switch (mode * 2 + (unit_dt ? 1 : 0)) {
++        case 0: run_impl<Real, kDxOne, false>(u, v, nx, ny, nz, c, steps); break;
++        case 1: run_impl<Real, kDxOne, true>(u, v, nx, ny, nz, c, steps); break;
++        case 2: run_impl<Real, kDxRecip, false>(u, v, nx, ny, nz, c, steps); break;
++        case 3: run_impl<Real, kDxRecip, true>(u, v, nx, ny, nz, c, steps); break;
++        case 4: run_impl<Real, kDxDivide, false>(u, v, nx, ny, nz, c, steps); break;
++        default: run_impl<Real, kDxDivide, true>(u, v, nx, ny, nz, c, steps); break;
+     }
+ }
+ 

@@ -1,0 +1,59 @@
+{
+  "baseline_commit": "3800d90fd6fcbd61c7291ff9a2be921c4b958821",
+  "candidate_id": "gray-scott-julia-backends-v2-julia-cuda-opus-5.5-r1-i3-4ca2e0255c20",
+  "created_at": "2026-11-01T18:39:27.242271Z",
+  "evaluation": {
+    "atol": 2e-05,
+    "correctness_dtypes": [
+      "Float32",
+      "Float64"
+    ],
+    "correctness_shapes": [
+      [
+        31,
+        29
+      ],
+      [
+        64,
+        64
+      ],
+      [
+        127,
+        65
+      ]
+    ],
+    "dtype": "Float32",
+    "float64_atol": 1e-12,
+    "float64_rtol": 1e-10,
+    "max_regression_fraction": 0.03,
+    "min_relative_improvement": 0.05,
+    "performance_shapes": [
+      [
+        1024,
+        1024
+      ],
+      [
+        2048,
+        2048
+      ],
+      [
+        4096,
+        4096
+      ]
+    ],
+    "repetitions": 3,
+    "rtol": 0.0002,
+    "steps": 1000,
+    "warmups": 1
+  },
+  "iteration": 3,
+  "language": "julia-cuda",
+  "parent_candidate_id": "gray-scott-julia-backends-v2-julia-cuda-opus-5.5-r1-i2-9730174d7c17",
+  "patch_file": "candidate.patch",
+  "patch_sha256": "4ca2e0255c207e7e52a7966ea061ab421c4d5dcaf6a59340e42245bf72715226",
+  "prompt_sha256": "45a0978c35b70a419832a3c741fe617a7d0dd572424c85118d7982f53eb3de00",
+  "schema_version": "2.1",
+  "study_hash": "aa6933a0be0284a9140d90d1b821f8bdb32ecf7f348cdee77b10b024c3d856cf",
+  "task_version": "gray-scott-2d-five-point-v1",
+  "trial_id": "gray-scott-julia-backends-v2-julia-cuda-opus-5.5-r1"
+}

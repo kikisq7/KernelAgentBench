@@ -1,0 +1,144 @@
+diff --git a/python/gray_scott/cpu/candidate.py b/python/gray_scott/cpu/candidate.py
+index f40a9fe..17a0c73 100644
+--- a/python/gray_scott/cpu/candidate.py
++++ b/python/gray_scott/cpu/candidate.py
+@@ -11,52 +11,106 @@ import numpy as np
+ from numba import njit, prange
+ 
+ 
+-@njit
+-def laplacian(A, x, y, dx):
+-    DAx = (A[y, x - 1] - (2 * A[y, x]) + A[y, x + 1]) / dx
+-    DAy = (A[y - 1, x] - (2 * A[y, x]) + A[y + 1, x]) / dx
+-    return DAx + DAy
+-
+-
+-@njit(parallel=True)
+-def calculate_gs_cpu_mt(U, V, D_u, D_v, F, k, dt, dx, nx, ny):
+-    # Allocate U and V temporaries for updates
+-    DU = np.empty((ny, nx))
+-    DV = np.empty((ny, nx))
+-
+-    # Compute diffusion and concentration fields changes
+-    for y in prange(1, ny - 1):
+-        for x in range(1, nx - 1):
+-            # Compute diffusion
+-            ΔU = laplacian(U, x, y, dx)
+-            ΔV = laplacian(V, x, y, dx)
+-
+-            # Compute concentration fields changes
+-            UVV = U[y, x] * (V[y, x] ** 2)
+-            DU[y, x] = D_u * ΔU - UVV + F * (1 - U[y, x])
+-            DV[y, x] = D_v * ΔV + UVV - (F + k) * V[y, x]
+-
+-    # Update concentration fields
+-    for y in prange(1, ny - 1):
+-        for x in range(1, nx - 1):
+-            U[y, x] += DU[y, x] * dt
+-            V[y, x] += DV[y, x] * dt
++@njit(cache=True, nogil=True)
++def _copy_ghosts(src_U, src_V, dst_U, dst_V, nx, ny):
++    for x in range(nx):
++        dst_U[0, x] = src_U[0, x]
++        dst_U[ny - 1, x] = src_U[ny - 1, x]
++        dst_V[0, x] = src_V[0, x]
++        dst_V[ny - 1, x] = src_V[ny - 1, x]
++    for y in range(ny):
++        dst_U[y, 0] = src_U[y, 0]
++        dst_U[y, nx - 1] = src_U[y, nx - 1]
++        dst_V[y, 0] = src_V[y, 0]
++        dst_V[y, nx - 1] = src_V[y, nx - 1]
++
++
++@njit(parallel=True, cache=True, boundscheck=False, nogil=True)
++def gray_scott_steps(
++    U,
++    V,
++    U_alt,
++    V_alt,
++    D_u,
++    D_v,
++    F,
++    k,
++    dt,
++    dx,
++    nx,
++    ny,
++    steps,
++):
++    inv_dx = 1.0 / dx
++    du_scale = D_u * inv_dx
++    dv_scale = D_v * inv_dx
++    Fk = F + k
++    cur_U, cur_V = U, V
++    nxt_U, nxt_V = U_alt, V_alt
++    for _ in range(steps):
++        for y in prange(1, ny - 1):
++            ym = y - 1
++            yp = y + 1
++            for x in range(1, nx - 1):
++                u = cur_U[y, x]
++                v = cur_V[y, x]
++                lap_u = (
++                    cur_U[y, x - 1]
++                    + cur_U[y, x + 1]
++                    + cur_U[ym, x]
++                    + cur_U[yp, x]
++                    - 4.0 * u
++                )
++                lap_v = (
++                    cur_V[y, x - 1]
++                    + cur_V[y, x + 1]
++                    + cur_V[ym, x]
++                    + cur_V[yp, x]
++                    - 4.0 * v
++                )
++                uvv = u * (v * v)
++                nxt_U[y, x] = u + dt * (du_scale * lap_u - uvv + F * (1.0 - u))
++                nxt_V[y, x] = v + dt * (dv_scale * lap_v + uvv - Fk * v)
++        _copy_ghosts(cur_U, cur_V, nxt_U, nxt_V, nx, ny)
++        cur_U, cur_V, nxt_U, nxt_V = nxt_U, nxt_V, cur_U, cur_V
++    if steps % 2 == 1:
++        for y in prange(ny):
++            for x in range(nx):
++                U[y, x] = U_alt[y, x]
++                V[y, x] = V_alt[y, x]
+ 
+ 
+ @dataclass
+ class CandidateState:
+     U: np.ndarray
+     V: np.ndarray
++    U_alt: np.ndarray
++    V_alt: np.ndarray
+ 
+ 
+ def prepare_candidate(U: np.ndarray, V: np.ndarray) -> CandidateState:
+-    return CandidateState(U.copy(), V.copy())
++    u = U.copy()
++    v = V.copy()
++    return CandidateState(u, v, np.empty_like(u), np.empty_like(v))
+ 
+ 
+ def run_candidate(state: CandidateState, p, steps: int) -> CandidateState:
+     ny, nx = state.U.shape
+-    for _ in range(steps):
+-        calculate_gs_cpu_mt(state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dt, p.dx, nx, ny)
++    gray_scott_steps(
++        state.U,
++        state.V,
++        state.U_alt,
++        state.V_alt,
++        p.D_u,
++        p.D_v,
++        p.F,
++        p.k,
++        p.dt,
++        p.dx,
++        nx,
++        ny,
++        steps,
++    )
+     return state
+ 
+ 

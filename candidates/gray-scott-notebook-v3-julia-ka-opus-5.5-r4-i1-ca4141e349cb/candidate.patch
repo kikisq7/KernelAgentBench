@@ -1,0 +1,228 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index 7ae570d..5b9047d 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -1,53 +1,144 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized candidate: fused, temporally blocked Gray-Scott update.
++#
++# * One kernel does the whole update (no DU/DV round trip through global memory).
++# * Each launch advances up to HALO timesteps. A workgroup loads a TX x TY tile of
++#   U and V (its output block plus a HALO-wide ring), then repeats the explicit
++#   step HALO times on the tile in local memory, recomputing the halo redundantly.
++#   After s sub-steps the cells at least s cells away from the tile edge are exact
++#   step-(n+s) values, so the inner (TX-2*HALO) x (TY-2*HALO) block is written out.
++#   Every new value is still computed only from the previous step's values.
++# * Global fields ping-pong between two buffers. Both buffers start with the
++#   initial ghost ring, and the kernel never writes ghost cells, so the ring stays
++#   fixed.
++# * Each work-item owns R vertically consecutive cells and keeps them in private
++#   registers across sub-steps. Vertical neighbours inside the strip come from
++#   registers. Horizontal neighbours and the strip ends come from local memory.
++#
++# Only portable KernelAbstractions features are used (@localmem, @private,
++# @synchronize outside divergent branches), so it runs on CPU(), CUDABackend()
++# and ROCBackend().
+ 
+ using KernelAbstractions
++using Base.Cartesian: @nexprs
+ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
+-end
++# Workgroup is BX x BY work-items; each work-item owns R consecutive rows.
++# R is also spelled as the literal 8 in the @nexprs calls below; keep them in sync.
++const BX = 64
++const BY = 4
++const R = 8
++const TX = BX            # tile width  (x, contiguous)
++const TY = BY * R        # tile height (y)
++const HALO = 4           # timesteps fused per launch == halo width
++const OX = TX - 2 * HALO # output block width
++const OY = TY - 2 * HALO # output block height
+ 
+-@kernel function calculate_gs_ka!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x, y = @index(Global, NTuple)
++@kernel function gs_multistep_ka!(
++    Uo, Vo, @Const(Ui), @Const(Vi), D_u, D_v, F, Fk, dt, inv_dx, nx, ny, nsub,
++)
++    gx, gy = @index(Group, NTuple)
++    lx, ly = @index(Local, NTuple)
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
++    su = @localmem eltype(Uo) (TX, TY)
++    sv = @localmem eltype(Uo) (TX, TY)
++    u = @private eltype(Uo) (R,)
++    v = @private eltype(Uo) (R,)
+ 
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++    # Load the tile (with halo) into registers. Cells outside the grid are never
++    # read by an updated cell (only ghost cells border them), so they get zero.
++    X = (gx - 1) * OX + 1 - HALO + lx
++    xin = (1 <= X) & (X <= nx)
++    @nexprs 8 r -> begin
++        Y = (gy - 1) * OY + 1 - HALO + (ly - 1) * R + r
++        if xin & (1 <= Y) & (Y <= ny)
++            @inbounds u[r] = Ui[X, Y]
++            @inbounds v[r] = Vi[X, Y]
++        else
++            u[r] = zero(eltype(Uo))
++            v[r] = zero(eltype(Uo))
++        end
+     end
+-end
+ 
+-@kernel function update_gs_ka!(U, V, DU, DV, dt, nx, ny)
+-    x, y = @index(Global, NTuple)
++    for s in 1:nsub
++        # Publish this step's values to the workgroup.
++        @nexprs 8 r -> begin
++            row = (ly - 1) * R + r
++            @inbounds su[lx, row] = u[r]
++            @inbounds sv[lx, row] = v[r]
++        end
++        @synchronize
++
++        # Only cells at least s away from the tile edge can still be correct after
++        # this sub-step; the rest are never needed and are left untouched.
++        X = (gx - 1) * OX + 1 - HALO + lx
++        xok = (s < lx) & (lx <= TX - s) & (1 < X) & (X < nx)
++        if xok
++            row0 = (ly - 1) * R
++            # Values just above / below this work-item's strip (old step values).
++            pu = zero(eltype(Uo))
++            pv = zero(eltype(Uo))
++            if row0 >= 1
++                @inbounds pu = su[lx, row0]
++                @inbounds pv = sv[lx, row0]
++            end
++            bu = zero(eltype(Uo))
++            bv = zero(eltype(Uo))
++            if row0 + R + 1 <= TY
++                @inbounds bu = su[lx, row0 + R + 1]
++                @inbounds bv = sv[lx, row0 + R + 1]
++            end
++            @nexprs 8 r -> begin
++                row = row0 + r
++                Y = (gy - 1) * OY + 1 - HALO + row
++                cu = u[r]
++                cv = v[r]
++                du = r < R ? u[min(r + 1, R)] : bu
++                dv = r < R ? v[min(r + 1, R)] : bv
++                if (s < row) & (row <= TY - s) & (1 < Y) & (Y < ny)
++                    @inbounds lu = su[lx - 1, row]
++                    @inbounds ru = su[lx + 1, row]
++                    @inbounds lv = sv[lx - 1, row]
++                    @inbounds rv = sv[lx + 1, row]
++                    # Five-point Laplacian, same operations as the baseline.
++                    ΔU = ((lu - 2 * cu + ru) + (pu - 2 * cu + du)) * inv_dx
++                    ΔV = ((lv - 2 * cv + rv) + (pv - 2 * cv + dv)) * inv_dx
++                    UVV = cu * (cv * cv)
++                    DU = D_u * ΔU - UVV + F * (1 - cu)
++                    DV = D_v * ΔV + UVV - Fk * cv
++                    u[r] = cu + DU * dt
++                    v[r] = cv + DV * dt
++                end
++                pu = cu
++                pv = cv
++            end
++        end
++        @synchronize
++    end
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
++    # Write the exact inner block (interior cells only) to the output buffers.
++    X = (gx - 1) * OX + 1 - HALO + lx
++    if (HALO < lx) & (lx <= TX - HALO) & (1 < X) & (X < nx)
++        @nexprs 8 r -> begin
++            row = (ly - 1) * R + r
++            Y = (gy - 1) * OY + 1 - HALO + row
++            if (HALO < row) & (row <= TY - HALO) & (1 < Y) & (Y < ny)
++                @inbounds Uo[X, Y] = u[r]
++                @inbounds Vo[X, Y] = v[r]
++            end
++        end
+     end
+ end
+ 
+-struct CandidateState{B,A}
++mutable struct CandidateState{B,A}
+     backend::B
+-    U::A
++    U::A   # current fields
+     V::A
+-    DU::A
+-    DV::A
++    U2::A  # scratch (next) fields; ghost ring identical to U/V
++    V2::A
+ end
+ 
+ function prepare_candidate(
+@@ -55,25 +146,35 @@ function prepare_candidate(
+     V::AbstractMatrix{Float64};
+     backend=select_backend(),
+ )
+-    # Transfer to the GPU
++    # Transfer to the device. Both ping-pong buffers carry the fixed ghost ring.
+     U_gpu = to_device(backend, U)
+     V_gpu = to_device(backend, V)
+-    DU = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    DV = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    return CandidateState(backend, U_gpu, V_gpu, DU, DV)
++    U2 = to_device(backend, U)
++    V2 = to_device(backend, V)
++    return CandidateState(backend, U_gpu, V_gpu, U2, V2)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    # Compile KA kernels
+-    calculate! = calculate_gs_ka!(state.backend, (16, 16))
+-    update! = update_gs_ka!(state.backend, (16, 16))
+-    for _ in 1:steps
+-        calculate!(
+-            state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny;
+-            ndrange=(nx, ny),
++    T = eltype(state.U)
++    D_u, D_v, F, dt = T(p.D_u), T(p.D_v), T(p.F), T(p.dt)
++    Fk = T(p.F + p.k)
++    inv_dx = one(T) / T(p.dx)
++    ngx = cld(max(nx - 2, 1), OX)
++    ngy = cld(max(ny - 2, 1), OY)
++    ndrange = (ngx * BX, ngy * BY)
++    kernel! = gs_multistep_ka!(state.backend, (BX, BY))
++    remaining = steps
++    while remaining > 0
++        nsub = min(remaining, HALO)
++        kernel!(
++            state.U2, state.V2, state.U, state.V,
++            D_u, D_v, F, Fk, dt, inv_dx, nx, ny, nsub;
++            ndrange=ndrange,
+         )
+-        update!(state.U, state.V, state.DU, state.DV, p.dt, nx, ny; ndrange=(nx, ny))
++        state.U, state.U2 = state.U2, state.U
++        state.V, state.V2 = state.V2, state.V
++        remaining -= nsub
+     end
+     KernelAbstractions.synchronize(state.backend)
+     return state

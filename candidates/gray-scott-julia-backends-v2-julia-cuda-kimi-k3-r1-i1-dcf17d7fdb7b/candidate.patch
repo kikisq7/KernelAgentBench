@@ -1,0 +1,252 @@
+diff --git a/kernels/gray_scott/cuda/candidate.jl b/kernels/gray_scott/cuda/candidate.jl
+index d04d218..50c84f3 100644
+--- a/kernels/gray_scott/cuda/candidate.jl
++++ b/kernels/gray_scott/cuda/candidate.jl
+@@ -5,7 +5,21 @@ using CUDA
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+ # This file is the only source file coding agents may edit for the CUDA.jl backend.
+-# The initial candidate intentionally matches the trusted corrected baseline.
++#
++# Optimization: shared-memory time tiling. Each thread block advances a
++# GS_TILE x GS_TILE patch of interior cells by up to GS_STEPS timesteps per
++# kernel launch, staging the (GS_TILE + 2*GS_STEPS)^2 halo region in shared
++# memory and ping-ponging between two shared buffers. The update rule,
++# stencil, boundary handling, and floating-point operation order are kept
++# identical to the trusted baseline (every value that reaches global memory
++# is produced by the same expression from the same inputs), so results match
++# the baseline bitwise while global-memory traffic and kernel-launch overhead
++# shrink by roughly GS_STEPSx.
++#
++# Boundary cells (first/last row and column) are never written by the kernel;
++# they stay fixed at their initial values in every buffer, exactly as in the
++# baseline. Global boundary cells that fall inside a block's halo are constant
++# for all time, so they are staged once into both shared buffers at load time.
+ mutable struct CandidateState{A}
+     u::A
+     v::A
+@@ -18,44 +32,199 @@ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<
+     return CandidateState(u_gpu, v_gpu, copy(u_gpu), copy(v_gpu))
+ end
+ 
+-function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
+-    y = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    x = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-    height, width = size(u)
+-    if 1 < y < height && 1 < x < width
+-        u_center = u[y, x]
+-        v_center = v[y, x]
+-        lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                4 * u_center
+-        lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                4 * v_center
+-        reaction = u_center * v_center * v_center
+-        u_next[y, x] = u_center +
+-                       dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
+-        v_next[y, x] = v_center +
+-                       dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++const GS_TILE = 24                      # interior cells per block along each axis
++const GS_STEPS = 4                      # timesteps fused per kernel launch
++const GS_SMEM = GS_TILE + 2 * GS_STEPS  # shared-memory tile extent (32)
++
++# Single-cell Gray-Scott update. Argument order and expression trees match the
++# baseline kernel exactly so results are bit-for-bit identical.
++@inline function gray_scott_update(
++    u_center, u_ym, u_yp, u_xm, u_xp,
++    v_center, v_ym, v_yp, v_xm, v_xp,
++    diffusion_u, diffusion_v, feed, kill, dt,
++)
++    lap_u = u_ym + u_yp + u_xm + u_xp - 4 * u_center
++    lap_v = v_ym + v_yp + v_xm + v_xp - 4 * v_center
++    reaction = u_center * v_center * v_center
++    u_new = u_center +
++            dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
++    v_new = v_center +
++            dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++    return u_new, v_new
++end
++
++# Advance the shared-memory cells in [ly_lo:ly_hi] x [lx_lo:lx_hi] by one
++# substep, reading from src_*/ writing to dst_*. Each block strides the region
++# with its GS_TILE x GS_TILE threads.
++@inline function tile_substep!(
++    dst_u, dst_v, src_u, src_v,
++    ly_lo, ly_hi, lx_lo, lx_hi, ty, tx, tile,
++    diffusion_u, diffusion_v, feed, kill, dt,
++)
++    ly = ly_lo - Int32(1) + ty
++    while ly <= ly_hi
++        lx = lx_lo - Int32(1) + tx
++        while lx <= lx_hi
++            u_new, v_new = @inbounds gray_scott_update(
++                src_u[ly, lx],
++                src_u[ly - 1, lx], src_u[ly + 1, lx],
++                src_u[ly, lx - 1], src_u[ly, lx + 1],
++                src_v[ly, lx],
++                src_v[ly - 1, lx], src_v[ly + 1, lx],
++                src_v[ly, lx - 1], src_v[ly, lx + 1],
++                diffusion_u, diffusion_v, feed, kill, dt,
++            )
++            @inbounds dst_u[ly, lx] = u_new
++            @inbounds dst_v[ly, lx] = v_new
++            lx += tile
++        end
++        ly += tile
++    end
++    return nothing
++end
++
++# Final substep: each thread advances exactly its own tile cell and stores the
++# result to global memory. Only interior cells of this block's tile are
++# written, so tiles stay disjoint across blocks.
++@inline function tile_output!(
++    u_next, v_next, src_u, src_v,
++    tile_y0, tile_x0, height, width, ty, tx,
++    diffusion_u, diffusion_v, feed, kill, dt,
++)
++    gy = tile_y0 + ty - Int32(1)
++    gx = tile_x0 + tx - Int32(1)
++    if gy <= height - Int32(1) && gx <= width - Int32(1)
++        cy = Int32(GS_STEPS) + ty
++        cx = Int32(GS_STEPS) + tx
++        u_new, v_new = @inbounds gray_scott_update(
++            src_u[cy, cx],
++            src_u[cy - 1, cx], src_u[cy + 1, cx],
++            src_u[cy, cx - 1], src_u[cy, cx + 1],
++            src_v[cy, cx],
++            src_v[cy - 1, cx], src_v[cy + 1, cx],
++            src_v[cy, cx - 1], src_v[cy, cx + 1],
++            diffusion_u, diffusion_v, feed, kill, dt,
++        )
++        @inbounds u_next[gy, gx] = u_new
++        @inbounds v_next[gy, gx] = v_new
++    end
++    return nothing
++end
++
++function candidate_kernel!(u_next, v_next, u, v,
++                           diffusion_u, diffusion_v, feed, kill, dt, nsteps)
++    T = eltype(u)
++    su0 = CuStaticSharedArray(T, (GS_SMEM, GS_SMEM))
++    su1 = CuStaticSharedArray(T, (GS_SMEM, GS_SMEM))
++    sv0 = CuStaticSharedArray(T, (GS_SMEM, GS_SMEM))
++    sv1 = CuStaticSharedArray(T, (GS_SMEM, GS_SMEM))
++
++    height = unsafe_trunc(Int32, size(u, 1))
++    width = unsafe_trunc(Int32, size(u, 2))
++    tile = Int32(GS_TILE)
++    smem = Int32(GS_SMEM)
++    ns = unsafe_trunc(Int32, nsteps)
++
++    ty = unsafe_trunc(Int32, threadIdx().x)  # fast axis (rows, column-major coalesced)
++    tx = unsafe_trunc(Int32, threadIdx().y)
++    tile_y0 = (unsafe_trunc(Int32, blockIdx().x) - Int32(1)) * tile + Int32(2)
++    tile_x0 = (unsafe_trunc(Int32, blockIdx().y) - Int32(1)) * tile + Int32(2)
++    gy0 = tile_y0 - Int32(GS_STEPS)  # global row of shared cell (1, .)
++    gx0 = tile_x0 - Int32(GS_STEPS)
++
++    # Stage the halo region into shared memory, clipped to the valid array
++    # region. Cells on the global boundary are constant in time, so they are
++    # also pre-staged into the second buffer pair.
++    ly = ty
++    while ly <= smem
++        gy = gy0 + ly - Int32(1)
++        if Int32(1) <= gy <= height
++            lx = tx
++            while lx <= smem
++                gx = gx0 + lx - Int32(1)
++                if Int32(1) <= gx <= width
++                    u_center = @inbounds u[gy, gx]
++                    v_center = @inbounds v[gy, gx]
++                    @inbounds su0[ly, lx] = u_center
++                    @inbounds sv0[ly, lx] = v_center
++                    if gy == Int32(1) || gy == height || gx == Int32(1) || gx == width
++                        @inbounds su1[ly, lx] = u_center
++                        @inbounds sv1[ly, lx] = v_center
++                    end
++                end
++                lx += tile
++            end
++        end
++        ly += tile
++    end
++    sync_threads()
++
++    t = Int32(1)
++    while t <= ns
++        if t == ns
++            # Final substep writes this block's interior tile to global memory.
++            if isodd(t)
++                tile_output!(u_next, v_next, su0, sv0,
++                             tile_y0, tile_x0, height, width, ty, tx,
++                             diffusion_u, diffusion_v, feed, kill, dt)
++            else
++                tile_output!(u_next, v_next, su1, sv1,
++                             tile_y0, tile_x0, height, width, ty, tx,
++                             diffusion_u, diffusion_v, feed, kill, dt)
++            end
++        else
++            # Local shared-memory bounds of the cells advanced at substep t.
++            # Sides touching the global boundary do not shrink because the
++            # boundary values are constant and always available.
++            ly_lo = gy0 <= Int32(1) ? Int32(3) - gy0 : t + Int32(1)
++            ly_hi = gy0 + smem - Int32(1) >= height ? height - gy0 : smem - t
++            lx_lo = gx0 <= Int32(1) ? Int32(3) - gx0 : t + Int32(1)
++            lx_hi = gx0 + smem - Int32(1) >= width ? width - gx0 : smem - t
++            if isodd(t)
++                tile_substep!(su1, sv1, su0, sv0,
++                              ly_lo, ly_hi, lx_lo, lx_hi, ty, tx, tile,
++                              diffusion_u, diffusion_v, feed, kill, dt)
++            else
++                tile_substep!(su0, sv0, su1, sv1,
++                              ly_lo, ly_hi, lx_lo, lx_hi, ty, tx, tile,
++                              diffusion_u, diffusion_v, feed, kill, dt)
++            end
++            sync_threads()
++        end
++        t += Int32(1)
+     end
+     return
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    threads = (16, 16)
+-    blocks = cld.(size(state.u), threads)
+-    for _ in 1:steps
++    height, width = size(state.u)
++    threads = (GS_TILE, GS_TILE)
++    blocks = (cld(height - 2, GS_TILE), cld(width - 2, GS_TILE))
++    u, v = state.u, state.v
++    u_next, v_next = state.u_next, state.v_next
++    remaining = steps
++    while remaining > 0
++        nsteps = min(GS_STEPS, remaining)
+         @cuda threads=threads blocks=blocks candidate_kernel!(
+-            state.u_next,
+-            state.v_next,
+-            state.u,
+-            state.v,
++            u_next,
++            v_next,
++            u,
++            v,
+             p.diffusion_u,
+             p.diffusion_v,
+             p.feed,
+             p.kill,
+             p.dt,
++            nsteps,
+         )
+-        state.u, state.u_next = state.u_next, state.u
+-        state.v, state.v_next = state.v_next, state.v
++        u, u_next = u_next, u
++        v, v_next = v_next, v
++        remaining -= nsteps
+     end
++    state.u = u
++    state.v = v
++    state.u_next = u_next
++    state.v_next = v_next
+     return state
+ end
+ 

@@ -1,0 +1,237 @@
+diff --git a/kernels/gray_scott_3d/ka/candidate.jl b/kernels/gray_scott_3d/ka/candidate.jl
+index 8f5f69b..b90317d 100644
+--- a/kernels/gray_scott_3d/ka/candidate.jl
++++ b/kernels/gray_scott_3d/ka/candidate.jl
+@@ -1,66 +1,197 @@
+ module GrayScottCandidate
+ 
+-# Two KernelAbstractions launches per step, workgroup (8, 8, 8). The body is the
+-# portable form of the CUDA kernel: no CUDA intrinsics. Indices are 1-based.
++# Two launches per step. On CUDA, calculate! stages U/V in shared memory for the 7-point stencil;
++# the CPU path uses the same global stencil as the portable reference. update! is x-wide for coalescing.
+ 
+ using KernelAbstractions
+ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, z, dx)
+-    @inbounds d_ax = (A[x - 1, y, z] - (2 * A[x, y, z]) + A[x + 1, y, z]) / dx
+-    @inbounds d_ay = (A[x, y - 1, z] - (2 * A[x, y, z]) + A[x, y + 1, z]) / dx
+-    @inbounds d_az = (A[x, y, z - 1] - (2 * A[x, y, z]) + A[x, y, z + 1]) / dx
+-    return (d_ax + d_ay) + d_az
++const BX = 32
++const BY = 4
++const BZ = 4
++const SX = BX + 2
++const SY = BY + 2
++const SZ = BZ + 2
++const N_SHMEM = SX * SY * SZ
++
++const WORKGROUP_SHMEM = (BX, BY, BZ)
++const WORKGROUP_CALC = (64, 4, 4)
++const WORKGROUP_UPDATE = (64, 8, 2)
++
++@kernel function calculate!(
++        DU, DV, @Const(U), @Const(V), D_u, D_v, F, fk, inv_dx, nx, nxy,
++    )
++    ix, iy, iz = @index(Global, NTuple)
++    x = ix + 1
++    y = iy + 1
++    z = iz + 1
++    idx = x + (y - 1) * nx + (z - 1) * nxy
++    @inbounds begin
++        u_c = U[idx]
++        v_c = V[idx]
++
++        u_xm = U[idx - 1]
++        u_xp = U[idx + 1]
++        u_ym = U[idx - nx]
++        u_yp = U[idx + nx]
++        u_zm = U[idx - nxy]
++        u_zp = U[idx + nxy]
++
++        v_xm = V[idx - 1]
++        v_xp = V[idx + 1]
++        v_ym = V[idx - nx]
++        v_yp = V[idx + nx]
++        v_zm = V[idx - nxy]
++        v_zp = V[idx + nxy]
++
++        lapU = (u_xm + u_xp + u_ym + u_yp + u_zm + u_zp - 6 * u_c) * inv_dx
++        lapV = (v_xm + v_xp + v_ym + v_yp + v_zm + v_zp - 6 * v_c) * inv_dx
++
++        uvv = u_c * (v_c * v_c)
++        DU[idx] = D_u * lapU - uvv + F * (one(eltype(U)) - u_c)
++        DV[idx] = D_v * lapV + uvv - fk * v_c
++    end
+ end
+ 
+-@kernel function calculate!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny, nz)
+-    x, y, z = @index(Global, NTuple)
+-    if (1 < x < nx) && (1 < y < ny) && (1 < z < nz)
+-        ΔU = laplacian(U, x, y, z, dx)
+-        ΔV = laplacian(V, x, y, z, dx)
+-        UVV = @inbounds U[x, y, z] * (V[x, y, z] * V[x, y, z])
+-        @inbounds DU[x, y, z] = D_u * ΔU - UVV + F * (1 - U[x, y, z])
+-        @inbounds DV[x, y, z] = D_v * ΔV + UVV - (F + k) * V[x, y, z]
++@kernel unsafe_indices = true function calculate_shmem!(
++        DU, DV, @Const(U), @Const(V), D_u, D_v, F, fk, inv_dx, nx, nxy,
++        nix, niy, niz,
++    )
++    TU = @localmem eltype(U) (SX, SY, SZ)
++    TV = @localmem eltype(V) (SX, SY, SZ)
++
++    gx, gy, gz = @index(Group, NTuple)
++    lx, ly, lz = @index(Local, NTuple)
++    lid = @index(Local, Linear)
++    nthreads = prod(@groupsize())
++    nloads = (N_SHMEM + nthreads - 1) ÷ nthreads
++
++    @inbounds for round in 0:(nloads - 1)
++        pid = lid + round * nthreads
++        if pid <= N_SHMEM
++            pid0 = pid - 1
++            sz = pid0 ÷ (SX * SY) + 1
++            rem1 = pid0 % (SX * SY)
++            sy = rem1 ÷ SX + 1
++            sx = rem1 % SX + 1
++
++            iix = (gx - 1) * BX + sx - 1
++            iy = (gy - 1) * BY + sy - 1
++            iz = (gz - 1) * BZ + sz - 1
++            idx = (iix + 1) + iy * nx + iz * nxy
++
++            TU[sx, sy, sz] = U[idx]
++            TV[sx, sy, sz] = V[idx]
++        end
++    end
++    @synchronize()
++
++    igx = (gx - 1) * BX + lx
++    igy = (gy - 1) * BY + ly
++    igz = (gz - 1) * BZ + lz
++    if igx <= nix && igy <= niy && igz <= niz
++        @inbounds begin
++            u_c = TU[lx + 1, ly + 1, lz + 1]
++            v_c = TV[lx + 1, ly + 1, lz + 1]
++
++            u_xm = TU[lx, ly + 1, lz + 1]
++            u_xp = TU[lx + 2, ly + 1, lz + 1]
++            u_ym = TU[lx + 1, ly, lz + 1]
++            u_yp = TU[lx + 1, ly + 2, lz + 1]
++            u_zm = TU[lx + 1, ly + 1, lz]
++            u_zp = TU[lx + 1, ly + 1, lz + 2]
++
++            v_xm = TV[lx, ly + 1, lz + 1]
++            v_xp = TV[lx + 2, ly + 1, lz + 1]
++            v_ym = TV[lx + 1, ly, lz + 1]
++            v_yp = TV[lx + 1, ly + 2, lz + 1]
++            v_zm = TV[lx + 1, ly + 1, lz]
++            v_zp = TV[lx + 1, ly + 1, lz + 2]
++
++            lapU = (u_xm + u_xp + u_ym + u_yp + u_zm + u_zp - 6 * u_c) * inv_dx
++            lapV = (v_xm + v_xp + v_ym + v_yp + v_zm + v_zp - 6 * v_c) * inv_dx
++
++            uvv = u_c * (v_c * v_c)
++            x = igx + 1
++            y = igy + 1
++            z = igz + 1
++            idx = x + (y - 1) * nx + (z - 1) * nxy
++            DU[idx] = D_u * lapU - uvv + F * (one(eltype(U)) - u_c)
++            DV[idx] = D_v * lapV + uvv - fk * v_c
++        end
+     end
+ end
+ 
+-@kernel function update!(U, V, DU, DV, dt, nx, ny, nz)
+-    x, y, z = @index(Global, NTuple)
+-    if (1 < x < nx) && (1 < y < ny) && (1 < z < nz)
+-        @inbounds U[x, y, z] += DU[x, y, z] * dt
+-        @inbounds V[x, y, z] += DV[x, y, z] * dt
++@kernel function update!(U, V, @Const(DU), @Const(DV), dt, nx, nxy)
++    ix, iy, iz = @index(Global, NTuple)
++    x = ix + 1
++    y = iy + 1
++    z = iz + 1
++    idx = x + (y - 1) * nx + (z - 1) * nxy
++    @inbounds begin
++        U[idx] += DU[idx] * dt
++        V[idx] += DV[idx] * dt
+     end
+ end
+ 
+-struct CandidateState{B,A}
++struct CandidateState{B,A,C,U}
+     backend::B
+     U::A
+     V::A
+     DU::A
+     DV::A
++    calculate_kernel!::C
++    update_kernel!::U
++    use_shmem::Bool
+ end
+ 
++cuda_backend(backend) =
++    nameof(typeof(backend)) == :CUDABackend
++
+ function prepare_candidate(U::AbstractArray{<:AbstractFloat,3}, V::AbstractArray{<:AbstractFloat,3}; backend=select_backend())
+     U_gpu = to_device(backend, U)
+     V_gpu = to_device(backend, V)
+     DU = KernelAbstractions.allocate(backend, eltype(U), size(U)...)
+     DV = KernelAbstractions.allocate(backend, eltype(U), size(U)...)
+-    return CandidateState(backend, U_gpu, V_gpu, DU, DV)
++    shmem = cuda_backend(backend)
++    if shmem
++        calculate_kernel! = calculate_shmem!(backend, WORKGROUP_SHMEM)
++    else
++        calculate_kernel! = calculate!(backend, WORKGROUP_CALC)
++    end
++    update_kernel! = update!(backend, WORKGROUP_UPDATE)
++    return CandidateState(backend, U_gpu, V_gpu, DU, DV, calculate_kernel!, update_kernel!, shmem)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny, nz = size(state.U)
+-    calculate_kernel! = calculate!(state.backend, (8, 8, 8))
+-    update_kernel! = update!(state.backend, (8, 8, 8))
+     T = eltype(state.U)
++    inv_dx = one(T) / T(p.dx)
++    fk = T(p.F) + T(p.k)
++    nxy = nx * ny
++    interior = (nx - 2, ny - 2, nz - 2)
++    nix, niy, niz = interior
+     for _ in 1:steps
+-        calculate_kernel!(
+-            state.DU, state.DV, state.U, state.V, T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dx), nx, ny, nz;
+-            ndrange=(nx, ny, nz),
++        if state.use_shmem
++            state.calculate_kernel!(
++                state.DU, state.DV, state.U, state.V,
++                T(p.D_u), T(p.D_v), T(p.F), fk, inv_dx, nx, nxy,
++                nix, niy, niz;
++                ndrange=interior,
++            )
++        else
++            state.calculate_kernel!(
++                state.DU, state.DV, state.U, state.V,
++                T(p.D_u), T(p.D_v), T(p.F), fk, inv_dx, nx, nxy;
++                ndrange=interior,
++            )
++        end
++        state.update_kernel!(
++            state.U, state.V, state.DU, state.DV, T(p.dt), nx, nxy;
++            ndrange=interior,
+         )
+-        update_kernel!(state.U, state.V, state.DU, state.DV, T(p.dt), nx, ny, nz; ndrange=(nx, ny, nz))
+     end
+     KernelAbstractions.synchronize(state.backend)
+     return state
+@@ -68,4 +199,4 @@ end
+ 
+ candidate_fields(state::CandidateState) = (state.U, state.V)
+ 
+-end
++end
+\ No newline at end of file

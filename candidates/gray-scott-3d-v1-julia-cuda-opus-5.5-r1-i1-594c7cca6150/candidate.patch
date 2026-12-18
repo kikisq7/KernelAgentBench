@@ -1,0 +1,198 @@
+diff --git a/kernels/gray_scott_3d/cuda/candidate.jl b/kernels/gray_scott_3d/cuda/candidate.jl
+index 71579e9..8fa4194 100644
+--- a/kernels/gray_scott_3d/cuda/candidate.jl
++++ b/kernels/gray_scott_3d/cuda/candidate.jl
+@@ -1,70 +1,154 @@
+ module GrayScottCandidate
+ 
+-# Two CUDA launches per step. A block barrier does not order the neighbouring
+-# block, so U and V are not updated in the same launch that reads them.
+-# Work group is 8×8×8 (512 threads). Indices are 1-based.
++# One CUDA launch per step, ping-pong buffers (out-of-place).
++#
++# Each step reads only (U, V) — the fields at the start of the step — and
++# writes the new interior values into a *different* pair of buffers
++# (Un, Vn). Nothing is updated in place, so no cross-block ordering is
++# needed; the next launch (stream-ordered) reads what this one wrote. The
++# buffers are swapped on the host after each launch.
++#
++# Ghost cells: both buffer pairs are created as copies of the initial fields
++# and the kernel never writes a face cell, so the faces of whichever pair is
++# current always hold their exact initial values.
++#
++# Arithmetic matches the baseline expression by expression:
++#   lap = (dxx + dyy) + dzz,  d** = (A[-] - 2A + A[+]) * (1/dx)
++#   uvv = U*(V*V)
++#   dU  = D_u*lapU - uvv + F*(1-U);   U' = U + dU*dt
++#   dV  = D_v*lapV + uvv - (F+k)*V;   V' = V + dV*dt
++# The only change is /dx -> *(1/dx) (exact for dx = 1, ≤1 ulp otherwise).
++#
++# Work mapping: a 2D thread block (32×8) covers an x-y tile; every thread
++# marches along z over a chunk of planes, keeping U/V at z-1, z, z+1 in
++# registers. x is contiguous, so a warp reads 32 consecutive elements.
++# x±1 / y±1 neighbours come from L1/L2 (read-only path via CUDA.Const).
++# DRAM traffic per step ≈ read U,V + write Un,Vn (4 field passes), versus
++# ~10 in the two-kernel baseline (DU/DV written then re-read, U/V twice).
+ 
+ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, z, dx)
+-    @inbounds d_ax = (A[x - 1, y, z] - (2 * A[x, y, z]) + A[x + 1, y, z]) / dx
+-    @inbounds d_ay = (A[x, y - 1, z] - (2 * A[x, y, z]) + A[x, y + 1, z]) / dx
+-    @inbounds d_az = (A[x, y, z - 1] - (2 * A[x, y, z]) + A[x, y, z + 1]) / dx
+-    return (d_ax + d_ay) + d_az
+-end
++const TX = 32
++const TY = 8
++
++# Update the interior column (x, y, z0:z1). Requires 1 < x < nx, 1 < y < ny,
++# 2 <= z0 <= z1 <= nz - 1. Generic over array type (linear indexing).
++@inline function column!(Un, Vn, U, V, D_u, D_v, F, Fk, dt, inv_dx, x, y, z0, z1, nx, ny)
++    sy = nx
++    sz = nx * ny
++    i = x + sy * (y - 1) + sz * (z0 - 1)
++    @inbounds begin
++        um = U[i - sz]
++        uc = U[i]
++        vm = V[i - sz]
++        vc = V[i]
++        z = z0
++        while z <= z1
++            up = U[i + sz]
++            vp = V[i + sz]
++
++            d_ax = (U[i - 1] - (2 * uc) + U[i + 1]) * inv_dx
++            d_ay = (U[i - sy] - (2 * uc) + U[i + sy]) * inv_dx
++            d_az = (um - (2 * uc) + up) * inv_dx
++            lapU = (d_ax + d_ay) + d_az
++
++            e_ax = (V[i - 1] - (2 * vc) + V[i + 1]) * inv_dx
++            e_ay = (V[i - sy] - (2 * vc) + V[i + sy]) * inv_dx
++            e_az = (vm - (2 * vc) + vp) * inv_dx
++            lapV = (e_ax + e_ay) + e_az
+ 
+-function calculate!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny, nz)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-    z = (blockIdx().z - 1) * blockDim().z + threadIdx().z
+-    if (1 < x < nx) && (1 < y < ny) && (1 < z < nz)
+-        ΔU = laplacian(U, x, y, z, dx)
+-        ΔV = laplacian(V, x, y, z, dx)
+-        UVV = @inbounds U[x, y, z] * (V[x, y, z] * V[x, y, z])
+-        @inbounds DU[x, y, z] = D_u * ΔU - UVV + F * (1 - U[x, y, z])
+-        @inbounds DV[x, y, z] = D_v * ΔV + UVV - (F + k) * V[x, y, z]
++            uvv = uc * (vc * vc)
++            dU = D_u * lapU - uvv + F * (1 - uc)
++            dV = D_v * lapV + uvv - Fk * vc
++            Un[i] = uc + dU * dt
++            Vn[i] = vc + dV * dt
++
++            um = uc
++            uc = up
++            vm = vc
++            vc = vp
++            i += sz
++            z += 1
++        end
+     end
+-    return
++    return nothing
++end
++
++# Thread/block -> column mapping, shared by the GPU kernel and the CPU check.
++@inline function column_bounds(bx, by, bz, tx, ty, nz, zchunk)
++    x = (bx - 1) * TX + tx
++    y = (by - 1) * TY + ty
++    z0 = 2 + (bz - 1) * zchunk
++    z1 = min(z0 + zchunk - 1, nz - 1)
++    return x, y, z0, z1
+ end
+ 
+-function update!(U, V, DU, DV, dt, nx, ny, nz)
+-    x = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    y = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-    z = (blockIdx().z - 1) * blockDim().z + threadIdx().z
+-    if (1 < x < nx) && (1 < y < ny) && (1 < z < nz)
+-        @inbounds U[x, y, z] += DU[x, y, z] * dt
+-        @inbounds V[x, y, z] += DV[x, y, z] * dt
++function step_kernel!(Un, Vn, U, V, D_u, D_v, F, Fk, dt, inv_dx, nx, ny, nz, zchunk)
++    x, y, z0, z1 = column_bounds(
++        Int(blockIdx().x), Int(blockIdx().y), Int(blockIdx().z),
++        Int(threadIdx().x), Int(threadIdx().y), nz, zchunk,
++    )
++    if (1 < x < nx) && (1 < y < ny) && (z0 <= z1)
++        column!(Un, Vn, CUDA.Const(U), CUDA.Const(V), D_u, D_v, F, Fk, dt, inv_dx, x, y, z0, z1, nx, ny)
+     end
+-    return
++    return nothing
+ end
+ 
+-struct CandidateState{A}
++mutable struct CandidateState{A}
+     U::A
+     V::A
+-    DU::A
+-    DV::A
++    Un::A
++    Vn::A
+ end
+ 
+ function prepare_candidate(U::AbstractArray{<:AbstractFloat,3}, V::AbstractArray{<:AbstractFloat,3})
+     U_gpu = CuArray(U)
+     V_gpu = CuArray(V)
+-    return CandidateState(U_gpu, V_gpu, similar(U_gpu), similar(V_gpu))
++    # Second pair starts as an exact copy so its ghost faces are the initial values.
++    return CandidateState(U_gpu, V_gpu, copy(U_gpu), copy(V_gpu))
++end
++
++# Pick the z-chunk so the launch fills roughly one resident wave of blocks:
++# long z-marches where the grid is large, more chunks where it is small.
++function choose_zchunk(nzi, ntiles, slots)
++    nchunks = if ntiles <= slots
++        max(1, fld(slots, ntiles))
++    else
++        cld(4 * slots, ntiles)  # several waves to soften the tail
++    end
++    nchunks = clamp(nchunks, 1, nzi)
++    zchunk = cld(nzi, nchunks)
++    return zchunk, cld(nzi, zchunk)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny, nz = size(state.U)
+-    threads = (8, 8, 8)
+-    blocks = (cld(nx, 8), cld(ny, 8), cld(nz, 8))
++    (nx < 3 || ny < 3 || nz < 3 || steps <= 0) && return state
+     T = eltype(state.U)
++    D_u, D_v, F, k, dt = T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dt)
++    Fk = F + k
++    inv_dx = one(T) / T(p.dx)
++
++    kernel = @cuda launch=false step_kernel!(
++        state.Un, state.Vn, state.U, state.V, D_u, D_v, F, Fk, dt, inv_dx, nx, ny, nz, 1,
++    )
++    threads = (TX, TY)
++    dev = CUDA.device()
++    nsm = CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
++    per_sm = max(1, CUDA.active_blocks(kernel.fun, TX * TY))
++    ntiles = cld(nx, TX) * cld(ny, TY)
++    zchunk, nchunks = choose_zchunk(nz - 2, ntiles, nsm * per_sm)
++    blocks = (cld(nx, TX), cld(ny, TY), nchunks)
++
+     for _ in 1:steps
+-        @cuda threads=threads blocks=blocks calculate!(
+-            state.DU, state.DV, state.U, state.V, T(p.D_u), T(p.D_v), T(p.F), T(p.k), T(p.dx), nx, ny, nz,
+-        )
+-        @cuda threads=threads blocks=blocks update!(
+-            state.U, state.V, state.DU, state.DV, T(p.dt), nx, ny, nz,
++        kernel(
++            state.Un, state.Vn, state.U, state.V, D_u, D_v, F, Fk, dt, inv_dx, nx, ny, nz, zchunk;
++            threads=threads, blocks=blocks,
+         )
++        state.U, state.Un = state.Un, state.U
++        state.V, state.Vn = state.Vn, state.V
+     end
+     return state
+ end

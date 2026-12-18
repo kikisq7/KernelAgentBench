@@ -1,0 +1,621 @@
+diff --git a/cpp/gray_scott/cpu/candidate.hpp b/cpp/gray_scott/cpu/candidate.hpp
+index 3cc6742..0ce4402 100644
+--- a/cpp/gray_scott/cpu/candidate.hpp
++++ b/cpp/gray_scott/cpu/candidate.hpp
+@@ -2,45 +2,585 @@
+ 
+ #include "types.hpp"
+ 
+-// Editable C++ CPU candidate. Starts identical to baseline.hpp.
+-// Keep the Gray-Scott update, five-point stencil, fixed boundaries, and one
+-// step of Jacobi semantics. Timing is host CPU only.
++#include <atomic>
++#include <chrono>
++#include <climits>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++
++#if defined(__aarch64__) && defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
++
++// Editable C++ CPU candidate.
++//
++// Same update rule, five-point stencil, fixed boundary ring and Jacobi
++// timestep semantics as the baseline; every interior cell value at every step
++// is computed by the identical expression from the identical inputs, so the
++// result is bit-for-bit the serial reference. What changes is scheduling:
++//
++//   * No per-step full-array copies. The boundary ring is never written. The
++//     fields live in a padded internal layout with two time levels that are
++//     ping-ponged (global step s lives in level s & 1).
++//
++//   * Temporal blocking in epochs of K steps. The interior rows are cut into
++//     chunks of >= 2K rows. Per epoch every chunk runs two tasks:
++//       P1(e, c): advance chunk c by K steps as a trapezoid (internal edges
++//         shrink by one row per step) using a row wavefront in skewed column
++//         strips, so the live working set stays in L1 instead of streaming
++//         the whole grid from memory every step.
++//       T(e, c):  fill the inverted triangle straddling the top edge of chunk
++//         c (rows of chunks c-1 and c), bringing them up to step K.
++//     Copy-in and copy-out of each chunk are tasks too, so a run has no global
++//     barrier at all.
++//
++//   * Dynamic dependency-driven scheduling on a persistent std::thread team.
++//     Per chunk the tasks form a chain  C, P1(0), T(0), P1(1), T(1), ..., O
++//     and the only cross-chunk dependencies are
++//         P1(e, c) after T(e-1, c+1)      (and C(c-1), C(c+1) for e = 0)
++//         T(e, c)  after P1(e, c-1)
++//         O(c)     after T(last, c+1)
++//     (all other read/write conflicts are implied transitively or are between
++//     disjoint rows/levels). Each thread prefers the chunks of its home range
++//     (cache locality) and steals any other ready task when it would
++//     otherwise wait, so heterogeneous cores (performance + efficiency) and
++//     threads preempted by other processes do not hold back the whole team.
++//     Workers that wake up after a run finished never touch it, so the caller
++//     does not wait for sleeping threads either.
++//
++//   * The row kernel is written with explicit AArch64 NEON vectors (4 floats
++//     or 2 doubles). It evaluates exactly the operations the compiler emits for
++//     the scalar loop (same order, same fused multiply-adds); the u update is
++//     carried out on negated intermediates (-(a) via fused multiply-subtract),
++//     which is exact because round-to-nearest is symmetric in sign, and saves a
++//     negation. Other targets use the scalar loop.
+ 
+ namespace gray_scott_cpu_candidate {
+ 
++namespace detail {
++
++inline void cpu_relax() {
++#if defined(__aarch64__) || defined(__arm__)
++    asm volatile("yield" ::: "memory");
++#elif defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#endif
++}
++
++// Persistent std::thread team owned by the candidate. Workers spin briefly
++// after a job and then block on a condition variable, so they do not consume
++// CPU while other code (e.g. the baseline) runs.
++//
++// A job is "open" while entry_ >= 0. A worker joins by incrementing entry_; if
++// the job was already closed (negative) it does not touch it. The caller
++// closes the job once its own body returns (i.e. all work is done) and waits
++// only for the workers that actually joined.
++class StencilTeam {
++public:
++    explicit StencilTeam(int size) : size_(std::max(1, size)) {
++        for (int index = 1; index < size_; ++index) {
++            threads_.emplace_back([this, index] { work(index); });
++        }
++    }
++
++    ~StencilTeam() {
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            stop_ = true;
++            generation_.fetch_add(1, std::memory_order_release);
++        }
++        wake_.notify_all();
++        for (std::thread& thread : threads_) {
++            thread.join();
++        }
++    }
++
++    StencilTeam(const StencilTeam&) = delete;
++    StencilTeam& operator=(const StencilTeam&) = delete;
++
++    int size() const { return size_; }
++
++    // Runs body(thread_index) on the caller (index 0) and on every worker that
++    // joins before the caller's body returns. The body must be safe to run by
++    // any subset of the team (work is claimed dynamically).
++    void run(const std::function<void(int)>& body) {
++        body_ = &body;
++        exited_.store(0, std::memory_order_relaxed);
++        entry_.store(0, std::memory_order_release);
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            generation_.fetch_add(1, std::memory_order_release);
++        }
++        wake_.notify_all();
++        body(0);
++        const int joined = entry_.exchange(kClosed, std::memory_order_acq_rel);
++        int spins = 0;
++        while (exited_.load(std::memory_order_acquire) != joined) {
++            cpu_relax();
++            if (++spins >= 256) {
++                spins = 0;
++                std::this_thread::yield();
++            }
++        }
++        body_ = nullptr;
++    }
++
++private:
++    static constexpr int kClosed = INT_MIN / 2;
++
++    void work(int index) {
++        unsigned long seen = 0;
++        for (;;) {
++            // Spin for a short while waiting for the next job, then sleep.
++            const auto spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds(200);
++            int polls = 0;
++            while (generation_.load(std::memory_order_acquire) == seen) {
++                cpu_relax();
++                if (++polls == 256) {
++                    polls = 0;
++                    if (std::chrono::steady_clock::now() > spin_until) {
++                        std::unique_lock<std::mutex> lock(mutex_);
++                        wake_.wait(lock, [&] {
++                            return generation_.load(std::memory_order_acquire) != seen;
++                        });
++                        break;
++                    }
++                }
++            }
++            seen = generation_.load(std::memory_order_acquire);
++            if (stop_) {
++                return;
++            }
++            if (entry_.fetch_add(1, std::memory_order_acq_rel) >= 0) {
++                (*body_)(index);
++                exited_.fetch_add(1, std::memory_order_release);
++            }
++        }
++    }
++
++    int size_;
++    std::vector<std::thread> threads_;
++    std::mutex mutex_;
++    std::condition_variable wake_;
++    const std::function<void(int)>* body_ = nullptr;
++    alignas(128) std::atomic<unsigned long> generation_{0};
++    alignas(128) std::atomic<int> entry_{kClosed};
++    alignas(128) std::atomic<int> exited_{0};
++    bool stop_ = false;
++};
++
++inline StencilTeam& stencil_team() {
++    static StencilTeam team([] {
++        const unsigned hardware = std::thread::hardware_concurrency();
++        return hardware == 0 ? 1 : static_cast<int>(hardware);
++    }());
++    return team;
++}
++
++// Per-chunk scheduling state: `next` is the index of the next task to claim,
++// `done` the number of completed tasks of the chunk's chain.
++struct alignas(128) ChunkState {
++    std::atomic<int> next{0};
++    std::atomic<int> done{0};
++};
++
++template <typename T>
++struct Coefficients {
++    T du;
++    T dv;
++    T feed;
++    T feed_kill;
++    T dt;
++};
++
++// Thin SIMD wrappers (AArch64 NEON) so the row kernel stays generic over the
++// element type: float uses 4 lanes, double 2 lanes. On other targets the
++// kernel falls back to the plain scalar loop (which the compiler vectorizes).
++template <typename T>
++struct Simd {
++    static constexpr bool enabled = false;
++};
++
++#if defined(__aarch64__) && defined(__ARM_NEON)
++template <>
++struct Simd<float> {
++    static constexpr bool enabled = true;
++    static constexpr std::ptrdiff_t lanes = 4;
++    using V = float32x4_t;
++    static V load(const float* p) { return vld1q_f32(p); }
++    static void store(float* p, V a) { vst1q_f32(p, a); }
++    static V dup(float a) { return vdupq_n_f32(a); }
++    static V add(V a, V b) { return vaddq_f32(a, b); }
++    static V sub(V a, V b) { return vsubq_f32(a, b); }
++    static V mul(V a, V b) { return vmulq_f32(a, b); }
++    static V fma(V a, V b, V c) { return vfmaq_f32(a, b, c); }  // a + b * c
++    static V fms(V a, V b, V c) { return vfmsq_f32(a, b, c); }  // a - b * c
++};
++
++template <>
++struct Simd<double> {
++    static constexpr bool enabled = true;
++    static constexpr std::ptrdiff_t lanes = 2;
++    using V = float64x2_t;
++    static V load(const double* p) { return vld1q_f64(p); }
++    static void store(double* p, V a) { vst1q_f64(p, a); }
++    static V dup(double a) { return vdupq_n_f64(a); }
++    static V add(V a, V b) { return vaddq_f64(a, b); }
++    static V sub(V a, V b) { return vsubq_f64(a, b); }
++    static V mul(V a, V b) { return vmulq_f64(a, b); }
++    static V fma(V a, V b, V c) { return vfmaq_f64(a, b, c); }
++    static V fms(V a, V b, V c) { return vfmsq_f64(a, b, c); }
++};
++#endif
++
++// Interior row y, columns [x_begin, x_end): read step s from (u, v), write
++// step s+1 into (u_out, v_out). All four pointers address the same storage
++// block (PaddedGrid). Every output cell is the baseline expression evaluated
++// on the same five-point inputs.
++template <typename T>
++inline void update_row(
++    const T* u, const T* v, T* u_out, T* v_out,
++    std::size_t pitch, int y, std::size_t x_begin, std::size_t x_end, const Coefficients<T>& k
++) {
++    const std::size_t row = static_cast<std::size_t>(y) * pitch;
++    if constexpr (Simd<T>::enabled) {
++        using S = Simd<T>;
++        using V = typename S::V;
++        constexpr std::ptrdiff_t N = S::lanes;
++        if (static_cast<std::ptrdiff_t>(x_end - x_begin) >= N) {
++            const V vdu = S::dup(k.du);
++            const V vdv = S::dup(k.dv);
++            const V vfeed = S::dup(k.feed);
++            const V vfk = S::dup(k.feed_kill);
++            const V vdt = S::dup(k.dt);
++            const V four = S::dup(T(4));
++            const V one = S::dup(T(1));
++            // One moving pointer into u; the other fields are fixed offsets
++            // from it (same storage block), north/south are +-pitch.
++            const std::ptrdiff_t P = static_cast<std::ptrdiff_t>(pitch);
++            const std::ptrdiff_t off_v = v - u;
++            const std::ptrdiff_t off_uo = u_out - u;
++            const std::ptrdiff_t off_vo = v_out - u;
++            T* const base = const_cast<T*>(u) + row;
++            T* p = base + x_begin;
++            T* const last = base + x_end - N;
++            auto cell = [&](T* q) {
++                const T* r = q + off_v;
++                const V uc = S::load(q);
++                const V vc = S::load(r);
++                V lap_u = S::add(S::add(S::add(S::load(q - P), S::load(q + P)), S::load(q - 1)),
++                                 S::load(q + 1));
++                lap_u = S::fms(lap_u, four, uc);
++                V lap_v = S::add(S::add(S::add(S::load(r - P), S::load(r + P)), S::load(r - 1)),
++                                 S::load(r + 1));
++                lap_v = S::fms(lap_v, four, vc);
++                const V reaction = S::mul(S::mul(uc, vc), vc);
++                // na = -(du*lap_u - reaction), then -(... + feed*(1-u)).
++                V na = S::fms(reaction, vdu, lap_u);
++                na = S::fms(na, vfeed, S::sub(one, uc));
++                S::store(q + off_uo, S::fms(uc, vdt, na));
++                V b = S::fma(reaction, vdv, lap_v);
++                b = S::fms(b, vfk, vc);
++                S::store(q + off_vo, S::fma(vc, vdt, b));
++            };
++            for (; p + 3 * N <= last; p += 4 * N) {
++                cell(p);
++                cell(p + N);
++                cell(p + 2 * N);
++                cell(p + 3 * N);
++            }
++            for (; p <= last; p += N) {
++                cell(p);
++            }
++            if (p < last + N) {
++                // Overlapping last vector: recomputes a few cells of this call
++                // from unchanged inputs, producing identical values.
++                cell(last);
++            }
++            return;
++        }
++    }
++    const T* __restrict uc = u + row;
++    const T* __restrict un = uc - pitch;
++    const T* __restrict us = uc + pitch;
++    const T* __restrict vc = v + row;
++    const T* __restrict vn = vc - pitch;
++    const T* __restrict vs = vc + pitch;
++    T* __restrict uo = u_out + row;
++    T* __restrict vo = v_out + row;
++    const T du = k.du;
++    const T dv = k.dv;
++    const T feed = k.feed;
++    const T feed_kill = k.feed_kill;
++    const T dt = k.dt;
++    for (std::size_t x = x_begin; x < x_end; ++x) {
++        const T u_center = uc[x];
++        const T v_center = vc[x];
++        const T lap_u = un[x] + us[x] + uc[x - 1] + uc[x + 1] - T(4) * u_center;
++        const T lap_v = vn[x] + vs[x] + vc[x - 1] + vc[x + 1] - T(4) * v_center;
++        const T reaction = u_center * v_center * v_center;
++        uo[x] = u_center + dt * (du * lap_u - reaction + feed * (T(1) - u_center));
++        vo[x] = v_center + dt * (dv * lap_v + reaction - feed_kill * v_center);
++    }
++}
++
++// Persistent padded workspace holding two time levels of u and v. Rows use a
++// pitch that is a cache-line multiple plus one extra line, and the four
++// arrays are staggered, so neighbouring rows of all arrays map to different
++// L1 sets. With the raw power-of-two row pitch (e.g. 1024 floats = 4 KiB) the
++// wavefront's rows alias into the same few sets and thrash L1. Column 1 is
++// placed on a cache-line boundary. The storage is reused across runs.
++template <typename T>
++struct PaddedGrid {
++    static constexpr std::size_t line = 64 / sizeof(T) > 0 ? 64 / sizeof(T) : 1;
++    std::vector<T> storage;
++    std::size_t pitch = 0;
++    std::size_t field_stride = 0;
++    std::size_t base_offset = 0;
++
++    void prepare(int height, int width) {
++        const std::size_t lead = line - 1;
++        pitch = (lead + static_cast<std::size_t>(width) + line - 1) / line * line + line;
++        const std::size_t field = pitch * static_cast<std::size_t>(height);
++        // Stagger the four fields by 17 lines relative to each other.
++        field_stride = (field + line - 1) / line * line + 17 * line;
++        const std::size_t needed = 4 * field_stride + 2 * line + 128 / sizeof(T);
++        if (storage.size() < needed) {
++            storage.assign(needed, T(0));
++        }
++        // Align so that element (y, 1) of every row starts a cache line.
++        const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(storage.data());
++        const std::size_t misalign = (address % 64) / sizeof(T);
++        base_offset = (misalign == 0 ? 0 : line - misalign) + lead;
++    }
++
++    // Base pointer of field f (0: u level 0, 1: v level 0, 2: u level 1,
++    // 3: v level 1) such that element (y, x) is at [y * pitch + x].
++    T* field(int f) {
++        return storage.data() + base_offset + static_cast<std::size_t>(f) * field_stride;
++    }
++};
++
++template <typename T>
++inline PaddedGrid<T>& padded_grid() {
++    static PaddedGrid<T> grid;
++    return grid;
++}
++
++}  // namespace detail
++
+ template <typename T>
+ inline void run(CpuGrayScottState<T>& state, CpuGrayScottParams<T> params, int steps) {
+     const int height = state.height;
+     const int width = state.width;
+-    for (int step = 0; step < steps; ++step) {
+-        state.u_next = state.u;
+-        state.v_next = state.v;
+-        cpu_parallel_rows(1, height - 1, [&](int y_begin, int y_end) {
+-            for (int y = y_begin; y < y_end; ++y) {
+-                for (int x = 1; x < width - 1; ++x) {
+-                    const std::size_t index = static_cast<std::size_t>(y * width + x);
+-                    const T u_center = state.u[index];
+-                    const T v_center = state.v[index];
+-                    const T lap_u = state.u[index - static_cast<std::size_t>(width)] +
+-                        state.u[index + static_cast<std::size_t>(width)] +
+-                        state.u[index - 1] + state.u[index + 1] - T(4) * u_center;
+-                    const T lap_v = state.v[index - static_cast<std::size_t>(width)] +
+-                        state.v[index + static_cast<std::size_t>(width)] +
+-                        state.v[index - 1] + state.v[index + 1] - T(4) * v_center;
+-                    const T reaction = u_center * v_center * v_center;
+-                    state.u_next[index] = u_center + params.dt * (
+-                        params.diffusion_u * lap_u - reaction + params.feed * (T(1) - u_center)
+-                    );
+-                    state.v_next[index] = v_center + params.dt * (
+-                        params.diffusion_v * lap_v + reaction -
+-                        (params.feed + params.kill) * v_center
+-                    );
+-                }
+-            }
+-        });
+-        state.u.swap(state.u_next);
+-        state.v.swap(state.v_next);
++    if (steps <= 0) {
++        return;
+     }
++    const std::size_t w = static_cast<std::size_t>(width);
++    const std::size_t count = static_cast<std::size_t>(height) * w;
++    state.u_next.resize(count);
++    state.v_next.resize(count);
++
++    // Padded internal layout (see PaddedGrid): u/v are copied in once, the
++    // timesteps ping-pong between two padded time levels, and both levels are
++    // copied back at the end so u/v hold step `steps` and u_next/v_next hold
++    // step `steps - 1`, exactly as the baseline leaves them.
++    detail::PaddedGrid<T>& grid = detail::padded_grid<T>();
++    grid.prepare(height, width);
++    const std::size_t pitch = grid.pitch;
++    T* const buf_u[2] = {grid.field(0), grid.field(2)};
++    T* const buf_v[2] = {grid.field(1), grid.field(3)};
++    const detail::Coefficients<T> coeff{
++        params.diffusion_u, params.diffusion_v, params.feed, params.feed + params.kill, params.dt,
++    };
++
++    detail::StencilTeam& team = detail::stencil_team();
++    const int workers = team.size();
++    const int interior = height - 2;
++
++    // Chunking: about `per_thread` chunks per team member so work can be
++    // redistributed dynamically. Chunks need >= 2K rows so the triangles of
++    // neighbouring edges never overlap; small grids use a smaller K.
++    constexpr int per_thread = 3;
++    const int target_chunks = std::max(1, workers * per_thread);
++    constexpr int max_depth = 8;
++    const int depth = std::max(1, std::min(max_depth, interior / (2 * target_chunks)));
++    const int min_rows = depth > 1 ? 2 * depth : 1;
++    const int chunks = std::max(1, std::min(target_chunks, interior / min_rows));
++    const int epochs = (steps + depth - 1) / depth;
++    // Task chain per chunk: 0 = copy-in, 1 + 2e = P1(e), 2 + 2e = T(e),
++    // 1 + 2 * epochs = copy-out.
++    const int tasks_per_chunk = 2 * epochs + 2;
++    const int copy_out_task = 2 * epochs + 1;
++
++    std::vector<int> first_row(static_cast<std::size_t>(chunks) + 1);
++    for (int c = 0; c <= chunks; ++c) {
++        first_row[static_cast<std::size_t>(c)] =
++            1 + static_cast<int>(static_cast<long long>(interior) * c / chunks);
++    }
++    std::unique_ptr<detail::ChunkState[]> chunk_state(new detail::ChunkState[static_cast<std::size_t>(chunks)]);
++    alignas(128) std::atomic<long> remaining{static_cast<long>(chunks) * tasks_per_chunk};
++
++    // Column strip width for phase 1: keep (depth + 3) rows of the four
++    // arrays within ~L1 budget. Strips must be at least `depth` wide so the
++    // first (left-shrinking) strip never becomes empty.
++    constexpr std::size_t l1_budget_bytes = 40 * 1024;
++    const int strip_target = static_cast<int>(
++        l1_budget_bytes / (static_cast<std::size_t>(depth + 3) * 4 * sizeof(T)));
++    const int strip_width = std::max({depth, 16, strip_target / 16 * 16});
++    const int strips = std::max(1, (width - 2) / strip_width);
++
++    const T* const in_u = state.u.data();
++    const T* const in_v = state.v.data();
++    T* const out[4] = {state.u.data(), state.v.data(), state.u_next.data(), state.v_next.data()};
++    const int final_level = steps & 1;
++
++    detail::ChunkState* const cs = chunk_state.get();
++
++    auto ready = [&](int c, int task) {
++        if (task == 0) {
++            return true;
++        }
++        if (task & 1) {
++            // P1(e) / copy-out: the triangle below (previous epoch) is done;
++            // in epoch 0 both neighbours must have copied their rows in.
++            if (c + 1 < chunks && cs[c + 1].done.load(std::memory_order_acquire) < task) {
++                return false;
++            }
++            if (task == 1 && c > 0 && cs[c - 1].done.load(std::memory_order_acquire) < 1) {
++                return false;
++            }
++            return true;
++        }
++        // T(e): the chunk above finished P1(e).
++        return c == 0 || cs[c - 1].done.load(std::memory_order_acquire) >= task;
++    };
++
++    auto execute = [&](int c, int task) {
++        const int a = first_row[static_cast<std::size_t>(c)];
++        const int b = first_row[static_cast<std::size_t>(c) + 1];
++        if (task == 0 || task == copy_out_task) {
++            const int row_begin = c == 0 ? 0 : a;
++            const int row_end = c == chunks - 1 ? height : b;
++            if (task == 0) {
++                // Level 0 gets the full field; level 1 the fixed boundary ring.
++                for (int y = row_begin; y < row_end; ++y) {
++                    const std::size_t src_row = static_cast<std::size_t>(y) * w;
++                    const std::size_t dst_row = static_cast<std::size_t>(y) * pitch;
++                    std::copy(in_u + src_row, in_u + src_row + w, buf_u[0] + dst_row);
++                    std::copy(in_v + src_row, in_v + src_row + w, buf_v[0] + dst_row);
++                    if (y == 0 || y == height - 1) {
++                        std::copy(in_u + src_row, in_u + src_row + w, buf_u[1] + dst_row);
++                        std::copy(in_v + src_row, in_v + src_row + w, buf_v[1] + dst_row);
++                    } else {
++                        buf_u[1][dst_row] = in_u[src_row];
++                        buf_v[1][dst_row] = in_v[src_row];
++                        buf_u[1][dst_row + w - 1] = in_u[src_row + w - 1];
++                        buf_v[1][dst_row + w - 1] = in_v[src_row + w - 1];
++                    }
++                }
++            } else {
++                // Newest level -> u/v, previous level -> u_next/v_next.
++                const T* const levels[4] = {
++                    buf_u[final_level], buf_v[final_level], buf_u[final_level ^ 1], buf_v[final_level ^ 1],
++                };
++                for (int y = row_begin; y < row_end; ++y) {
++                    const std::size_t src_row = static_cast<std::size_t>(y) * pitch;
++                    const std::size_t dst_row = static_cast<std::size_t>(y) * w;
++                    for (int f = 0; f < 4; ++f) {
++                        std::copy(levels[f] + src_row, levels[f] + src_row + w, out[f] + dst_row);
++                    }
++                }
++            }
++            return;
++        }
++        const int epoch = (task - 1) / 2;
++        const int s0 = epoch * depth;
++        const int k = std::min(depth, steps - s0);
++        if (task & 1) {
++            // P1: trapezoid (in y) wavefront over the chunk, swept in column
++            // strips skewed left by one column per step (parallelograms in
++            // x), so the live working set is ~(k+3) rows x strip_width per
++            // array regardless of grid width. Step t of row r is computed
++            // right after step t-1 of row r+1; with two levels every value is
++            // read before it is overwritten.
++            const bool top_fixed = c == 0;
++            const bool bottom_fixed = c == chunks - 1;
++            for (int strip = 0; strip < strips; ++strip) {
++                for (int j = a; j < b + k - 1; ++j) {
++                    for (int t = 1; t <= k; ++t) {
++                        const int r = j - t + 1;
++                        const int lo = top_fixed ? a : a + t - 1;
++                        if (r < lo) {
++                            break;
++                        }
++                        const int hi = bottom_fixed ? b : b - t + 1;
++                        if (r >= hi) {
++                            continue;
++                        }
++                        const std::size_t x_begin = strip == 0
++                            ? 1 : static_cast<std::size_t>(1 + strip * strip_width - (t - 1));
++                        const std::size_t x_end = strip == strips - 1
++                            ? w - 1 : static_cast<std::size_t>(1 + (strip + 1) * strip_width - (t - 1));
++                        const int src = (s0 + t - 1) & 1;
++                        detail::update_row<T>(buf_u[src], buf_v[src], buf_u[src ^ 1], buf_v[src ^ 1],
++                                              pitch, r, x_begin, x_end, coeff);
++                    }
++                }
++            }
++        } else if (c > 0) {
++            // T: inverted triangle around the top edge of chunk c, bringing
++            // the rows next to the edge (both chunks) up to step s0 + k.
++            for (int t = 2; t <= k; ++t) {
++                const int src = (s0 + t - 1) & 1;
++                for (int r = a - t + 1; r < a + t - 1; ++r) {
++                    detail::update_row<T>(buf_u[src], buf_v[src], buf_u[src ^ 1], buf_v[src ^ 1],
++                                          pitch, r, 1, w - 1, coeff);
++                }
++            }
++        }
++    };
++
++    const std::function<void(int)> body = [&](int tid) {
++        // Home range: chunks are scanned starting from this thread's share,
++        // so in the steady state each thread keeps working on the same rows.
++        const int home = static_cast<int>(static_cast<long long>(chunks) * (tid % workers) / workers);
++        int idle = 0;
++        while (remaining.load(std::memory_order_acquire) > 0) {
++            bool worked = false;
++            for (int offset = 0; offset < chunks; ++offset) {
++                int c = home + offset;
++                if (c >= chunks) {
++                    c -= chunks;
++                }
++                detail::ChunkState& state_c = cs[c];
++                int task = state_c.next.load(std::memory_order_relaxed);
++                if (task >= tasks_per_chunk || state_c.done.load(std::memory_order_acquire) != task ||
++                    !ready(c, task)) {
++                    continue;
++                }
++                if (!state_c.next.compare_exchange_strong(task, task + 1, std::memory_order_acq_rel)) {
++                    continue;
++                }
++                execute(c, task);
++                state_c.done.store(task + 1, std::memory_order_release);
++                remaining.fetch_sub(1, std::memory_order_acq_rel);
++                worked = true;
++                break;
++            }
++            if (worked) {
++                idle = 0;
++            } else {
++                detail::cpu_relax();
++                if (++idle >= 256) {
++                    idle = 0;
++                    std::this_thread::yield();
++                }
++            }
++        }
++    };
++    team.run(body);
+ }
+ 
+ }  // namespace gray_scott_cpu_candidate

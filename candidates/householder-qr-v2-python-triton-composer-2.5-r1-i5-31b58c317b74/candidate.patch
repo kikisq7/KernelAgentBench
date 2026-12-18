@@ -1,0 +1,133 @@
+diff --git a/qr/optimized/python/gpu/candidate.py b/qr/optimized/python/gpu/candidate.py
+index 58a813b..cc19fe4 100644
+--- a/qr/optimized/python/gpu/candidate.py
++++ b/qr/optimized/python/gpu/candidate.py
+@@ -26,30 +26,64 @@ import torch
+ import triton
+ import triton.language as tl
+ 
+-BLOCK = 64
++BLOCK = 256
+ 
+ 
+ @triton.jit
+-def apply_householder(B, v, ld, ncols, k, length, BLOCK: tl.constexpr):
+-    j = k + tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)       # one lane per active column
+-    mask = j < ncols
+-    d = tl.zeros([BLOCK], dtype=B.dtype.element_ty)
+-    for i in range(0, length):
+-        d += tl.load(v + i) * tl.load(B + (k + i) * ld + j, mask=mask, other=0.0)
+-    for i in range(0, length):
++def _reflector_into(V, B, ld, k, length):
++    """Write baseline reflector for column k into V[0:length] (device-side)."""
++    dtype = B.dtype.element_ty
++    s = tl.zeros([], dtype=dtype)
++    for i in tl.range(length):
++        x = tl.load(B + (k + i) * ld + k)
++        s += x * x
++    s = tl.sqrt(s)
++    nonzero = s > 0.0
++    for i in tl.range(length):
++        x = tl.load(B + (k + i) * ld + k)
++        denom = tl.where(nonzero, s, 1.0)
++        vi = x / denom
++        vi = tl.where(i == 0, vi + tl.where(vi >= 0.0, 1.0, -1.0), vi)
++        tl.store(V + i, vi)
++    s2 = tl.zeros([], dtype=dtype)
++    for i in tl.range(length):
++        vi = tl.load(V + i)
++        s2 += vi * vi
++    s2 = tl.sqrt(s2)
++    for i in tl.range(length):
++        vi = tl.load(V + i)
++        denom2 = tl.where(nonzero, s2, 1.0)
++        tl.store(V + i, tl.where(nonzero, vi / denom2, 0.0))
++
++
++@triton.jit
++def _apply_panel(B, V, ld, ncol, k, length, BLOCK: tl.constexpr):
++    pid = tl.program_id(0)
++    if k + pid * BLOCK >= ncol:
++        return
++    j = k + pid * BLOCK + tl.arange(0, BLOCK)
++    mask = j < ncol
++    dtype = B.dtype.element_ty
++    d = tl.zeros([BLOCK], dtype=dtype)
++    for i in tl.range(length):
++        vi = tl.load(V + i)
++        d += vi * tl.load(B + (k + i) * ld + j, mask=mask, other=0.0)
++    for i in tl.range(length):
++        vi = tl.load(V + i)
+         cell = B + (k + i) * ld + j
+-        tl.store(cell, tl.load(cell, mask=mask, other=0.0) - 2 * d * tl.load(v + i), mask=mask)
++        tl.store(cell, tl.load(cell, mask=mask, other=0.0) - 2.0 * d * vi, mask=mask)
+ 
+ 
+-def reflector(column: torch.Tensor) -> torch.Tensor:
+-    """Unit reflector for the active column; all zeros when the column is zero."""
+-    s = torch.linalg.vector_norm(column)
+-    nonzero = s > 0
+-    one = torch.ones_like(s)
+-    v = column / torch.where(nonzero, s, one)
+-    v[0] += torch.copysign(one, v[0])               # avoid cancellation
+-    v = v / torch.linalg.vector_norm(v)
+-    return torch.where(nonzero, v, torch.zeros_like(v))
++@triton.jit
++def householder_qr(B, V, ld, m, n, BLOCK: tl.constexpr):
++    """Unblocked QR on [A|I]; device loop over k, one launch total."""
++    pid = tl.program_id(0)
++    vptr = V + pid * m
++    mn = tl.minimum(m, n)
++    for k in tl.range(mn):
++        length = m - k
++        _reflector_into(vptr, B, ld, k, length)
++        _apply_panel(B, vptr, ld, ld, k, length, BLOCK=BLOCK)
+ 
+ 
+ @dataclass
+@@ -57,6 +91,7 @@ class CandidateState:
+     m: int
+     n: int
+     B: torch.Tensor
++    v: torch.Tensor
+ 
+ 
+ def prepare_candidate(A: np.ndarray) -> CandidateState:
+@@ -64,17 +99,25 @@ def prepare_candidate(A: np.ndarray) -> CandidateState:
+     m, n = A.shape
+     augmented = np.concatenate([np.ascontiguousarray(A, dtype=dtype), np.eye(m, dtype=dtype)], axis=1)
+     B = torch.from_numpy(np.ascontiguousarray(augmented)).to("cuda")
++    grid = triton.cdiv(m + n, BLOCK)
++    v = torch.empty(grid * m, dtype=B.dtype, device="cuda")
+     torch.cuda.synchronize()
+-    return CandidateState(m, n, B)
++    return CandidateState(m, n, B, v)
+ 
+ 
+ def run_candidate(state: CandidateState) -> CandidateState:
+     B = state.B
+     ld = B.shape[1]
+-    for k in range(min(state.m, state.n)):
+-        v = reflector(B[k:, k].clone())             # independent copy on the GPU
+-        grid = (triton.cdiv(ld - k, BLOCK),)
+-        apply_householder[grid](B, v, ld, ld, k, state.m - k, BLOCK=BLOCK, num_warps=2)
++    grid = (triton.cdiv(ld, BLOCK),)
++    householder_qr[grid](
++        B,
++        state.v,
++        ld,
++        state.m,
++        state.n,
++        BLOCK=BLOCK,
++        num_warps=8,
++    )
+     torch.cuda.synchronize()
+     return state
+ 
+@@ -82,4 +125,4 @@ def run_candidate(state: CandidateState) -> CandidateState:
+ def candidate_factors(state: CandidateState) -> tuple[np.ndarray, np.ndarray]:
+     result = state.B.detach().cpu().numpy()
+     n = state.n
+-    return np.ascontiguousarray(result[:, n:].T), np.triu(result[:, :n])
++    return np.ascontiguousarray(result[:, n:].T), np.triu(result[:, :n])
+\ No newline at end of file

@@ -1,0 +1,321 @@
+diff --git a/cpp/gray_scott/candidate_kernel.cl b/cpp/gray_scott/candidate_kernel.cl
+index a896593..823f9fa 100644
+--- a/cpp/gray_scott/candidate_kernel.cl
++++ b/cpp/gray_scott/candidate_kernel.cl
+@@ -1,5 +1,9 @@
+ // Agents may edit this OpenCL kernel. Host entry points live in candidate.hpp.
+-__kernel void step_kernel(
++#define TILE_W 32
++#define TILE_H 8
++#define TILE_PITCH (TILE_W + 2 + 1)
++
++__kernel __attribute__((reqd_work_group_size(TILE_W, TILE_H, 1))) void step_kernel(
+     __global float* u_next,
+     __global float* v_next,
+     __global const float* u,
+@@ -12,28 +16,141 @@ __kernel void step_kernel(
+     const float kill,
+     const float dt
+ ) {
+-    const int x = (int)get_global_id(0);
+-    const int y = (int)get_global_id(1);
+-    if (y <= 0 || y >= height - 1 || x <= 0 || x >= width - 1) {
++    const int lx = get_local_id(0);
++    const int ly = get_local_id(1);
++    const int x = (int)get_global_id(0) + 1;
++    const int y = (int)get_global_id(1) + 1;
++
++    __local float u_tile[TILE_H + 2][TILE_PITCH];
++    __local float v_tile[TILE_H + 2][TILE_PITCH];
++
++    const int tile_x = lx + 1;
++    const int tile_y = ly + 1;
++    const int row_stride = width;
++
++    const bool in_domain = y >= 0 && y < height && x >= 0 && x < width;
++    const bool in_interior = y > 0 && y < height - 1 && x > 0 && x < width - 1;
++    const int index = y * row_stride + x;
++    u_tile[tile_y][tile_x] = in_domain ? u[index] : 0.0f;
++    v_tile[tile_y][tile_x] = in_domain ? v[index] : 0.0f;
++
++    if (lx == 0) {
++        const int hx = x - 1;
++        if (y >= 0 && y < height && hx >= 0 && hx < width) {
++            const int hindex = y * row_stride + hx;
++            u_tile[tile_y][0] = u[hindex];
++            v_tile[tile_y][0] = v[hindex];
++        } else {
++            u_tile[tile_y][0] = 0.0f;
++            v_tile[tile_y][0] = 0.0f;
++        }
++    }
++    if (lx == TILE_W - 1) {
++        const int hx = x + 1;
++        if (y >= 0 && y < height && hx >= 0 && hx < width) {
++            const int hindex = y * row_stride + hx;
++            u_tile[tile_y][TILE_W + 1] = u[hindex];
++            v_tile[tile_y][TILE_W + 1] = v[hindex];
++        } else {
++            u_tile[tile_y][TILE_W + 1] = 0.0f;
++            v_tile[tile_y][TILE_W + 1] = 0.0f;
++        }
++    }
++    if (ly == 0) {
++        const int hy = y - 1;
++        if (hy >= 0 && hy < height && x >= 0 && x < width) {
++            const int hindex = hy * row_stride + x;
++            u_tile[0][tile_x] = u[hindex];
++            v_tile[0][tile_x] = v[hindex];
++        } else {
++            u_tile[0][tile_x] = 0.0f;
++            v_tile[0][tile_x] = 0.0f;
++        }
++    }
++    if (ly == TILE_H - 1) {
++        const int hy = y + 1;
++        if (hy >= 0 && hy < height && x >= 0 && x < width) {
++            const int hindex = hy * row_stride + x;
++            u_tile[TILE_H + 1][tile_x] = u[hindex];
++            v_tile[TILE_H + 1][tile_x] = v[hindex];
++        } else {
++            u_tile[TILE_H + 1][tile_x] = 0.0f;
++            v_tile[TILE_H + 1][tile_x] = 0.0f;
++        }
++    }
++    if (lx == 0 && ly == 0) {
++        const int hx = x - 1;
++        const int hy = y - 1;
++        if (hy >= 0 && hy < height && hx >= 0 && hx < width) {
++            const int hindex = hy * row_stride + hx;
++            u_tile[0][0] = u[hindex];
++            v_tile[0][0] = v[hindex];
++        } else {
++            u_tile[0][0] = 0.0f;
++            v_tile[0][0] = 0.0f;
++        }
++    }
++    if (lx == TILE_W - 1 && ly == 0) {
++        const int hx = x + 1;
++        const int hy = y - 1;
++        if (hy >= 0 && hy < height && hx >= 0 && hx < width) {
++            const int hindex = hy * row_stride + hx;
++            u_tile[0][TILE_W + 1] = u[hindex];
++            v_tile[0][TILE_W + 1] = v[hindex];
++        } else {
++            u_tile[0][TILE_W + 1] = 0.0f;
++            v_tile[0][TILE_W + 1] = 0.0f;
++        }
++    }
++    if (lx == 0 && ly == TILE_H - 1) {
++        const int hx = x - 1;
++        const int hy = y + 1;
++        if (hy >= 0 && hy < height && hx >= 0 && hx < width) {
++            const int hindex = hy * row_stride + hx;
++            u_tile[TILE_H + 1][0] = u[hindex];
++            v_tile[TILE_H + 1][0] = v[hindex];
++        } else {
++            u_tile[TILE_H + 1][0] = 0.0f;
++            v_tile[TILE_H + 1][0] = 0.0f;
++        }
++    }
++    if (lx == TILE_W - 1 && ly == TILE_H - 1) {
++        const int hx = x + 1;
++        const int hy = y + 1;
++        if (hy >= 0 && hy < height && hx >= 0 && hx < width) {
++            const int hindex = hy * row_stride + hx;
++            u_tile[TILE_H + 1][TILE_W + 1] = u[hindex];
++            v_tile[TILE_H + 1][TILE_W + 1] = v[hindex];
++        } else {
++            u_tile[TILE_H + 1][TILE_W + 1] = 0.0f;
++            v_tile[TILE_H + 1][TILE_W + 1] = 0.0f;
++        }
++    }
++
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (!in_interior) {
+         return;
+     }
+-    const int index = y * width + x;
+-    const float u_center = u[index];
+-    const float v_center = v[index];
+-    const float lap_u =
+-        u[index - width] + u[index + width] + u[index - 1] + u[index + 1] - 4.0f * u_center;
+-    const float lap_v =
+-        v[index - width] + v[index + width] + v[index - 1] + v[index + 1] - 4.0f * v_center;
++
++    const float u_center = u_tile[tile_y][tile_x];
++    const float v_center = v_tile[tile_y][tile_x];
++    const float lap_u = u_tile[tile_y - 1][tile_x] + u_tile[tile_y + 1][tile_x] +
++                        u_tile[tile_y][tile_x - 1] + u_tile[tile_y][tile_x + 1] -
++                        4.0f * u_center;
++    const float lap_v = v_tile[tile_y - 1][tile_x] + v_tile[tile_y + 1][tile_x] +
++                        v_tile[tile_y][tile_x - 1] + v_tile[tile_y][tile_x + 1] -
++                        4.0f * v_center;
+     const float reaction = u_center * v_center * v_center;
+-    u_next[index] = u_center + dt *
+-        (diffusion_u * lap_u - reaction + feed * (1.0f - u_center));
+-    v_next[index] = v_center + dt *
+-        (diffusion_v * lap_v + reaction - (feed + kill) * v_center);
++    const float du = diffusion_u * lap_u - reaction + feed * (1.0f - u_center);
++    const float dv = diffusion_v * lap_v + reaction - (feed + kill) * v_center;
++    u_next[index] = u_center + dt * du;
++    v_next[index] = v_center + dt * dv;
+ }
+ 
+ #pragma OPENCL EXTENSION cl_khr_fp64 : enable
+ 
+-__kernel void step_kernel_f64(
++__kernel __attribute__((reqd_work_group_size(TILE_W, TILE_H, 1))) void step_kernel_f64(
+     __global double* u_next,
+     __global double* v_next,
+     __global const double* u,
+@@ -46,21 +163,134 @@ __kernel void step_kernel_f64(
+     const double kill,
+     const double dt
+ ) {
+-    const int x = (int)get_global_id(0);
+-    const int y = (int)get_global_id(1);
+-    if (y <= 0 || y >= height - 1 || x <= 0 || x >= width - 1) {
++    const int lx = get_local_id(0);
++    const int ly = get_local_id(1);
++    const int x = (int)get_global_id(0) + 1;
++    const int y = (int)get_global_id(1) + 1;
++
++    __local double u_tile[TILE_H + 2][TILE_PITCH];
++    __local double v_tile[TILE_H + 2][TILE_PITCH];
++
++    const int tile_x = lx + 1;
++    const int tile_y = ly + 1;
++    const int row_stride = width;
++
++    const bool in_domain = y >= 0 && y < height && x >= 0 && x < width;
++    const bool in_interior = y > 0 && y < height - 1 && x > 0 && x < width - 1;
++    const int index = y * row_stride + x;
++    u_tile[tile_y][tile_x] = in_domain ? u[index] : 0.0;
++    v_tile[tile_y][tile_x] = in_domain ? v[index] : 0.0;
++
++    if (lx == 0) {
++        const int hx = x - 1;
++        if (y >= 0 && y < height && hx >= 0 && hx < width) {
++            const int hindex = y * row_stride + hx;
++            u_tile[tile_y][0] = u[hindex];
++            v_tile[tile_y][0] = v[hindex];
++        } else {
++            u_tile[tile_y][0] = 0.0;
++            v_tile[tile_y][0] = 0.0;
++        }
++    }
++    if (lx == TILE_W - 1) {
++        const int hx = x + 1;
++        if (y >= 0 && y < height && hx >= 0 && hx < width) {
++            const int hindex = y * row_stride + hx;
++            u_tile[tile_y][TILE_W + 1] = u[hindex];
++            v_tile[tile_y][TILE_W + 1] = v[hindex];
++        } else {
++            u_tile[tile_y][TILE_W + 1] = 0.0;
++            v_tile[tile_y][TILE_W + 1] = 0.0;
++        }
++    }
++    if (ly == 0) {
++        const int hy = y - 1;
++        if (hy >= 0 && hy < height && x >= 0 && x < width) {
++            const int hindex = hy * row_stride + x;
++            u_tile[0][tile_x] = u[hindex];
++            v_tile[0][tile_x] = v[hindex];
++        } else {
++            u_tile[0][tile_x] = 0.0;
++            v_tile[0][tile_x] = 0.0;
++        }
++    }
++    if (ly == TILE_H - 1) {
++        const int hy = y + 1;
++        if (hy >= 0 && hy < height && x >= 0 && x < width) {
++            const int hindex = hy * row_stride + x;
++            u_tile[TILE_H + 1][tile_x] = u[hindex];
++            v_tile[TILE_H + 1][tile_x] = v[hindex];
++        } else {
++            u_tile[TILE_H + 1][tile_x] = 0.0;
++            v_tile[TILE_H + 1][tile_x] = 0.0;
++        }
++    }
++    if (lx == 0 && ly == 0) {
++        const int hx = x - 1;
++        const int hy = y - 1;
++        if (hy >= 0 && hy < height && hx >= 0 && hx < width) {
++            const int hindex = hy * row_stride + hx;
++            u_tile[0][0] = u[hindex];
++            v_tile[0][0] = v[hindex];
++        } else {
++            u_tile[0][0] = 0.0;
++            v_tile[0][0] = 0.0;
++        }
++    }
++    if (lx == TILE_W - 1 && ly == 0) {
++        const int hx = x + 1;
++        const int hy = y - 1;
++        if (hy >= 0 && hy < height && hx >= 0 && hx < width) {
++            const int hindex = hy * row_stride + hx;
++            u_tile[0][TILE_W + 1] = u[hindex];
++            v_tile[0][TILE_W + 1] = v[hindex];
++        } else {
++            u_tile[0][TILE_W + 1] = 0.0;
++            v_tile[0][TILE_W + 1] = 0.0;
++        }
++    }
++    if (lx == 0 && ly == TILE_H - 1) {
++        const int hx = x - 1;
++        const int hy = y + 1;
++        if (hy >= 0 && hy < height && hx >= 0 && hx < width) {
++            const int hindex = hy * row_stride + hx;
++            u_tile[TILE_H + 1][0] = u[hindex];
++            v_tile[TILE_H + 1][0] = v[hindex];
++        } else {
++            u_tile[TILE_H + 1][0] = 0.0;
++            v_tile[TILE_H + 1][0] = 0.0;
++        }
++    }
++    if (lx == TILE_W - 1 && ly == TILE_H - 1) {
++        const int hx = x + 1;
++        const int hy = y + 1;
++        if (hy >= 0 && hy < height && hx >= 0 && hx < width) {
++            const int hindex = hy * row_stride + hx;
++            u_tile[TILE_H + 1][TILE_W + 1] = u[hindex];
++            v_tile[TILE_H + 1][TILE_W + 1] = v[hindex];
++        } else {
++            u_tile[TILE_H + 1][TILE_W + 1] = 0.0;
++            v_tile[TILE_H + 1][TILE_W + 1] = 0.0;
++        }
++    }
++
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (!in_interior) {
+         return;
+     }
+-    const int index = y * width + x;
+-    const double u_center = u[index];
+-    const double v_center = v[index];
+-    const double lap_u =
+-        u[index - width] + u[index + width] + u[index - 1] + u[index + 1] - 4.0 * u_center;
+-    const double lap_v =
+-        v[index - width] + v[index + width] + v[index - 1] + v[index + 1] - 4.0 * v_center;
++
++    const double u_center = u_tile[tile_y][tile_x];
++    const double v_center = v_tile[tile_y][tile_x];
++    const double lap_u = u_tile[tile_y - 1][tile_x] + u_tile[tile_y + 1][tile_x] +
++                         u_tile[tile_y][tile_x - 1] + u_tile[tile_y][tile_x + 1] -
++                         4.0 * u_center;
++    const double lap_v = v_tile[tile_y - 1][tile_x] + v_tile[tile_y + 1][tile_x] +
++                         v_tile[tile_y][tile_x - 1] + v_tile[tile_y][tile_x + 1] -
++                         4.0 * v_center;
+     const double reaction = u_center * v_center * v_center;
+-    u_next[index] = u_center + dt *
+-        (diffusion_u * lap_u - reaction + feed * (1.0 - u_center));
+-    v_next[index] = v_center + dt *
+-        (diffusion_v * lap_v + reaction - (feed + kill) * v_center);
++    const double du = diffusion_u * lap_u - reaction + feed * (1.0 - u_center);
++    const double dv = diffusion_v * lap_v + reaction - (feed + kill) * v_center;
++    u_next[index] = u_center + dt * du;
++    v_next[index] = v_center + dt * dv;
+ }

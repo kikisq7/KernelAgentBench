@@ -1,0 +1,195 @@
+diff --git a/python/gray_scott/gpu/candidate.py b/python/gray_scott/gpu/candidate.py
+index 0ca0edf..6085d52 100644
+--- a/python/gray_scott/gpu/candidate.py
++++ b/python/gray_scott/gpu/candidate.py
+@@ -5,66 +5,59 @@ and candidate_fields.
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ 
+ import numpy as np
+ import torch
+ import triton
+ import triton.language as tl
+ 
+-BLOCK = 16
++_STEP_CONFIGS = [
++    triton.Config({"BLOCK": 16}, num_warps=8),
++    triton.Config({"BLOCK": 32}, num_warps=8),
++    triton.Config({"BLOCK": 32}, num_warps=16),
++]
+ 
+-
+-@triton.jit
+-def laplacian(A, x, y, dx, nx, mask):
+-    center = tl.load(A + x + nx * y, mask=mask)
+-    DAx = (tl.load(A + (x - 1) + nx * y, mask=mask) - (2 * center)
+-           + tl.load(A + (x + 1) + nx * y, mask=mask)) / dx
+-    DAy = (tl.load(A + x + nx * (y - 1), mask=mask) - (2 * center)
+-           + tl.load(A + x + nx * (y + 1), mask=mask)) / dx
+-    return DAx + DAy
++# CUDA graphs amortize host launch overhead on long runs (scored benchmarks).
++_GRAPH_STEP_THRESHOLD = 8
+ 
+ 
+-# P holds [D_u, D_v, F, k, dt, dx] as float64: Triton passes Python floats as fp32.
++@triton.autotune(_STEP_CONFIGS, key=["nx", "ny"])
+ @triton.jit
+-def calculate_gs_triton(DU, DV, U, V, P, nx, ny, BLOCK: tl.constexpr):
++def gray_scott_step_triton(U, V, P, nx, ny, BLOCK: tl.constexpr):
++    """One timestep: read step-n U/V, then write step-n+1 from registers."""
+     x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[None, :]
+     y = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[:, None]
++    mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1)
++    i = x + nx * y
++
+     D_u = tl.load(P + 0)
+     D_v = tl.load(P + 1)
+     F = tl.load(P + 2)
+     k = tl.load(P + 3)
++    dt = tl.load(P + 4)
+     dx = tl.load(P + 5)
+ 
+-    # Skip ghost cells on the boundaries
+-    mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1)
+-    i = x + nx * y
++    u = tl.load(U + i, mask=mask, other=0.0)
++    v = tl.load(V + i, mask=mask, other=0.0)
+ 
+-    # Compute diffusion
+-    DeltaU = laplacian(U, x, y, dx, nx, mask)
+-    DeltaV = laplacian(V, x, y, dx, nx, mask)
++    u_w = tl.load(U + (x - 1) + nx * y, mask=mask, other=0.0)
++    u_e = tl.load(U + (x + 1) + nx * y, mask=mask, other=0.0)
++    u_s = tl.load(U + x + nx * (y - 1), mask=mask, other=0.0)
++    u_n = tl.load(U + x + nx * (y + 1), mask=mask, other=0.0)
++    DeltaU = (u_w + u_e + u_s + u_n - 4.0 * u) / dx
+ 
+-    # Update concentration fields
+-    u = tl.load(U + i, mask=mask)
+-    v = tl.load(V + i, mask=mask)
+-    UVV = u * (v * v)
+-    tl.store(DU + i, D_u * DeltaU - UVV + F * (1 - u), mask=mask)
+-    tl.store(DV + i, D_v * DeltaV + UVV - (F + k) * v, mask=mask)
++    v_w = tl.load(V + (x - 1) + nx * y, mask=mask, other=0.0)
++    v_e = tl.load(V + (x + 1) + nx * y, mask=mask, other=0.0)
++    v_s = tl.load(V + x + nx * (y - 1), mask=mask, other=0.0)
++    v_n = tl.load(V + x + nx * (y + 1), mask=mask, other=0.0)
++    DeltaV = (v_w + v_e + v_s + v_n - 4.0 * v) / dx
+ 
+-
+-@triton.jit
+-def update_gs_triton(U, V, DU, DV, P, nx, ny, BLOCK: tl.constexpr):
+-    x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[None, :]
+-    y = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[:, None]
+-    dt = tl.load(P + 4)
+-
+-    # Skip ghost cells on the boundaries
+-    mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1)
+-    i = x + nx * y
+-
+-    # Update concentration fields
+-    tl.store(U + i, tl.load(U + i, mask=mask) + tl.load(DU + i, mask=mask) * dt, mask=mask)
+-    tl.store(V + i, tl.load(V + i, mask=mask) + tl.load(DV + i, mask=mask) * dt, mask=mask)
++    uvv = u * (v * v)
++    du = D_u * DeltaU - uvv + F * (1.0 - u)
++    dv = D_v * DeltaV + uvv - (F + k) * v
++    tl.store(U + i, u + du * dt, mask=mask)
++    tl.store(V + i, v + dv * dt, mask=mask)
+ 
+ 
+ @dataclass
+@@ -73,28 +66,80 @@ class CandidateState:
+     V: torch.Tensor
+     DU: torch.Tensor
+     DV: torch.Tensor
++    P: torch.Tensor | None = field(default=None, repr=False)
++    _step_graph: torch.cuda.CUDAGraph | None = field(default=None, repr=False)
++    _graph_shape: tuple[int, int] | None = field(default=None, repr=False)
+ 
+ 
+ def prepare_candidate(U: np.ndarray, V: np.ndarray) -> CandidateState:
+     # Transfer to the GPU
+     U_gpu = torch.from_numpy(np.ascontiguousarray(U)).to("cuda")
+     V_gpu = torch.from_numpy(np.ascontiguousarray(V)).to("cuda")
+-    return CandidateState(U_gpu, V_gpu, torch.empty_like(U_gpu), torch.empty_like(V_gpu))
++    return CandidateState(
++        U_gpu,
++        V_gpu,
++        torch.empty_like(U_gpu),
++        torch.empty_like(V_gpu),
++    )
++
++
++def _params_tensor(state: CandidateState, p) -> torch.Tensor:
++    if state.P is None:
++        state.P = torch.tensor(
++            [p.D_u, p.D_v, p.F, p.k, p.dt, p.dx], dtype=torch.float64, device="cuda"
++        )
++    return state.P
++
++
++def _launch_step(state: CandidateState, P: torch.Tensor, nx: int, ny: int) -> None:
++    def grid(meta):
++        block = meta["BLOCK"]
++        return (triton.cdiv(nx, block), triton.cdiv(ny, block))
++
++    gray_scott_step_triton[grid](state.U, state.V, P, nx, ny)
++
++
++def _ensure_step_graph(state: CandidateState, P: torch.Tensor, nx: int, ny: int) -> None:
++    shape = (ny, nx)
++    if state._step_graph is not None and state._graph_shape == shape:
++        return
++
++    state._step_graph = None
++    state._graph_shape = shape
++
++    warm = CandidateState(
++        state.U.clone(),
++        state.V.clone(),
++        state.DU,
++        state.DV,
++        P,
++    )
++    _launch_step(warm, P, nx, ny)
++    torch.cuda.synchronize()
++
++    u_before = state.U.clone()
++    v_before = state.V.clone()
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        _launch_step(state, P, nx, ny)
++    state.U.copy_(u_before)
++    state.V.copy_(v_before)
++    state._step_graph = graph
+ 
+ 
+ def run_candidate(state: CandidateState, p, steps: int) -> CandidateState:
+     ny, nx = state.U.shape
+-    P = torch.tensor([p.D_u, p.D_v, p.F, p.k, p.dt, p.dx], dtype=torch.float64, device="cuda")
+-    grid = (triton.cdiv(nx, BLOCK), triton.cdiv(ny, BLOCK))
++    P = _params_tensor(state, p)
++    if steps < _GRAPH_STEP_THRESHOLD:
++        for _ in range(steps):
++            _launch_step(state, P, nx, ny)
++        return state
++
++    _ensure_step_graph(state, P, nx, ny)
+     for _ in range(steps):
+-        calculate_gs_triton[grid](
+-            state.DU, state.DV, state.U, state.V, P, nx, ny, BLOCK=BLOCK, num_warps=8
+-        )
+-        update_gs_triton[grid](
+-            state.U, state.V, state.DU, state.DV, P, nx, ny, BLOCK=BLOCK, num_warps=8
+-        )
++        state._step_graph.replay()
+     return state
+ 
+ 
+ def candidate_fields(state: CandidateState) -> tuple[np.ndarray, np.ndarray]:
+-    return state.U.cpu().numpy(), state.V.cpu().numpy()
++    return state.U.cpu().numpy(), state.V.cpu().numpy()
+\ No newline at end of file

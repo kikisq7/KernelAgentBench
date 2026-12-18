@@ -1,0 +1,80 @@
+{
+  "baseline_commit": "d2aaafb2fcee05a3a3b052b78582c43e33683c97",
+  "candidate_id": "householder-qr-v2-python-cpu-composer-2.5-r1-i2-1a61e575aea2",
+  "created_at": "2026-12-18T15:38:05.157720Z",
+  "evaluation": {
+    "atol": 1e-10,
+    "correctness_dtypes": [
+      "Float32",
+      "Float64"
+    ],
+    "correctness_shapes": [
+      [
+        1,
+        1
+      ],
+      [
+        1,
+        4
+      ],
+      [
+        4,
+        1
+      ],
+      [
+        3,
+        5
+      ],
+      [
+        5,
+        3
+      ],
+      [
+        8,
+        8
+      ],
+      [
+        17,
+        13
+      ]
+    ],
+    "correctness_steps": [
+      1
+    ],
+    "cpu_threads": 4,
+    "dtype": "Float64",
+    "float64_atol": 1e-10,
+    "float64_rtol": 1e-08,
+    "max_regression_fraction": 0.03,
+    "min_relative_improvement": 0.05,
+    "performance_shapes": [
+      [
+        256,
+        256
+      ],
+      [
+        512,
+        512
+      ],
+      [
+        1024,
+        1024
+      ]
+    ],
+    "repetitions": 3,
+    "rtol": 1e-08,
+    "steps": 1,
+    "warmups": 1
+  },
+  "iteration": 2,
+  "kernel_family": "householder_qr",
+  "language": "python-cpu",
+  "parent_candidate_id": "householder-qr-v2-python-cpu-composer-2.5-r1-i1-07ba3156d413",
+  "patch_file": "candidate.patch",
+  "patch_sha256": "1a61e575aea2df03fceabd59f36a7b3276e7e7d77360238102a0141c492354ba",
+  "prompt_sha256": "85dc3da61b0360b8ad06297f96ec91db0e9b5630c4d32b880af647ea99115090",
+  "schema_version": "3.0",
+  "study_hash": "021464353137840ed6ddec6c08bebee3e027d8912b3e875274cba9a09072f228",
+  "task_version": "householder-qr-v2",
+  "trial_id": "householder-qr-v2-python-cpu-composer-2.5-r1"
+}

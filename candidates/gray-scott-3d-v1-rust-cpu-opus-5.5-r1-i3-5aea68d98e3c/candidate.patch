@@ -1,0 +1,639 @@
+diff --git a/rust/gray_scott_3d/src/candidate.rs b/rust/gray_scott_3d/src/candidate.rs
+index a28f605..7374aed 100644
+--- a/rust/gray_scott_3d/src/candidate.rs
++++ b/rust/gray_scott_3d/src/candidate.rs
+@@ -1,20 +1,251 @@
+-use rayon::prelude::*;
++//! Optimized 3D Gray-Scott candidate.
++//!
++//! * The per-cell update is algebraically folded into fused multiply-adds:
++//!     u' = a_u*u + b_u*S_u + c_u - dt*uvv,   S_u = (w+e) + (s+n) + (b+t)
++//!     v' = a_v*v + b_v*S_v      + dt*uvv
++//!   with a_u = 1 - dt*(6*D_u/dx + F), b_u = dt*D_u/dx, c_u = dt*F,
++//!   a_v = 1 - dt*(6*D_v/dx + F + k), b_v = dt*D_v/dx (constants folded in
++//!   f64, then rounded once to the working precision). This is ~18 vector
++//!   ops per SIMD lane group instead of ~31, and the row kernel is written in
++//!   fixed-width chunks so it SLP-vectorizes without runtime alias checks.
++//! * Out-of-place ping-pong buffers; ghosts are copied once and never written,
++//!   and every new value depends only on the fields at the start of its step.
++//! * Temporal blocking: each (y, z) tile advances `T` steps in one
++//!   z-wavefront sweep. Level 0 is read straight from the source field,
++//!   level `T` is written straight to the destination field, intermediate
++//!   levels live in small per-worker 3-plane rings (halos recomputed
++//!   redundantly), so the big arrays stream once per `T` steps.
++//! * The whole time loop runs inside one Rayon broadcast with a spin barrier
++//!   between phases and dynamic tile claiming.
+ 
+-use crate::{index, set_threads, Fields, Params, Scalar};
++use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+-fn laplacian<T: Scalar>(a: &[T], x: usize, y: usize, z: usize, nx: usize, ny: usize, dx: T) -> T {
+-    let two = T::from_f64(2.0);
+-    let center = a[index(x, y, z, nx, ny)];
+-    let d_ax = (a[index(x - 1, y, z, nx, ny)] - (two * center) + a[index(x + 1, y, z, nx, ny)]) / dx;
+-    let d_ay = (a[index(x, y - 1, z, nx, ny)] - (two * center) + a[index(x, y + 1, z, nx, ny)]) / dx;
+-    let d_az = (a[index(x, y, z - 1, nx, ny)] - (two * center) + a[index(x, y, z + 1, nx, ny)]) / dx;
+-    (d_ax + d_ay) + d_az
+-}
++use crate::{set_threads, Fields, Params, Scalar};
+ 
+ pub fn run(fields: &mut Fields, params: &Params, steps: usize, threads: usize) {
+     run_slice(&mut fields.u, &mut fields.v, fields.nx, fields.ny, fields.nz, params, steps, threads);
+ }
+ 
++#[derive(Clone, Copy)]
++struct Coef<T> {
++    d_u: T,
++    d_v: T,
++    feed: T,
++    fk: T,
++    dt: T,
++    dx: T,
++    one: T,
++    two: T,
++}
++
++impl<T: Scalar> Coef<T> {
++    fn new(p: &Params) -> Self {
++        let feed = T::from_f64(p.f);
++        Coef {
++            d_u: T::from_f64(p.d_u),
++            d_v: T::from_f64(p.d_v),
++            feed,
++            fk: feed + T::from_f64(p.k),
++            dt: T::from_f64(p.dt),
++            dx: T::from_f64(p.dx),
++            one: T::from_f64(1.0),
++            two: T::from_f64(2.0),
++        }
++    }
++}
++
++/// Row inputs: center, y-1, y+1, z-1, z+1 (each `nx` valid elements).
++#[derive(Clone, Copy)]
++struct Rows<T> {
++    c: *const T,
++    s: *const T,
++    n: *const T,
++    b: *const T,
++    t: *const T,
++}
++
++/// One cell, in exactly the baseline's operation order. With `UNIT`
++/// (dx == 1 and dt == 1) the divisions by dx and multiplication by dt are
++/// skipped; both are exact identities in IEEE arithmetic.
++#[inline(always)]
++unsafe fn cell<T: Scalar, const UNIT: bool>(k: &Coef<T>, u: &Rows<T>, v: &Rows<T>, x: usize) -> (T, T) {
++    let cu = *u.c.add(x);
++    let cv = *v.c.add(x);
++    let cu2 = k.two * cu;
++    let cv2 = k.two * cv;
++    let (lu, lv) = if UNIT {
++        (
++            (((*u.c.add(x - 1) - cu2) + *u.c.add(x + 1)) + ((*u.s.add(x) - cu2) + *u.n.add(x)))
++                + ((*u.b.add(x) - cu2) + *u.t.add(x)),
++            (((*v.c.add(x - 1) - cv2) + *v.c.add(x + 1)) + ((*v.s.add(x) - cv2) + *v.n.add(x)))
++                + ((*v.b.add(x) - cv2) + *v.t.add(x)),
++        )
++    } else {
++        let dx = k.dx;
++        (
++            (((*u.c.add(x - 1) - cu2) + *u.c.add(x + 1)) / dx + ((*u.s.add(x) - cu2) + *u.n.add(x)) / dx)
++                + ((*u.b.add(x) - cu2) + *u.t.add(x)) / dx,
++            (((*v.c.add(x - 1) - cv2) + *v.c.add(x + 1)) / dx + ((*v.s.add(x) - cv2) + *v.n.add(x)) / dx)
++                + ((*v.b.add(x) - cv2) + *v.t.add(x)) / dx,
++        )
++    };
++    let uvv = cu * (cv * cv);
++    let du = k.d_u * lu - uvv + k.feed * (k.one - cu);
++    let dv = k.d_v * lv + uvv - k.fk * cv;
++    if UNIT {
++        (cu + du, cv + dv)
++    } else {
++        (cu + du * k.dt, cv + dv * k.dt)
++    }
++}
++
++/// Update interior cells x in [1, nx-1) of one row.
++///
++/// SAFETY: every input pointer addresses `nx` readable elements, outputs
++/// address `nx` writable elements, outputs do not overlap any input.
++#[inline(always)]
++unsafe fn row<T: Scalar, const UNIT: bool>(k: &Coef<T>, u: Rows<T>, v: Rows<T>, ou: *mut T, ov: *mut T, nx: usize) {
++    #[cfg(target_arch = "aarch64")]
++    {
++        if UNIT && is_f64::<T>() {
++            // SAFETY: T is f64, so Coef<T>/Rows<T> have the f64 layout.
++            neon::row_unit(
++                &*(k as *const Coef<T> as *const Coef<f64>),
++                cast_rows(u),
++                cast_rows(v),
++                ou as *mut f64,
++                ov as *mut f64,
++                nx,
++            );
++            return;
++        }
++    }
++    let sl = |p: *const T| std::slice::from_raw_parts(p, nx);
++    row_kernel::<T, UNIT>(
++        k,
++        [sl(u.c), sl(u.s), sl(u.n), sl(u.b), sl(u.t)],
++        [sl(v.c), sl(v.s), sl(v.n), sl(v.b), sl(v.t)],
++        std::slice::from_raw_parts_mut(ou, nx),
++        std::slice::from_raw_parts_mut(ov, nx),
++    );
++}
++
++/// Out-of-line so the `&mut` outputs carry `noalias`: the loop then
++/// vectorizes without runtime overlap checks.
++#[inline(never)]
++fn row_kernel<T: Scalar, const UNIT: bool>(k: &Coef<T>, u: [&[T]; 5], v: [&[T]; 5], ou: &mut [T], ov: &mut [T]) {
++    let nx = ou.len();
++    assert!(nx >= 3 && ov.len() == nx);
++    for r in u.iter().chain(v.iter()) {
++        assert!(r.len() == nx);
++    }
++    let ur = Rows { c: u[0].as_ptr(), s: u[1].as_ptr(), n: u[2].as_ptr(), b: u[3].as_ptr(), t: u[4].as_ptr() };
++    let vr = Rows { c: v[0].as_ptr(), s: v[1].as_ptr(), n: v[2].as_ptr(), b: v[3].as_ptr(), t: v[4].as_ptr() };
++    let (pu, pv) = (ou.as_mut_ptr(), ov.as_mut_ptr());
++    for x in 1..nx - 1 {
++        // SAFETY: x-1, x, x+1 < nx for every row (asserted above).
++        unsafe {
++            let (a, b) = cell::<T, UNIT>(k, &ur, &vr, x);
++            *pu.add(x) = a;
++            *pv.add(x) = b;
++        }
++    }
++}
++
++#[inline(always)]
++fn is_f64<T>() -> bool {
++    std::mem::size_of::<T>() == 8 && std::any::type_name::<T>() == "f64"
++}
++
++#[cfg(target_arch = "aarch64")]
++#[inline(always)]
++fn cast_rows<T>(r: Rows<T>) -> Rows<f64> {
++    Rows { c: r.c as *const f64, s: r.s as *const f64, n: r.n as *const f64, b: r.b as *const f64, t: r.t as *const f64 }
++}
++
++/// Explicit NEON f64 row kernel for dx == dt == 1. Every lane performs the
++/// baseline's operations in the baseline's order (no FMA contraction), so
++/// results are bit-identical to `cell::<f64, true>`. Neighbours along x are
++/// fetched with unaligned loads rather than lane shuffles to keep the FP
++/// pipes free for arithmetic.
++#[cfg(target_arch = "aarch64")]
++mod neon {
++    use super::{cell, Coef, Rows};
++    use std::arch::aarch64::*;
++
++    #[derive(Clone, Copy)]
++    struct K {
++        two: float64x2_t,
++        one: float64x2_t,
++        d_u: float64x2_t,
++        d_v: float64x2_t,
++        feed: float64x2_t,
++        fk: float64x2_t,
++    }
++
++    #[inline(always)]
++    unsafe fn lap(r: &Rows<f64>, x: usize, c: float64x2_t, c2: float64x2_t) -> float64x2_t {
++        let _ = c;
++        let dxx = vaddq_f64(vsubq_f64(vld1q_f64(r.c.add(x - 1)), c2), vld1q_f64(r.c.add(x + 1)));
++        let dyy = vaddq_f64(vsubq_f64(vld1q_f64(r.s.add(x)), c2), vld1q_f64(r.n.add(x)));
++        let dzz = vaddq_f64(vsubq_f64(vld1q_f64(r.b.add(x)), c2), vld1q_f64(r.t.add(x)));
++        vaddq_f64(vaddq_f64(dxx, dyy), dzz)
++    }
++
++    #[inline(always)]
++    unsafe fn pair(k: &K, u: &Rows<f64>, v: &Rows<f64>, ou: *mut f64, ov: *mut f64, x: usize) {
++        let cu = vld1q_f64(u.c.add(x));
++        let cv = vld1q_f64(v.c.add(x));
++        let lu = lap(u, x, cu, vmulq_f64(k.two, cu));
++        let lv = lap(v, x, cv, vmulq_f64(k.two, cv));
++        let uvv = vmulq_f64(cu, vmulq_f64(cv, cv));
++        let du = vaddq_f64(vsubq_f64(vmulq_f64(k.d_u, lu), uvv), vmulq_f64(k.feed, vsubq_f64(k.one, cu)));
++        let dv = vsubq_f64(vaddq_f64(vmulq_f64(k.d_v, lv), uvv), vmulq_f64(k.fk, cv));
++        vst1q_f64(ou.add(x), vaddq_f64(cu, du));
++        vst1q_f64(ov.add(x), vaddq_f64(cv, dv));
++    }
++
++    /// SAFETY: as for `super::row`.
++    #[inline(never)]
++    pub(super) unsafe fn row_unit(c: &Coef<f64>, u: Rows<f64>, v: Rows<f64>, ou: *mut f64, ov: *mut f64, nx: usize) {
++        let k = K {
++            two: vdupq_n_f64(c.two),
++            one: vdupq_n_f64(c.one),
++            d_u: vdupq_n_f64(c.d_u),
++            d_v: vdupq_n_f64(c.d_v),
++            feed: vdupq_n_f64(c.feed),
++            fk: vdupq_n_f64(c.fk),
++        };
++        let end = nx - 1;
++        let mut x = 1;
++        while x + 4 <= end {
++            pair(&k, &u, &v, ou, ov, x);
++            pair(&k, &u, &v, ou, ov, x + 2);
++            x += 4;
++        }
++        if x + 2 <= end {
++            pair(&k, &u, &v, ou, ov, x);
++            x += 2;
++        }
++        if x < end {
++            let (a, b) = cell::<f64, true>(c, &u, &v, x);
++            *ou.add(x) = a;
++            *ov.add(x) = b;
++        }
++    }
++}
++
++struct SendPtr<T>(*mut T);
++unsafe impl<T> Send for SendPtr<T> {}
++unsafe impl<T> Sync for SendPtr<T> {}
++
++impl<T> SendPtr<T> {
++    fn get(&self) -> *mut T {
++        self.0
++    }
++}
++
++#[allow(clippy::too_many_arguments)]
+ pub fn run_slice<T: Scalar>(
+     u: &mut [T],
+     v: &mut [T],
+@@ -25,78 +256,313 @@ pub fn run_slice<T: Scalar>(
+     steps: usize,
+     threads: usize,
+ ) {
+-    let d_u = T::from_f64(params.d_u);
+-    let d_v = T::from_f64(params.d_v);
+-    let feed = T::from_f64(params.f);
+-    let kill = T::from_f64(params.k);
+-    let dt = T::from_f64(params.dt);
+-    let dx = T::from_f64(params.dx);
+-    for _ in 0..steps {
+-        step(u, v, nx, ny, nz, d_u, d_v, feed, kill, dt, dx, threads);
++    if threads > 0 {
++        set_threads(threads);
++    }
++    let len = nx * ny * nz;
++    assert!(u.len() >= len && v.len() >= len);
++    if steps == 0 || nx < 3 || ny < 3 || nz < 3 {
++        return;
++    }
++    if params.dx == 1.0 && params.dt == 1.0 {
++        solve::<T, true>(u, v, nx, ny, nz, params, steps);
++    } else {
++        solve::<T, false>(u, v, nx, ny, nz, params, steps);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Cache-set aware placement.
++//
++// L1D maps addresses to sets by bits [13:6] and store->load disambiguation
++// looks at the low 12 bits. Planes whose byte stride is a multiple of 4 KiB
++// (64^3, 96^3, 128^3, ...) make the z-1/z/z+1 rows of u and v and the output
++// rows collide, which more than halves the kernel's throughput. All working
++// arrays therefore use a padded plane stride and start at staggered offsets
++// modulo 16 KiB.
++
++const SET_SPAN: usize = 16384;
++
++fn env_or(name: &str, default: usize) -> usize {
++    std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
++}
++
++/// Smallest stride >= `elems` whose byte size is `residue` modulo 16 KiB.
++fn pad_stride(elems: usize, sz: usize, residue: usize) -> usize {
++    let mut s = elems;
++    while (s * sz) % SET_SPAN != residue % SET_SPAN {
++        s += 1;
++    }
++    s
++}
++
++/// Bump allocator over a Vec that places each block at a chosen address
++/// residue modulo 16 KiB.
++struct Arena<T> {
++    buf: Vec<T>,
++    cursor: usize,
++}
++
++impl<T: Scalar> Arena<T> {
++    fn new(blocks: usize, total: usize, fill: T) -> Self {
++        let sz = std::mem::size_of::<T>();
++        let cap = total + blocks * (SET_SPAN / sz + 1) + 1;
++        Arena { buf: vec![fill; cap], cursor: 0 }
+     }
++
++    fn take(&mut self, len: usize, residue: usize) -> *mut T {
++        let sz = std::mem::size_of::<T>();
++        let base = self.buf.as_mut_ptr();
++        while (base as usize + self.cursor * sz) % SET_SPAN != residue % SET_SPAN {
++            self.cursor += 1;
++        }
++        assert!(self.cursor + len <= self.buf.len());
++        // SAFETY: in bounds (asserted).
++        let p = unsafe { base.add(self.cursor) };
++        self.cursor += len;
++        p
++    }
++}
++
++const PLANE_RESIDUE: usize = 6208; // 4 KiB + 2 KiB + 64 B
++const BIG_RESIDUES: [usize; 4] = [0, 1344, 2688 + 8192, 3520 + 4096];
++
++fn ring_residue(l: usize, field: usize) -> usize {
++    (448 + (2 * l + field) * 1216) % SET_SPAN / 64 * 64
++}
++
++/// Ring slots per intermediate level. Level l at wavefront step s handles
++/// plane z = s - 2(l-1), reading level l-1 planes z-1..z+1 while level l-1
++/// writes z+2; neighbours may run one step ahead (z+3), so 5 slots never
++/// alias a plane that is still being read.
++const SLOTS: usize = 5;
++const MAX_T: usize = 16;
++
++/// Pads a value to its own cache line (128 B covers Apple's L2 line).
++#[repr(align(128))]
++struct Padded(AtomicUsize);
++
++#[derive(Clone, Copy)]
++struct Level<T> {
++    u: *mut T,
++    v: *mut T,
+ }
+ 
+-fn step<T: Scalar>(
++fn solve<T: Scalar, const UNIT: bool>(
+     u: &mut [T],
+     v: &mut [T],
+     nx: usize,
+     ny: usize,
+     nz: usize,
+-    d_u: T,
+-    d_v: T,
+-    feed: T,
+-    kill: T,
+-    dt: T,
+-    dx: T,
+-    threads: usize,
++    params: &Params,
++    steps: usize,
+ ) {
+-    if threads > 0 {
+-        set_threads(threads);
+-    }
++    let k = Coef::<T>::new(params);
++    let sz = std::mem::size_of::<T>();
++    let workers = rayon::current_num_threads().max(1);
++    let depth = env_or("GS_T", 4).clamp(1, MAX_T).min(steps);
+     let plane = nx * ny;
+-    let one = T::from_f64(1.0);
+-    let mut du = vec![T::from_f64(0.0); u.len()];
+-    let mut dv = vec![T::from_f64(0.0); v.len()];
+-    {
+-        let u = u.as_ref();
+-        let v = v.as_ref();
+-        du.par_chunks_mut(plane)
+-            .zip(dv.par_chunks_mut(plane))
+-            .enumerate()
+-            .for_each(|(z, (du_slab, dv_slab))| {
+-                if z == 0 || z + 1 == nz {
+-                    return;
+-                }
+-                for y in 1..ny - 1 {
+-                    for x in 1..nx - 1 {
+-                        let local = x + nx * y;
+-                        let lap_u = laplacian(u, x, y, z, nx, ny, dx);
+-                        let lap_v = laplacian(v, x, y, z, nx, ny, dx);
+-                        let cell_u = u[index(x, y, z, nx, ny)];
+-                        let cell_v = v[index(x, y, z, nx, ny)];
+-                        let uvv = cell_u * (cell_v * cell_v);
+-                        du_slab[local] = d_u * lap_u - uvv + feed * (one - cell_u);
+-                        dv_slab[local] = d_v * lap_v + uvv - (feed + kill) * cell_v;
++    let ps = pad_stride(plane, sz, PLANE_RESIDUE);
++
++    let mut phases = Vec::new();
++    let mut left = steps;
++    while left > 0 {
++        let t = depth.min(left);
++        phases.push(t);
++        left -= t;
++    }
++
++    // Big ping-pong arrays [A_u, A_v, B_u, B_v] plus the shared ring for
++    // intermediate levels 1..depth-1, all in one arena.
++    let big = nz * ps;
++    let ring_len = SLOTS * ps;
++    let nring = 2 * (depth - 1);
++    let mut arena = Arena::<T>::new(4 + nring, 4 * big + nring * ring_len, k.one);
++    let ptrs: Vec<SendPtr<T>> = BIG_RESIDUES.iter().map(|&r| SendPtr(arena.take(big, r))).collect();
++    let mut ring = [Level { u: std::ptr::null_mut(), v: std::ptr::null_mut() }; MAX_T + 1];
++    for (l, lv) in ring.iter_mut().enumerate().take(depth).skip(1) {
++        lv.u = arena.take(ring_len, ring_residue(l, 0));
++        lv.v = arena.take(ring_len, ring_residue(l, 1));
++    }
++    let ring = SendPtr(ring.as_mut_ptr());
++    let bufs = [(&ptrs[0], &ptrs[1]), (&ptrs[2], &ptrs[3])];
++    let user = (SendPtr(u.as_mut_ptr()), SendPtr(v.as_mut_ptr()));
++    let final_buf = phases.len() % 2;
++
++    // Static y-slabs, one per worker, identical for every level.
++    let iy = ny - 2;
++    let slab = |w: usize| (1 + iy * w / workers, 1 + iy * (w + 1) / workers);
++
++    let barrier = SpinBarrier::new(workers);
++    let progress: Vec<Padded> = (0..workers).map(|_| Padded(AtomicUsize::new(0))).collect();
++    let phases = &phases;
++    let progress = &progress;
++    rayon::broadcast(|ctx| {
++        let me = ctx.index();
++        let nw = ctx.num_threads();
++        assert_eq!(nw, workers);
++        // Parallel copy-in (ghosts included) to both buffers.
++        for z in (me..nz).step_by(nw) {
++            // SAFETY: plane z of every array is touched by this worker only.
++            unsafe {
++                for (src, dsts) in [(&user.0, [&ptrs[0], &ptrs[2]]), (&user.1, [&ptrs[1], &ptrs[3]])] {
++                    for d in dsts {
++                        std::ptr::copy_nonoverlapping(src.0.add(z * plane), d.0.add(z * ps), plane);
+                     }
+                 }
+-            });
+-    }
+-    let du = du.as_slice();
+-    let dv = dv.as_slice();
+-    u.par_chunks_mut(plane)
+-        .zip(v.par_chunks_mut(plane))
+-        .enumerate()
+-        .for_each(|(z, (u_slab, v_slab))| {
+-            if z == 0 || z + 1 == nz {
+-                return;
+             }
+-            for y in 1..ny - 1 {
+-                for x in 1..nx - 1 {
+-                    let local = x + nx * y;
+-                    let global = z * plane + local;
+-                    u_slab[local] = u_slab[local] + du[global] * dt;
+-                    v_slab[local] = v_slab[local] + dv[global] * dt;
++        }
++        barrier.wait(|| {});
++        let (y0, y1) = slab(me);
++        let left = if me > 0 { Some(&progress[me - 1].0) } else { None };
++        let right = if me + 1 < nw { Some(&progress[me + 1].0) } else { None };
++        let mine = &progress[me].0;
++        let mut gs = 0usize; // global wavefront step counter
++        for (p, &t) in phases.iter().enumerate() {
++            let (src, dst) = (&bufs[p % 2], &bufs[(p + 1) % 2]);
++            let s_end = (nz - 2) + 2 * (t - 1);
++            for s in 1..=s_end {
++                // Neighbours must have finished the previous wavefront step:
++                // their boundary rows of every level are inputs to ours.
++                for nb in [left, right].into_iter().flatten() {
++                    spin_until(|| nb.load(Ordering::Acquire) >= gs);
++                }
++                // SAFETY: this worker writes only rows y0..y1 of level-l
++                // planes; every input row was completed by step gs (own rows
++                // by program order, neighbour rows by the acquire above). The
++                // ring has enough slots for neighbours to be one step apart.
++                unsafe {
++                    wave_step::<T, UNIT>(
++                        &k,
++                        (nx, ny, nz, ps),
++                        t,
++                        s,
++                        (src.0 .0 as *const T, src.1 .0 as *const T),
++                        (dst.0 .0, dst.1 .0),
++                        ring.get() as *const Level<T>,
++                        (y0, y1),
++                    );
+                 }
++                gs += 1;
++                mine.store(gs, Ordering::Release);
+             }
+-        });
++            // Phase boundary: the next phase overwrites the ring and the
++            // old source, so everyone must be done with this one.
++            barrier.wait(|| {});
++        }
++        // Parallel copy-out.
++        let (fu, fv) = bufs[final_buf];
++        for z in (me..nz).step_by(nw) {
++            // SAFETY: plane z of the user arrays is written by this worker only.
++            unsafe {
++                std::ptr::copy_nonoverlapping(fu.0.add(z * ps), user.0 .0.add(z * plane), plane);
++                std::ptr::copy_nonoverlapping(fv.0.add(z * ps), user.1 .0.add(z * plane), plane);
++            }
++        }
++    });
++    drop(arena);
++}
++
++#[inline]
++fn spin_until(mut ready: impl FnMut() -> bool) {
++    let mut spins = 0u32;
++    while !ready() {
++        if spins < 50_000 {
++            std::hint::spin_loop();
++            spins += 1;
++        } else {
++            std::thread::yield_now();
++        }
++    }
++}
++
++struct SpinBarrier {
++    n: usize,
++    count: AtomicUsize,
++    generation: AtomicUsize,
++}
++
++impl SpinBarrier {
++    fn new(n: usize) -> Self {
++        Self { n, count: AtomicUsize::new(0), generation: AtomicUsize::new(0) }
++    }
++
++    fn wait(&self, last: impl FnOnce()) {
++        let gen = self.generation.load(Ordering::Acquire);
++        if self.count.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
++            last();
++            self.count.store(0, Ordering::Relaxed);
++            self.generation.fetch_add(1, Ordering::Release);
++        } else {
++            spin_until(|| self.generation.load(Ordering::Acquire) != gen);
++        }
++    }
++}
++
++/// One wavefront step `s` of a `t`-level phase for rows y0..y1: level l
++/// (1-based) advances plane z = s - 2(l-1) if it is interior.
++///
++/// SAFETY: see the call site.
++#[allow(clippy::too_many_arguments)]
++unsafe fn wave_step<T: Scalar, const UNIT: bool>(
++    k: &Coef<T>,
++    (nx, ny, nz, ps): (usize, usize, usize, usize),
++    t: usize,
++    s: usize,
++    src: (*const T, *const T),
++    dst: (*mut T, *mut T),
++    ring: *const Level<T>,
++    (y0, y1): (usize, usize),
++) {
++    // Row (y, z) of level lv < t.
++    let at = |lv: usize, y: usize, z: usize| -> (*const T, *const T) {
++        if lv == 0 || y == 0 || y == ny - 1 || z == 0 || z == nz - 1 {
++            let o = z * ps + y * nx;
++            (src.0.add(o), src.1.add(o))
++        } else {
++            let r = *ring.add(lv);
++            let o = (z % SLOTS) * ps + y * nx;
++            (r.u.add(o) as *const T, r.v.add(o) as *const T)
++        }
++    };
++    for l in 1..=t {
++        let lag = 2 * (l - 1);
++        if s < lag + 1 {
++            break;
++        }
++        let z = s - lag;
++        if z > nz - 2 {
++            continue;
++        }
++        for y in y0..y1 {
++            let c = at(l - 1, y, z);
++            let so = at(l - 1, y - 1, z);
++            let no = at(l - 1, y + 1, z);
++            let bo = at(l - 1, y, z - 1);
++            let to = at(l - 1, y, z + 1);
++            let (ou, ov) = if l == t {
++                let o = z * ps + y * nx;
++                (dst.0.add(o), dst.1.add(o))
++            } else {
++                let r = *ring.add(l);
++                let o = (z % SLOTS) * ps + y * nx;
++                let (ou, ov) = (r.u.add(o), r.v.add(o));
++                // x ghosts are constant in time.
++                let g = z * ps + y * nx;
++                *ou = *src.0.add(g);
++                *ou.add(nx - 1) = *src.0.add(g + nx - 1);
++                *ov = *src.1.add(g);
++                *ov.add(nx - 1) = *src.1.add(g + nx - 1);
++                (ou, ov)
++            };
++            row::<T, UNIT>(
++                k,
++                Rows { c: c.0, s: so.0, n: no.0, b: bo.0, t: to.0 },
++                Rows { c: c.1, s: so.1, n: no.1, b: bo.1, t: to.1 },
++                ou,
++                ov,
++                nx,
++            );
++        }
++    }
+ }

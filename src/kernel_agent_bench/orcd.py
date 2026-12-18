@@ -1023,6 +1023,7 @@ def remote_eval_command(config: OrcdConfig, script: str) -> str:
 
 
 def _ssh_stdout(config: OrcdConfig, remote: str) -> str:
+    probe_ssh(config)
     completed = subprocess.run(
         ssh_base(config, batch=True) + [remote],
         text=True,
@@ -1134,6 +1135,7 @@ def queued_hold_job_id(local_project: Path) -> str:
 
 def ensure_held_salloc(config: OrcdConfig, local_project: Path) -> OrcdConfig:
     """Reuse one held H200 allocation (srun), requesting a new one when it is gone or ending."""
+    probe_ssh(config)
     config = _orcd_with_disk_salloc(config, local_project)
     job_id = config.salloc_job_id.strip()
     state = slurm_job_state(config, job_id)

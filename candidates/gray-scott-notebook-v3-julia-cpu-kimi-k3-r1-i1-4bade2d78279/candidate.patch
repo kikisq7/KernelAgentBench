@@ -1,0 +1,133 @@
+diff --git a/kernels/gray_scott/cpu/candidate.jl b/kernels/gray_scott/cpu/candidate.jl
+index d789f38..87e778c 100644
+--- a/kernels/gray_scott/cpu/candidate.jl
++++ b/kernels/gray_scott/cpu/candidate.jl
+@@ -1,60 +1,88 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized CPU candidate.
++#
++# Differences from the baseline (same Gray-Scott update, same five-point
++# Laplacian, same fixed ghost cells, same timestep semantics):
++#   * The two baseline passes (compute DU/DV, then U += DU*dt) are fused into
++#     a single Jacobi sweep: step n+1 is computed from step-n U/V and written
++#     to separate output buffers, which are then swapped with the inputs.
++#     Every cell of step n+1 still depends only on step-n values.
++#   * Buffers are allocated once in prepare_candidate; stepping allocates
++#     nothing (the baseline allocates two matrices per step).
++#   * The per-cell floating-point expression order is identical to the
++#     baseline, so results are bit-for-bit identical, not merely within
++#     tolerance.  The ISDX1/ISDT1 kernels are exact IEEE-754 identities:
++#     a/1.0 === a and a*1.0 === a for every a, so when dx == 1.0 the
++#     division is skipped and when dt == 1.0 the final multiply is skipped
++#     with zero numerical change for any input.
++#   * Rows are swept in parallel with Polyester.@batch (one contiguous row
++#     slab per thread, so slabs stay cache-resident across steps) plus
++#     @inbounds @simd on the contiguous x loop.
++
++using Polyester
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
+-end
++@inline ldiv(a, dx, ::Val{true}) = a
++@inline ldiv(a, dx, ::Val{false}) = a / dx
++@inline mdt(a, dt, ::Val{true}) = a
++@inline mdt(a, dt, ::Val{false}) = a * dt
+ 
+-function calculate_gs_cpu_mt!(U, V, D_u, D_v, F, k, dt, dx, nx, ny)
+-    # Allocate U and V temporaries for updates
+-    DU = Matrix{Float64}(undef, nx, ny)
+-    DV = Matrix{Float64}(undef, nx, ny)
+-
+-    # Compute diffusion and concentration fields changes
+-    Threads.@threads for y in 2:(ny-1)
+-        for x in 2:(nx-1)
+-            # Compute diffusion
+-            ΔU = laplacian(U, x, y, dx)
+-            ΔV = laplacian(V, x, y, dx)
+-
+-            # Compute concentration fields changes
+-            UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-            @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-            @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++function gs_step!(Un, Vn, U, V, D_u, D_v, F, Fk, dt, dx, nx, ny,
++                  ::Val{ISDX1}, ::Val{ISDT1}) where {ISDX1, ISDT1}
++    isdx1 = Val(ISDX1)
++    isdt1 = Val(ISDT1)
++    # One slab per actively-engaged worker.  Polyester's worker pool plus the
++    # calling thread engage ~nthreads-1 workers promptly for small batch
++    # counts; asking for exactly that many slabs avoids the straggler tail
++    # of a late-awakened worker taking a full quarter of the grid.
++    mb = cld(ny - 2, max(1, Threads.nthreads() - 1))
++    @batch minbatch=mb for y in 2:(ny-1)
++        @inbounds @simd for x in 2:(nx-1)
++            u = U[x, y]
++            v = V[x, y]
++            ΔU = ldiv(U[x-1, y] - 2 * u + U[x+1, y], dx, isdx1) +
++                 ldiv(U[x, y-1] - 2 * u + U[x, y+1], dx, isdx1)
++            ΔV = ldiv(V[x-1, y] - 2 * v + V[x+1, y], dx, isdx1) +
++                 ldiv(V[x, y-1] - 2 * v + V[x, y+1], dx, isdx1)
++            UVV = u * (v * v)
++            Un[x, y] = u + mdt(D_u * ΔU - UVV + F * (1 - u), dt, isdt1)
++            Vn[x, y] = v + mdt(D_v * ΔV + UVV - Fk * v, dt, isdt1)
+         end
+     end
+-
+-    # Update concentration fields
+-    Threads.@threads for y in 2:(ny-1)
+-        for x in 2:(nx-1)
+-            @inbounds U[x, y] += DU[x, y] * dt
+-            @inbounds V[x, y] += DV[x, y] * dt
+-        end
+-    end
+-
+     return
+ end
+ 
+-struct CandidateState{A}
+-    U::A
+-    V::A
++mutable struct CandidateState
++    U::Matrix{Float64}
++    V::Matrix{Float64}
++    Ub::Matrix{Float64}
++    Vb::Matrix{Float64}
+ end
+ 
+-prepare_candidate(U::AbstractMatrix{Float64}, V::AbstractMatrix{Float64}) =
+-    CandidateState(copy(U), copy(V))
++function prepare_candidate(U::AbstractMatrix{Float64}, V::AbstractMatrix{Float64})
++    uc, vc = copy(U), copy(V)
++    # Second pair of buffers; boundary rings are copies of the initial ring and
++    # are never written by the sweep, so the ghost cells stay fixed forever.
++    CandidateState(uc, vc, copy(uc), copy(vc))
++end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    nx, ny = size(state.U)
++    U, V, Ub, Vb = state.U, state.V, state.Ub, state.Vb
++    nx, ny = size(U)
++    Fk = p.F + p.k
++    kdx = p.dx == 1.0 ? Val(true) : Val(false)
++    kdt = p.dt == 1.0 ? Val(true) : Val(false)
+     for _ in 1:steps
+-        calculate_gs_cpu_mt!(state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dt, p.dx, nx, ny)
++        gs_step!(Ub, Vb, U, V, p.D_u, p.D_v, p.F, Fk, p.dt, p.dx, nx, ny, kdx, kdt)
++        U, Ub = Ub, U
++        V, Vb = Vb, V
+     end
++    state.U = U
++    state.V = V
++    state.Ub = Ub
++    state.Vb = Vb
+     return state
+ end
+ 

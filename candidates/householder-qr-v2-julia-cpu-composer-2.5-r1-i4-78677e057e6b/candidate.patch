@@ -1,0 +1,184 @@
+diff --git a/qr/optimized/julia/cpu/candidate.jl b/qr/optimized/julia/cpu/candidate.jl
+index 3b47547..fce5a2f 100644
+--- a/qr/optimized/julia/cpu/candidate.jl
++++ b/qr/optimized/julia/cpu/candidate.jl
+@@ -1,56 +1,154 @@
+ module HouseholderQRCandidate
+ 
+-# CPU Householder QR as supplied: unblocked, with an explicit full Q.
+-# A = Q * R, Q is m×m and orthogonal, R is m×n and upper triangular.
+-# The reflector is the stable choice H x = -sign(x_1) ||x|| e_1.
+-# A zero active column is left unchanged.
+-# householder_qr is the supplied function, line for line.
++# In-place Householder QR with BLAS rank-1 updates; same reflectors as the baseline.
+ 
+ using LinearAlgebra
++using LinearAlgebra.BLAS
++using Base.Threads: @threads, nthreads
+ 
+ export candidate_factors, prepare_candidate, run_candidate!
+ 
+-function householder_qr(A::AbstractMatrix{T}) where {T<:Real}
+-    R = Matrix{float(T)}(A)
+-    m, n = size(R)
+-    Q = Matrix{eltype(R)}(I, m, m)
++@inline function thread_range(t::Int, nt::Int, n::Int)
++    len = (n + nt - 1) ÷ nt
++    i0 = (t - 1) * len + 1
++    i1 = min(t * len, n)
++    return i0, i1
++end
+ 
+-    for k in 1:min(m, n)
+-        v = R[k:end, k]                  # copy the active column
+-        s = norm(v)
+-        iszero(s) && continue
++@inline function householder_vector!(v::Vector{T}, R::Matrix{T}, k::Int, m::Int) where {T<:Real}
++    pk = m - k + 1
++    vv = view(v, 1:pk)
++    @inbounds copyto!(vv, view(R, k:m, k))
++    s = BLAS.nrm2(pk, vv, 1)
++    if iszero(s)
++        return 0
++    end
++    BLAS.scal!(pk, inv(s), vv, 1)
++    @inbounds v[1] += copysign(one(T), v[1])
++    BLAS.scal!(pk, inv(BLAS.nrm2(pk, vv, 1)), vv, 1)
++    return pk
++end
+ 
+-        v ./= s
+-        v[1] += copysign(one(s), v[1])   # avoid cancellation
+-        v ./= norm(v)
++@inline function apply_reflector_left!(B::SubArray{T,2}, vv::SubArray{T,1}, w::SubArray{T,1}, rowpar::Bool) where {T<:Real}
++    nr = size(B, 2)
++    nr == 0 && return
++    pk = size(B, 1)
++    mul!(reshape(w, 1, nr), vv', B)
++    nt = nthreads()
++    if !rowpar || pk < nt
++        BLAS.ger!(T(-2), vv, w, B)
++        return
++    end
++    @threads for t in 1:nt
++        i0, i1 = thread_range(t, nt, pk)
++        i1 < i0 && continue
++        BLAS.ger!(T(-2), view(vv, i0:i1), w, view(B, i0:i1, :))
++    end
++    return nothing
++end
+ 
+-        B = @view R[k:end, k:end]
+-        U = @view Q[:, k:end]
+-        B .-= 2 .* (v * (v' * B))        # R ← H R
+-        U .-= 2 .* ((U * v) * v')        # Q ← Q H
++@inline function apply_reflector_right!(U::SubArray{T,2}, vv::SubArray{T,1}, w::SubArray{T,1}, rowpar::Bool) where {T<:Real}
++    m, _ = size(U)
++    @inbounds fill!(w, zero(T))
++    nt = nthreads()
++    if rowpar && m >= nt
++        @threads for t in 1:nt
++            i0, i1 = thread_range(t, nt, m)
++            i1 < i0 && continue
++            mul!(view(w, i0:i1), view(U, i0:i1, :), vv)
++        end
++        @threads for t in 1:nt
++            i0, i1 = thread_range(t, nt, m)
++            i1 < i0 && continue
++            BLAS.ger!(T(-2), view(w, i0:i1), vv, view(U, i0:i1, :))
++        end
++    else
++        mul!(w, U, vv)
++        BLAS.ger!(T(-2), w, vv, U)
+     end
++    return nothing
++end
+ 
+-    return Q, triu!(R)
++function householder_qr_inplace!(Q::Matrix{T}, R::Matrix{T}, v::Vector{T}, w::Vector{T}, wq::Vector{T}) where {T<:Real}
++    m, n = size(R)
++    @inbounds for k in 1:min(m, n)
++        pk = householder_vector!(v, R, k, m)
++        pk == 0 && continue
++        vv = view(v, 1:pk)
++        B = view(R, k:m, k:n)
++        U = view(Q, :, k:m)
++        w_r = view(w, 1:(n - k + 1))
++        w_u = view(wq, 1:m)
++        row_r = length(vv) * size(B, 2)
++        row_q = m * pk
++        # Overlap R and Q on two threads, or row-parallel BLAS on one — never nest both.
++        if row_r >= 8192 && row_q >= 8192
++            @threads :static for side in 1:2
++                if side == 1
++                    apply_reflector_left!(B, vv, w_r, false)
++                else
++                    apply_reflector_right!(U, vv, w_u, false)
++                end
++            end
++        else
++            apply_reflector_left!(B, vv, w_r, row_r >= 4096)
++            apply_reflector_right!(U, vv, w_u, row_q >= 4096)
++        end
++    end
++    @threads for jj in 1:min(m, n)
++        @inbounds for ii in jj + 1:m
++            R[ii, jj] = zero(T)
++        end
++    end
++    return Q, R
+ end
+ 
+ mutable struct CandidateState{T}
+     A::Matrix{T}
+     Q::Matrix{T}
+     R::Matrix{T}
++    v::Vector{T}
++    w::Vector{T}
++    wq::Vector{T}
+ end
+ 
+ function prepare_candidate(A::AbstractMatrix{<:Real})
+     M = Matrix{float(eltype(A))}(A)
+     m, n = size(M)
+     T = eltype(M)
+-    return CandidateState(M, Matrix{T}(undef, m, m), Matrix{T}(undef, m, n))
++    return CandidateState(
++        M,
++        Matrix{T}(undef, m, m),
++        Matrix{T}(undef, m, n),
++        Vector{T}(undef, m),
++        Vector{T}(undef, max(m, n)),
++        Vector{T}(undef, m),
++    )
+ end
+ 
+ function run_candidate!(state::CandidateState)
+-    state.Q, state.R = householder_qr(state.A)
++    R = state.R
++    Q = state.Q
++    T = eltype(R)
++    copyto!(R, state.A)
++    fill!(Q, zero(T))
++    @inbounds for i in 1:size(Q, 1)
++        Q[i, i] = one(T)
++    end
++    blas_threads = BLAS.get_num_threads()
++    if blas_threads != 1
++        BLAS.set_num_threads(1)
++    end
++    try
++        householder_qr_inplace!(Q, R, state.v, state.w, state.wq)
++    finally
++        if blas_threads != 1
++            BLAS.set_num_threads(blas_threads)
++        end
++    end
+     return state
+ end
+ 
+ candidate_factors(state::CandidateState) = state.Q, state.R
+ 
+-end
++end
+\ No newline at end of file

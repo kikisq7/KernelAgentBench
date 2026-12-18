@@ -1,0 +1,265 @@
+diff --git a/qr/optimized/cpp/candidate_kernel.cl b/qr/optimized/cpp/candidate_kernel.cl
+index 9b11fe5..001b16f 100644
+--- a/qr/optimized/cpp/candidate_kernel.cl
++++ b/qr/optimized/cpp/candidate_kernel.cl
+@@ -1,15 +1,9 @@
+-// Unblocked Householder QR on the augmented matrix [A | I], row-major, leading
+-// dimension ld = n + m. k is the 0-based column being eliminated and
+-// len = m - k is the length of the reflector.
++// Unblocked Householder QR on [A | I], row-major, ld = n + m.
+ //
+-// make_reflector builds the unit reflector v from B[k:, k] in one work-group:
+-//   v = x / ||x||;  v[0] += copysign(1, v[0]);  v /= ||v||
+-// An active column whose norm is exactly zero gives v = 0, which makes the
+-// following apply a no-op: the column is skipped, as in the other baselines.
+-// apply_householder applies B[k:, j] -= 2 (v . B[k:, j]) v with one work-item
+-// per active column j >= k.
+-//
+-// -DQR_FLOAT selects Float32. The default is Float64.
++// qr_factorize runs the elimination loop on the device in one launch. After
++// each column, work-groups wait on a flag array so the next reflector sees a
++// fully updated matrix. Every work-group forms the same unit reflector in
++// __local memory; each work-item applies it to one active column.
+ 
+ #ifdef QR_FLOAT
+ typedef float qr_real;
+@@ -18,7 +12,6 @@ typedef float qr_real;
+ typedef double qr_real;
+ #endif
+ 
+-// Sum of the work-group's per-item values, valid in every item on return.
+ qr_real group_sum(qr_real partial, __local qr_real* scratch) {
+     const int lid = (int)get_local_id(0);
+     const int lsz = (int)get_local_size(0);
+@@ -35,13 +28,42 @@ qr_real group_sum(qr_real partial, __local qr_real* scratch) {
+     return total;
+ }
+ 
+-__kernel void make_reflector(
+-    __global const qr_real* B, __global qr_real* v, const int ld, const int k, const int m
++void grid_sync(__global volatile int* flags, const int ngroups) {
++    const int gid = (int)get_group_id(0);
++    const int lid = (int)get_local_id(0);
++    barrier(CLK_LOCAL_MEM_FENCE);
++    if (lid == 0) {
++        mem_fence(CLK_GLOBAL_MEM_FENCE);
++        flags[gid] = 1;
++        mem_fence(CLK_GLOBAL_MEM_FENCE);
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    if (lid == 0) {
++        int done = 0;
++        while (!done) {
++            done = 1;
++            for (int g = 0; g < ngroups; ++g) {
++                if (flags[g] == 0) {
++                    done = 0;
++                    break;
++                }
++            }
++        }
++        if (gid == 0) {
++            for (int g = 0; g < ngroups; ++g) {
++                flags[g] = 0;
++            }
++        }
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++}
++
++static void build_reflector(
++    __global const qr_real* B, __local qr_real* vloc, __local qr_real* scratch, const int ld, const int k,
++    const int len
+ ) {
+-    __local qr_real scratch[256];
+     const int lid = (int)get_local_id(0);
+     const int lsz = (int)get_local_size(0);
+-    const int len = m - k;
+ 
+     qr_real acc = (qr_real)0;
+     for (int i = lid; i < len; i += lsz) {
+@@ -52,41 +74,77 @@ __kernel void make_reflector(
+ 
+     if (s == (qr_real)0) {
+         for (int i = lid; i < len; i += lsz) {
+-            v[i] = (qr_real)0;
++            vloc[i] = (qr_real)0;
+         }
+         return;
+     }
+ 
+     for (int i = lid; i < len; i += lsz) {
+-        v[i] = B[(k + i) * ld + k] / s;
++        vloc[i] = B[(k + i) * ld + k] / s;
+     }
+     if (lid == 0) {
+-        v[0] += copysign((qr_real)1, v[0]);   // avoid cancellation
++        vloc[0] += copysign((qr_real)1, vloc[0]);
+     }
+-    // Item 0 owns v[0]; every other element is read by the item that wrote it.
++    barrier(CLK_LOCAL_MEM_FENCE);
++
+     acc = (qr_real)0;
+     for (int i = lid; i < len; i += lsz) {
+-        acc += v[i] * v[i];
++        acc += vloc[i] * vloc[i];
+     }
+     const qr_real norm = sqrt(group_sum(acc, scratch));
+     for (int i = lid; i < len; i += lsz) {
+-        v[i] /= norm;
++        vloc[i] /= norm;
+     }
+ }
+ 
+-__kernel void apply_householder(
+-    __global qr_real* B, __global const qr_real* v, const int ld, const int ncols, const int k, const int m
++static void apply_column(
++    __global qr_real* B, __local const qr_real* vloc, const int ld, const int j, const int k, const int len
+ ) {
+-    const int j = k + (int)get_global_id(0);     // one work-item per active column
+-    if (j >= ncols) {
+-        return;
+-    }
+-    const int len = m - k;
+     qr_real d = (qr_real)0;
+-    for (int i = 0; i < len; ++i) {
+-        d += v[i] * B[(k + i) * ld + j];
++    int i = 0;
++    for (; i + 3 < len; i += 4) {
++        d += vloc[i] * B[(k + i) * ld + j];
++        d += vloc[i + 1] * B[(k + i + 1) * ld + j];
++        d += vloc[i + 2] * B[(k + i + 2) * ld + j];
++        d += vloc[i + 3] * B[(k + i + 3) * ld + j];
++    }
++    for (; i < len; ++i) {
++        d += vloc[i] * B[(k + i) * ld + j];
+     }
+-    for (int i = 0; i < len; ++i) {
+-        B[(k + i) * ld + j] -= (qr_real)2 * d * v[i];
++    const qr_real scale = (qr_real)-2 * d;
++    i = 0;
++    for (; i + 3 < len; i += 4) {
++        B[(k + i) * ld + j] += scale * vloc[i];
++        B[(k + i + 1) * ld + j] += scale * vloc[i + 1];
++        B[(k + i + 2) * ld + j] += scale * vloc[i + 2];
++        B[(k + i + 3) * ld + j] += scale * vloc[i + 3];
++    }
++    for (; i < len; ++i) {
++        B[(k + i) * ld + j] += scale * vloc[i];
+     }
+ }
++
++__kernel void qr_factorize(
++    __global qr_real* B, const int ld, const int m, const int n, __global volatile int* grid_flags,
++    __local qr_real* vloc
++) {
++    __local qr_real scratch[256];
++    const int ncols = ld;
++    const int kmax = m < n ? m : n;
++    const int ngroups = (int)get_num_groups(0);
++
++    for (int k = 0; k < kmax; ++k) {
++        const int len = m - k;
++        build_reflector(B, vloc, scratch, ld, k, len);
++        barrier(CLK_LOCAL_MEM_FENCE);
++
++        const int j = k + (int)get_global_id(0);
++        if (j < ncols) {
++            apply_column(B, vloc, ld, j, k, len);
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++        if (k + 1 < kmax) {
++            grid_sync(grid_flags, ngroups);
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/qr/optimized/cpp/candidate_opencl.hpp b/qr/optimized/cpp/candidate_opencl.hpp
+index 2b8225c..b9e758d 100644
+--- a/qr/optimized/cpp/candidate_opencl.hpp
++++ b/qr/optimized/cpp/candidate_opencl.hpp
+@@ -20,12 +20,23 @@ struct State {
+     int n = 0;
+     int ld = 0;
+     Buffer B;
+-    Buffer v;
+-    Kernel reflector;
+-    Kernel apply;
+-    std::size_t reflector_group = 1;
++    Buffer grid_flags;
++    Kernel factorize;
++    std::size_t work_group = 256;
++    std::size_t num_groups = 1;
+ };
+ 
++inline void zero_grid_flags(const Buffer& grid_flags, std::size_t count) {
++    const cl_int zero = 0;
++    cl_check(
++        clEnqueueFillBuffer(
++            OpenCLState::instance().queue, grid_flags.get(), &zero, sizeof(zero), 0, count * sizeof(cl_int), 0,
++            nullptr, nullptr
++        ),
++        "clEnqueueFillBuffer"
++    );
++}
++
+ template <typename Real>
+ State<Real> prepare(const std::vector<Real>& A, int m, int n) {
+     State<Real> state;
+@@ -40,34 +51,27 @@ State<Real> prepare(const std::vector<Real>& A, int m, int n) {
+         augmented[static_cast<std::size_t>(i) * state.ld + n + i] = Real(1);
+     }
+     state.B = upload<Real>(augmented);
+-    state.v = allocate<Real>(static_cast<std::size_t>(m));
++    state.work_group = 256;
+     cl_program program = cached_program(kernel_path(), real_build_option<Real>());
+-    state.reflector = make_kernel(program, "make_reflector");
+-    state.apply = make_kernel(program, "apply_householder");
+-    state.reflector_group = usable_work_group(state.reflector.get(), 256);
++    state.factorize = make_kernel(program, "qr_factorize");
++    state.work_group = usable_work_group(state.factorize.get(), state.work_group);
++    state.num_groups = round_up(static_cast<std::size_t>(state.ld), state.work_group) / state.work_group;
++    state.grid_flags = allocate<cl_int>(state.num_groups);
++    const std::size_t local_bytes = static_cast<std::size_t>(state.m) * sizeof(Real);
++    cl_check(clSetKernelArg(state.factorize.get(), 5, local_bytes, nullptr), "clSetKernelArg local v");
+     return state;
+ }
+ 
+ template <typename Real>
+ void run(State<Real>& state) {
+-    const int ncols = state.ld;
+-    for (int k = 0; k < std::min(state.m, state.n); ++k) {
+-        set_arg(state.reflector.get(), 0, state.B);
+-        set_arg(state.reflector.get(), 1, state.v);
+-        set_arg(state.reflector.get(), 2, state.ld);
+-        set_arg(state.reflector.get(), 3, k);
+-        set_arg(state.reflector.get(), 4, state.m);
+-        launch(state.reflector.get(), state.reflector_group, state.reflector_group);
+-
+-        set_arg(state.apply.get(), 0, state.B);
+-        set_arg(state.apply.get(), 1, state.v);
+-        set_arg(state.apply.get(), 2, state.ld);
+-        set_arg(state.apply.get(), 3, ncols);
+-        set_arg(state.apply.get(), 4, k);
+-        set_arg(state.apply.get(), 5, state.m);
+-        const std::size_t active = static_cast<std::size_t>(ncols - k);
+-        launch(state.apply.get(), round_up(active, 64), 64);
+-    }
++    zero_grid_flags(state.grid_flags, state.num_groups);
++    set_arg(state.factorize.get(), 0, state.B);
++    set_arg(state.factorize.get(), 1, state.ld);
++    set_arg(state.factorize.get(), 2, state.m);
++    set_arg(state.factorize.get(), 3, state.n);
++    set_arg(state.factorize.get(), 4, state.grid_flags);
++    const std::size_t global = state.num_groups * state.work_group;
++    launch(state.factorize.get(), global, state.work_group);
+     finish();
+ }
+ 
+@@ -89,4 +93,4 @@ void factors(State<Real>& state, std::vector<Real>& Q, std::vector<Real>& R) {
+     }
+ }
+ 
+-}  // namespace householder_qr_opencl_candidate
++}  // namespace householder_qr_opencl_candidate
+\ No newline at end of file

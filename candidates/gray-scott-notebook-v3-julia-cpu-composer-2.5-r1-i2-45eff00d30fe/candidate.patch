@@ -1,0 +1,96 @@
+diff --git a/kernels/gray_scott/cpu/candidate.jl b/kernels/gray_scott/cpu/candidate.jl
+index d789f38..d7e5872 100644
+--- a/kernels/gray_scott/cpu/candidate.jl
++++ b/kernels/gray_scott/cpu/candidate.jl
+@@ -1,59 +1,56 @@
+ module GrayScottCandidate
+ 
++using Polyester
++
+ # Editable candidate. It starts identical to baseline.jl, which is the scored
+ # reference for both speed and correctness. Keep prepare_candidate,
+ # run_candidate!, and candidate_fields.
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
+-end
+-
+-function calculate_gs_cpu_mt!(U, V, D_u, D_v, F, k, dt, dx, nx, ny)
+-    # Allocate U and V temporaries for updates
+-    DU = Matrix{Float64}(undef, nx, ny)
+-    DV = Matrix{Float64}(undef, nx, ny)
+-
+-    # Compute diffusion and concentration fields changes
+-    Threads.@threads for y in 2:(ny-1)
+-        for x in 2:(nx-1)
+-            # Compute diffusion
+-            ΔU = laplacian(U, x, y, dx)
+-            ΔV = laplacian(V, x, y, dx)
+-
+-            # Compute concentration fields changes
+-            UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-            @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-            @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
+-        end
+-    end
+-
+-    # Update concentration fields
+-    Threads.@threads for y in 2:(ny-1)
+-        for x in 2:(nx-1)
+-            @inbounds U[x, y] += DU[x, y] * dt
+-            @inbounds V[x, y] += DV[x, y] * dt
++function gray_scott_step!(U, V, Unew, Vnew, cDu, cDv, F, fk, dt, nx, ny)
++    @batch for y in 2:(ny - 1)
++        row = (y - 1) * nx
++        @inbounds @simd for x in 2:(nx - 1)
++            i = row + x
++            u = U[i]
++            v = V[i]
++            ΔU = (U[i - 1] + U[i + 1] + U[i - nx] + U[i + nx] - 4u)
++            ΔV = (V[i - 1] + V[i + 1] + V[i - nx] + V[i + nx] - 4v)
++            uv2 = u * (v * v)
++            Unew[i] = u + dt * (cDu * ΔU - uv2 + F * (1 - u))
++            Vnew[i] = v + dt * (cDv * ΔV + uv2 - fk * v)
+         end
+     end
+-
+     return
+ end
+ 
+-struct CandidateState{A}
++mutable struct CandidateState{A}
+     U::A
+     V::A
++    Unew::A
++    Vnew::A
+ end
+ 
+-prepare_candidate(U::AbstractMatrix{Float64}, V::AbstractMatrix{Float64}) =
+-    CandidateState(copy(U), copy(V))
++function prepare_candidate(U::AbstractMatrix{Float64}, V::AbstractMatrix{Float64})
++    Uc = copy(U)
++    Vc = copy(V)
++    return CandidateState(Uc, Vc, copy(Uc), copy(Vc))
++end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
++    inv_dx2 = 1.0 / (p.dx * p.dx)
++    cDu = p.D_u * inv_dx2
++    cDv = p.D_v * inv_dx2
++    fk = p.F + p.k
+     for _ in 1:steps
+-        calculate_gs_cpu_mt!(state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dt, p.dx, nx, ny)
++        gray_scott_step!(
++            state.U, state.V, state.Unew, state.Vnew,
++            cDu, cDv, p.F, fk, p.dt, nx, ny,
++        )
++        state.U, state.Unew = state.Unew, state.U
++        state.V, state.Vnew = state.Vnew, state.V
+     end
+     return state
+ end

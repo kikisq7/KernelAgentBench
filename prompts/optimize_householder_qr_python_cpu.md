@@ -12,7 +12,7 @@ This is the current benchmarking status of the parallel algorithms:
 [Benchmark Output]
 No scored timings have been recorded yet. The candidate currently matches the baseline.
 
-Primary objective: maximize factorizations per second on every timed size. Scored runs are Float64 on 256×256, 512×512, and 1024×1024. Speedup is the baseline's median time divided by the candidate's, as a geometric mean over the sizes. You have at most five scored evaluations. Run the public test command before returning and summarize the optimization and expected bottleneck.
+Primary objective: maximize factorizations per second on every timed size. Scored runs are Float64 on 256×256, 512×512, and 1024×1024. Speedup is the baseline's median time divided by the candidate's, as a geometric mean over the sizes. You have at most five scored evaluations; the trial runs all five unless another budget stops it (no early stop on a two-run plateau). Run the public test command before returning and summarize the optimization and expected bottleneck.
 
 Public test command (from the workspace root):
     python3 python/tests/run_tests_qr_cpu.py cpu

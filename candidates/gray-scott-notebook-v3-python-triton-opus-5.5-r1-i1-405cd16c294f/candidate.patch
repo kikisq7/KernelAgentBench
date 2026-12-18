@@ -1,0 +1,213 @@
+diff --git a/python/gray_scott/gpu/candidate.py b/python/gray_scott/gpu/candidate.py
+index 0ca0edf..0b3a624 100644
+--- a/python/gray_scott/gpu/candidate.py
++++ b/python/gray_scott/gpu/candidate.py
+@@ -1,98 +1,153 @@
+-"""Editable candidate. It starts identical to baseline.py, which is the scored
+-reference for both speed and correctness. Keep prepare_candidate, run_candidate,
+-and candidate_fields.
++"""Optimized Triton candidate for the notebook Gray-Scott solver.
++
++Same algorithm as baseline.py (five-point Laplacian, fixed ghost ring, explicit
++Euler step where every step-n+1 value depends only on step-n values), but:
++
++* The two baseline passes (compute DU/DV, then U += DU*dt) are fused into one
++  kernel that reads U^n, V^n and writes U^{n+1}, V^{n+1} into a second pair of
++  buffers (ping-pong). This drops the per-step global traffic from ~10 field
++  passes to 4 (read U, V; write U, V) and halves the number of launches.
++* The ghost ring is copied into both buffer pairs once, and the kernel only
++  writes interior cells, so the ring never changes.
++* Tiles are wider in x (coalesced 8-byte loads) and autotuned per grid shape.
++* The host loop replays pre-captured CUDA graphs of an even number of steps so
++  Python/Triton launch overhead does not limit the small, L2-resident grids.
+ """
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ 
+ import numpy as np
+ import torch
+ import triton
+ import triton.language as tl
+ 
+-BLOCK = 16
++# Even graph lengths keep the ping-pong parity unchanged across a replay.
++GRAPH_STEPS = (256, 16, 2)
+ 
+-
+-@triton.jit
+-def laplacian(A, x, y, dx, nx, mask):
+-    center = tl.load(A + x + nx * y, mask=mask)
+-    DAx = (tl.load(A + (x - 1) + nx * y, mask=mask) - (2 * center)
+-           + tl.load(A + (x + 1) + nx * y, mask=mask)) / dx
+-    DAy = (tl.load(A + x + nx * (y - 1), mask=mask) - (2 * center)
+-           + tl.load(A + x + nx * (y + 1), mask=mask)) / dx
+-    return DAx + DAy
++_CONFIGS = [
++    triton.Config({"BX": 64, "BY": 8}, num_warps=4),
++    triton.Config({"BX": 128, "BY": 8}, num_warps=4),
++    triton.Config({"BX": 64, "BY": 16}, num_warps=4),
++    triton.Config({"BX": 128, "BY": 16}, num_warps=8),
++    triton.Config({"BX": 32, "BY": 16}, num_warps=4),
++    triton.Config({"BX": 256, "BY": 4}, num_warps=4),
++    triton.Config({"BX": 64, "BY": 32}, num_warps=8),
++]
+ 
+ 
+ # P holds [D_u, D_v, F, k, dt, dx] as float64: Triton passes Python floats as fp32.
++@triton.autotune(configs=_CONFIGS, key=["nx", "ny"])
+ @triton.jit
+-def calculate_gs_triton(DU, DV, U, V, P, nx, ny, BLOCK: tl.constexpr):
+-    x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[None, :]
+-    y = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[:, None]
++def gs_step_kernel(U, V, Un, Vn, P, nx, ny, BX: tl.constexpr, BY: tl.constexpr):
++    x = tl.program_id(0) * BX + tl.arange(0, BX)[None, :]
++    y = tl.program_id(1) * BY + tl.arange(0, BY)[:, None]
+     D_u = tl.load(P + 0)
+     D_v = tl.load(P + 1)
+     F = tl.load(P + 2)
+     k = tl.load(P + 3)
++    dt = tl.load(P + 4)
+     dx = tl.load(P + 5)
++    inv_dx = 1.0 / dx
++    Fk = F + k
+ 
+-    # Skip ghost cells on the boundaries
++    # Only interior cells are updated; the ghost ring stays fixed.
+     mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1)
+     i = x + nx * y
+ 
+-    # Compute diffusion
+-    DeltaU = laplacian(U, x, y, dx, nx, mask)
+-    DeltaV = laplacian(V, x, y, dx, nx, mask)
+-
+-    # Update concentration fields
+     u = tl.load(U + i, mask=mask)
+     v = tl.load(V + i, mask=mask)
+-    UVV = u * (v * v)
+-    tl.store(DU + i, D_u * DeltaU - UVV + F * (1 - u), mask=mask)
+-    tl.store(DV + i, D_v * DeltaV + UVV - (F + k) * v, mask=mask)
+-
+-
+-@triton.jit
+-def update_gs_triton(U, V, DU, DV, P, nx, ny, BLOCK: tl.constexpr):
+-    x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[None, :]
+-    y = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[:, None]
+-    dt = tl.load(P + 4)
+-
+-    # Skip ghost cells on the boundaries
+-    mask = (0 < x) & (x < nx - 1) & (0 < y) & (y < ny - 1)
+-    i = x + nx * y
++    lap_u = (tl.load(U + i - 1, mask=mask) + tl.load(U + i + 1, mask=mask)
++             + tl.load(U + i - nx, mask=mask) + tl.load(U + i + nx, mask=mask)
++             - 4.0 * u) * inv_dx
++    lap_v = (tl.load(V + i - 1, mask=mask) + tl.load(V + i + 1, mask=mask)
++             + tl.load(V + i - nx, mask=mask) + tl.load(V + i + nx, mask=mask)
++             - 4.0 * v) * inv_dx
+ 
+-    # Update concentration fields
+-    tl.store(U + i, tl.load(U + i, mask=mask) + tl.load(DU + i, mask=mask) * dt, mask=mask)
+-    tl.store(V + i, tl.load(V + i, mask=mask) + tl.load(DV + i, mask=mask) * dt, mask=mask)
++    uvv = u * (v * v)
++    du = D_u * lap_u - uvv + F * (1.0 - u)
++    dv = D_v * lap_v + uvv - Fk * v
++    tl.store(Un + i, u + du * dt, mask=mask)
++    tl.store(Vn + i, v + dv * dt, mask=mask)
+ 
+ 
+ @dataclass
+ class CandidateState:
+-    U: torch.Tensor
+-    V: torch.Tensor
+-    DU: torch.Tensor
+-    DV: torch.Tensor
++    U: torch.Tensor  # current U (always points at the live buffer)
++    V: torch.Tensor  # current V
++    bufs: tuple
++    P: torch.Tensor
++    nx: int
++    ny: int
++    parity: int = 0
++    graphs: dict = field(default_factory=dict)
++    params_key: tuple | None = None
++
++
++def _launch(state: CandidateState, src: int) -> None:
++    U, V = state.bufs[src]
++    Un, Vn = state.bufs[1 - src]
++    nx, ny = state.nx, state.ny
++    grid = lambda meta: (triton.cdiv(nx, meta["BX"]), triton.cdiv(ny, meta["BY"]))  # noqa: E731
++    gs_step_kernel[grid](U, V, Un, Vn, state.P, nx, ny)
++
++
++def _capture_graphs(state: CandidateState) -> None:
++    # Warm-up launch: compiles/autotunes outside of capture. It writes only the
++    # interior of the scratch pair (parity 0 data in pair 0 is untouched).
++    _launch(state, 0)
++    torch.cuda.synchronize()
++    graphs = {}
++    try:
++        for steps in GRAPH_STEPS:
++            g = torch.cuda.CUDAGraph()
++            with torch.cuda.graph(g):
++                for s in range(steps):
++                    _launch(state, s & 1)
++            graphs[steps] = g
++    except Exception:  # pragma: no cover - fall back to direct launches
++        graphs = {}
++    torch.cuda.synchronize()
++    state.graphs = graphs
+ 
+ 
+ def prepare_candidate(U: np.ndarray, V: np.ndarray) -> CandidateState:
+     # Transfer to the GPU
+     U_gpu = torch.from_numpy(np.ascontiguousarray(U)).to("cuda")
+     V_gpu = torch.from_numpy(np.ascontiguousarray(V)).to("cuda")
+-    return CandidateState(U_gpu, V_gpu, torch.empty_like(U_gpu), torch.empty_like(V_gpu))
++    # Second pair starts as a full copy so its ghost ring equals the first's.
++    bufs = ((U_gpu, V_gpu), (U_gpu.clone(), V_gpu.clone()))
++    ny, nx = U_gpu.shape
++    P = torch.zeros(6, dtype=torch.float64, device="cuda")
++    state = CandidateState(U_gpu, V_gpu, bufs, P, nx, ny)
++    _capture_graphs(state)
++    return state
+ 
+ 
+ def run_candidate(state: CandidateState, p, steps: int) -> CandidateState:
+-    ny, nx = state.U.shape
+-    P = torch.tensor([p.D_u, p.D_v, p.F, p.k, p.dt, p.dx], dtype=torch.float64, device="cuda")
+-    grid = (triton.cdiv(nx, BLOCK), triton.cdiv(ny, BLOCK))
+-    for _ in range(steps):
+-        calculate_gs_triton[grid](
+-            state.DU, state.DV, state.U, state.V, P, nx, ny, BLOCK=BLOCK, num_warps=8
+-        )
+-        update_gs_triton[grid](
+-            state.U, state.V, state.DU, state.DV, P, nx, ny, BLOCK=BLOCK, num_warps=8
+-        )
++    key = (float(p.D_u), float(p.D_v), float(p.F), float(p.k), float(p.dt), float(p.dx))
++    if key != state.params_key:
++        state.P.copy_(torch.tensor(key, dtype=torch.float64))
++        state.params_key = key
++    remaining = int(steps)
++    while remaining > 0:
++        if state.parity == 0:
++            for n in GRAPH_STEPS:
++                g = state.graphs.get(n)
++                if g is not None and remaining >= n:
++                    g.replay()
++                    remaining -= n
++                    break
++            else:
++                _launch(state, 0)
++                state.parity = 1
++                remaining -= 1
++        else:
++            _launch(state, 1)
++            state.parity = 0
++            remaining -= 1
++    state.U, state.V = state.bufs[state.parity]
+     return state
+ 
+ 

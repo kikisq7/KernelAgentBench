@@ -1,0 +1,176 @@
+diff --git a/kernels/gray_scott/candidate.jl b/kernels/gray_scott/candidate.jl
+index 032bded..b20d400 100644
+--- a/kernels/gray_scott/candidate.jl
++++ b/kernels/gray_scott/candidate.jl
+@@ -18,30 +18,141 @@ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<
+     return CandidateState(u_gpu, v_gpu, copy(u_gpu), copy(v_gpu))
+ end
+ 
+-function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
+-    y = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    x = (blockIdx().y - 1) * blockDim().y + threadIdx().y
++const BLOCK_Y = 32
++const BLOCK_X = 8
++const FUSED_STEPS = 4
++const TILE_Y = BLOCK_Y + 2 * FUSED_STEPS
++const TILE_X = BLOCK_X + 2 * FUSED_STEPS
++
++@inline function shared_step!(
++    tile,
++    source_slot,
++    destination_slot,
++    stage,
++    base_y,
++    base_x,
++    height,
++    width,
++    diffusion_u,
++    diffusion_v,
++    feed,
++    kill,
++    dt,
++)
++    region_y = TILE_Y - 2 * stage
++    region_x = TILE_X - 2 * stage
++    index = (threadIdx().y - 1) * BLOCK_Y + threadIdx().x
++    stride = BLOCK_Y * BLOCK_X
++    count = region_y * region_x
++
++    @inbounds while index <= count
++        offset = index - 1
++        tile_y = stage + 1 + rem(offset, region_y)
++        tile_x = stage + 1 + div(offset, region_y)
++        y = base_y + tile_y - FUSED_STEPS - 1
++        x = base_x + tile_x - FUSED_STEPS - 1
++
++        u_center = tile[tile_y, tile_x, source_slot]
++        v_center = tile[tile_y, tile_x, source_slot + 2]
++        if 1 < y < height && 1 < x < width
++            lap_u = tile[tile_y - 1, tile_x, source_slot] +
++                    tile[tile_y + 1, tile_x, source_slot] +
++                    tile[tile_y, tile_x - 1, source_slot] +
++                    tile[tile_y, tile_x + 1, source_slot] - 4 * u_center
++            lap_v = tile[tile_y - 1, tile_x, source_slot + 2] +
++                    tile[tile_y + 1, tile_x, source_slot + 2] +
++                    tile[tile_y, tile_x - 1, source_slot + 2] +
++                    tile[tile_y, tile_x + 1, source_slot + 2] - 4 * v_center
++            reaction = u_center * v_center * v_center
++            tile[tile_y, tile_x, destination_slot] =
++                u_center + dt * (
++                    diffusion_u * lap_u - reaction + feed * (1 - u_center)
++                )
++            tile[tile_y, tile_x, destination_slot + 2] =
++                v_center + dt * (
++                    diffusion_v * lap_v + reaction - (feed + kill) * v_center
++                )
++        else
++            tile[tile_y, tile_x, destination_slot] = u_center
++            tile[tile_y, tile_x, destination_slot + 2] = v_center
++        end
++        index += stride
++    end
++    return
++end
++
++function candidate_kernel!(
++    u_next,
++    v_next,
++    u,
++    v,
++    diffusion_u,
++    diffusion_v,
++    feed,
++    kill,
++    dt,
++    ::Val{STEP_COUNT},
++) where {STEP_COUNT}
++    tile = CuStaticSharedArray(eltype(u), (TILE_Y, TILE_X, 4))
+     height, width = size(u)
+-    if 1 < y < height && 1 < x < width
+-        u_center = u[y, x]
+-        v_center = v[y, x]
+-        lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                4 * u_center
+-        lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                4 * v_center
+-        reaction = u_center * v_center * v_center
+-        u_next[y, x] = u_center +
+-                       dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
+-        v_next[y, x] = v_center +
+-                       dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++    base_y = 2 + (blockIdx().x - 1) * BLOCK_Y
++    base_x = 2 + (blockIdx().y - 1) * BLOCK_X
++    index = (threadIdx().y - 1) * BLOCK_Y + threadIdx().x
++    stride = BLOCK_Y * BLOCK_X
++    tile_count = TILE_Y * TILE_X
++
++    @inbounds while index <= tile_count
++        offset = index - 1
++        tile_y = 1 + rem(offset, TILE_Y)
++        tile_x = 1 + div(offset, TILE_Y)
++        y = clamp(base_y + tile_y - FUSED_STEPS - 1, 1, height)
++        x = clamp(base_x + tile_x - FUSED_STEPS - 1, 1, width)
++        tile[tile_y, tile_x, 1] = u[y, x]
++        tile[tile_y, tile_x, 3] = v[y, x]
++        index += stride
++    end
++    sync_threads()
++
++    source_slot = 1
++    destination_slot = 2
++    for stage in 1:STEP_COUNT
++        shared_step!(
++            tile,
++            source_slot,
++            destination_slot,
++            stage,
++            base_y,
++            base_x,
++            height,
++            width,
++            diffusion_u,
++            diffusion_v,
++            feed,
++            kill,
++            dt,
++        )
++        sync_threads()
++        source_slot, destination_slot = destination_slot, source_slot
++    end
++
++    y = base_y + threadIdx().x - 1
++    x = base_x + threadIdx().y - 1
++    if y < height && x < width
++        tile_y = FUSED_STEPS + threadIdx().x
++        tile_x = FUSED_STEPS + threadIdx().y
++        @inbounds u_next[y, x] = tile[tile_y, tile_x, source_slot]
++        @inbounds v_next[y, x] = tile[tile_y, tile_x, source_slot + 2]
+     end
+     return
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    threads = (16, 16)
+-    blocks = cld.(size(state.u), threads)
+-    for _ in 1:steps
++    threads = (BLOCK_Y, BLOCK_X)
++    height, width = size(state.u)
++    blocks = (cld(height - 2, BLOCK_Y), cld(width - 2, BLOCK_X))
++    remaining = steps
++    while remaining > 0
++        step_count = min(remaining, FUSED_STEPS)
+         @cuda threads=threads blocks=blocks candidate_kernel!(
+             state.u_next,
+             state.v_next,
+@@ -52,9 +163,11 @@ function run_candidate!(state::CandidateState, p, steps::Int)
+             p.feed,
+             p.kill,
+             p.dt,
++            Val(step_count),
+         )
+         state.u, state.u_next = state.u_next, state.u
+         state.v, state.v_next = state.v_next, state.v
++        remaining -= step_count
+     end
+     return state
+ end

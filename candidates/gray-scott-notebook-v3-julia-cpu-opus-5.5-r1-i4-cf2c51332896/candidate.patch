@@ -1,0 +1,475 @@
+diff --git a/kernels/gray_scott/cpu/candidate.jl b/kernels/gray_scott/cpu/candidate.jl
+index d789f38..fe7ab32 100644
+--- a/kernels/gray_scott/cpu/candidate.jl
++++ b/kernels/gray_scott/cpu/candidate.jl
+@@ -1,63 +1,434 @@
+ module GrayScottCandidate
+ 
+-# Editable candidate. It starts identical to baseline.jl, which is the scored
+-# reference for both speed and correctness. Keep prepare_candidate,
+-# run_candidate!, and candidate_fields.
++# Optimized Gray-Scott candidate (same update rule as the notebook baseline).
++#
++# * Fused update: each step computes the step-(n+1) fields directly from the
++#   step-n fields (no DU/DV temporaries) using FMAs and the five-point stencil
++#   written as (L + R + D + U - 4c) / dx, a reassociation of the notebook's
++#   Laplacian (A[x-1]-2A[x]+A[x+1])/dx + (A[y-1]-2A[y]+A[y+1])/dx.
++# * Double buffering: two (U, V) buffer pairs; block b reads pair b % 2 and
++#   writes pair (b + 1) % 2. Both pairs start as copies of the initial fields,
++#   so the ghost ring is identical in both and is never written.
++# * Overlapped (redundant-halo) temporal blocking: the interior is cut into
++#   2D tiles. A tile is advanced T steps at once by sweeping its columns in a
++#   wavefront order (level t at column s - t + 1), keeping intermediate time
++#   levels in a small per-worker ring buffer of three columns per level. The
++#   computed region of level t is the tile grown by T - t cells on every side,
++#   so tiles never read each other's intermediate values: every level-t cell is
++#   computed only from level-(t-1) values exactly as in the step-by-step update.
++#   Only level 0 (read) and level T (written) touch the large global arrays,
++#   which divides main-memory traffic by about T, and the ring buffer is sized
++#   to stay in L1.
++# * Threading without barriers, out-of-order dataflow: a single Polyester
++#   `@batch` call starts one worker per Julia thread for the whole run. Each
++#   tile has two atomic counters, `claimed` and `done` (blocks started and
++#   finished). Tiles are at least T cells wide, so advancing a tile through
++#   block b touches only the tile and its 8 neighbours: it reads their block
++#   b-1 output and overwrites the buffer they read during block b-1. A tile is
++#   therefore ready for block b once it is idle (claimed == done == b) and its
++#   8 neighbours have done >= b; a worker claims it with a CAS on `claimed`.
++#   This is exactly the step-by-step dependency structure. Workers take any
++#   ready tile (lowest block first), so a slow or preempted thread only holds
++#   back the tiles near the one it is working on while the others run ahead;
++#   there is never a global barrier between blocks.
++
++# * Padded storage: the fields are kept internally in arrays whose column
++#   stride is an odd number of cache lines (see `padded_lda`), avoiding cache
++#   set conflicts for power-of-two nx; `candidate_fields` returns views of the
++#   logical nx-by-ny region.
++
++using Polyester: @batch
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
++# Maximum number of steps fused per block (smaller tiles use fewer, see below).
++const TBLOCK_MAX = 8
++# Target tile edge (cells); tiles are roughly square.
++const TILE = 128
++# Minimum number of tiles per worker (slack for the dataflow schedule).
++const TILES_PER_WORKER = 4
++
++mutable struct CandidateState
++    U::Matrix{Float64}
++    V::Matrix{Float64}
++    Un::Matrix{Float64}
++    Vn::Matrix{Float64}
++    nx::Int
++    ny::Int
++    nworkers::Int
++    T::Int                 # steps per block
++    nxtiles::Int
++    nytiles::Int
++    # Total number of (block, tile) tasks claimed so far.
++    nclaimed::Threads.Atomic{Int}
++    # claimed[tile] / done[tile] = number of blocks the tile has started / finished.
++    claimed::Vector{Threads.Atomic{Int}}
++    done::Vector{Threads.Atomic{Int}}
++    # Per-worker ring buffers: column 3*(t-1) + slot + 1 holds level t,
++    # row r holds global row x = r + xoff with xoff = xa - T - 1.
++    scratchU::Vector{Matrix{Float64}}
++    scratchV::Vector{Matrix{Float64}}
+ end
+ 
+-function calculate_gs_cpu_mt!(U, V, D_u, D_v, F, k, dt, dx, nx, ny)
+-    # Allocate U and V temporaries for updates
+-    DU = Matrix{Float64}(undef, nx, ny)
+-    DV = Matrix{Float64}(undef, nx, ny)
++# Number of tiles along an interior extent of n cells: about n / TILE, but every
++# tile at least `minw` cells wide so that only adjacent tiles interact.
++ntiles_along(n, minw) = max(1, min(round(Int, n / TILE), div(n, minw)))
++
++# Column stride (in elements) of the internal arrays: nx rounded up to a whole
++# number of 64-byte cache lines, plus one extra line if that count is even.
++# An odd number of cache lines per column spreads the columns of a tile over
++# all L1/L2 sets; power-of-two strides (e.g. nx = 1024) would map the ~20
++# concurrently streamed columns onto a few sets and thrash the cache.
++function padded_lda(nx)
++    lines = cld(nx, 8)
++    iseven(lines) && (lines += 1)
++    return 8 * lines
++end
+ 
+-    # Compute diffusion and concentration fields changes
+-    Threads.@threads for y in 2:(ny-1)
+-        for x in 2:(nx-1)
+-            # Compute diffusion
+-            ΔU = laplacian(U, x, y, dx)
+-            ΔV = laplacian(V, x, y, dx)
++function padded_copy(A, lda)
++    nx, ny = size(A)
++    P = zeros(Float64, lda, ny)
++    @views P[1:nx, :] .= A
++    return P
++end
+ 
+-            # Compute concentration fields changes
+-            UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-            @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-            @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++function prepare_candidate(U::AbstractMatrix{Float64}, V::AbstractMatrix{Float64})
++    nx, ny = size(U)
++    nworkers = Threads.nthreads()
++    mx, my = max(nx - 2, 1), max(ny - 2, 1)
++    nxtiles = ntiles_along(mx, TBLOCK_MAX)
++    nytiles = ntiles_along(my, TBLOCK_MAX)
++    # Keep several tiles per worker when the grid allows it, so that the
++    # dataflow schedule has slack to absorb uneven thread speed. Split the
++    # dimension with the larger tiles (tiles stay at least TBLOCK_MAX wide).
++    while nxtiles * nytiles < TILES_PER_WORKER * nworkers
++        canx = nxtiles < div(mx, TBLOCK_MAX)
++        cany = nytiles < div(my, TBLOCK_MAX)
++        if canx && (!cany || mx / nxtiles >= my / nytiles)
++            nxtiles += 1
++        elseif cany
++            nytiles += 1
++        else
++            break
+         end
+     end
++    # Fuse fewer steps on small tiles to bound the redundant halo work
++    # (a tile of edge w computes about (w + T - 1)^2 cells per step).
++    wmin = min(div(mx, nxtiles), div(my, nytiles))
++    T = clamp(div(wmin, 16), 2, TBLOCK_MAX)
++    T = min(T, max(1, wmin))
++    rows = cld(mx, nxtiles) + 2 * T + 2
++    ncols = RING * max(T - 1, 1)
++    scratchU = [zeros(Float64, rows, ncols) for _ in 1:nworkers]
++    scratchV = [zeros(Float64, rows, ncols) for _ in 1:nworkers]
++    ntiles = nxtiles * nytiles
++    claimed = [Threads.Atomic{Int}(0) for _ in 1:ntiles]
++    done = [Threads.Atomic{Int}(0) for _ in 1:ntiles]
++    lda = padded_lda(nx)
++    return CandidateState(padded_copy(U, lda), padded_copy(V, lda),
++                          padded_copy(U, lda), padded_copy(V, lda),
++                          nx, ny, nworkers, T, nxtiles, nytiles, Threads.Atomic{Int}(0),
++                          claimed, done, scratchU, scratchV)
++end
++
++# The notebook update
++#     U' = U + dt*(D_u*ΔU - U*V^2 + F*(1 - U))
++#     V' = V + dt*(D_v*ΔV + U*V^2 - (F + k)*V)
++# with ΔA = (A[x-1] - 2A + A[x+1])/dx + (A[y-1] - 2A + A[y+1])/dx = (S_A - 4A)/dx,
++# S_A the sum of the four neighbours, is evaluated in the regrouped form
++#     U' = cu*S_U + (U*(au - dt*V*V) + bu)
++#     V' = cv*S_V + V*(av + dt*V*U)
++# with cu = dt*D_u/dx, au = 1 - dt*F - 4cu, bu = dt*F,
++#      cv = dt*D_v/dx, av = 1 - dt*(F + k) - 4cv.
++# This is the same update with floating-point operations reassociated.
++@inline function cell(u, v, su, sv, k::NTuple{6,Float64})
++    cu, au, bu, cv, av, dt = k
++    dtv = dt * v
++    ru = muladd(-dtv, v, au)        # au - dt*v^2
++    rv = muladd(dtv, u, av)         # av + dt*u*v
++    return muladd(cu, su, muladd(u, ru, bu)), muladd(cv, sv, v * rv)
++end
++
++# Columns are passed as pointers p such that unsafe_load(p, x) is the value at
++# global row x. `ld` / `st!` are shorthands.
++@inline ld(p::Ptr{Float64}, x) = unsafe_load(p, x)
++@inline st!(p::Ptr{Float64}, v, x) = unsafe_store!(p, v, x)
++
++# One output column: rows xlo:xhi from input columns l (y-1), c (y), r (y+1).
++@inline function update_col1!(ou, ov, lu, cu_, ru, lv, cv_, rv, xlo, xhi, k)
++    @inbounds @simd ivdep for x in xlo:xhi
++        u = ld(cu_, x)
++        v = ld(cv_, x)
++        su = (ld(cu_, x - 1) + ld(cu_, x + 1)) + (ld(lu, x) + ld(ru, x))
++        sv = (ld(cv_, x - 1) + ld(cv_, x + 1)) + (ld(lv, x) + ld(rv, x))
++        nu, nv = cell(u, v, su, sv, k)
++        st!(ou, nu, x)
++        st!(ov, nv, x)
++    end
++    return nothing
++end
++
++# Four adjacent output columns y..y+3 from input columns y-1..y+4 (`iu`, `iv`).
++# Register blocking along y: each input value is loaded once per row instead
++# of up to three times, which cuts the load count per cell by about a third.
++@inline function update_col4!(ou::NTuple{4,Ptr{Float64}}, ov::NTuple{4,Ptr{Float64}},
++                              iu::NTuple{6,Ptr{Float64}}, iv::NTuple{6,Ptr{Float64}},
++                              xlo, xhi, k)
++    iu0, iu1, iu2, iu3, iu4, iu5 = iu
++    iv0, iv1, iv2, iv3, iv4, iv5 = iv
++    ou1, ou2, ou3, ou4 = ou
++    ov1, ov2, ov3, ov4 = ov
++    @inbounds @simd ivdep for x in xlo:xhi
++        u0 = ld(iu0, x); u1 = ld(iu1, x); u2 = ld(iu2, x)
++        u3 = ld(iu3, x); u4 = ld(iu4, x); u5 = ld(iu5, x)
++        v0 = ld(iv0, x); v1 = ld(iv1, x); v2 = ld(iv2, x)
++        v3 = ld(iv3, x); v4 = ld(iv4, x); v5 = ld(iv5, x)
++        su1 = (ld(iu1, x - 1) + ld(iu1, x + 1)) + (u0 + u2)
++        su2 = (ld(iu2, x - 1) + ld(iu2, x + 1)) + (u1 + u3)
++        su3 = (ld(iu3, x - 1) + ld(iu3, x + 1)) + (u2 + u4)
++        su4 = (ld(iu4, x - 1) + ld(iu4, x + 1)) + (u3 + u5)
++        sv1 = (ld(iv1, x - 1) + ld(iv1, x + 1)) + (v0 + v2)
++        sv2 = (ld(iv2, x - 1) + ld(iv2, x + 1)) + (v1 + v3)
++        sv3 = (ld(iv3, x - 1) + ld(iv3, x + 1)) + (v2 + v4)
++        sv4 = (ld(iv4, x - 1) + ld(iv4, x + 1)) + (v3 + v5)
++        a1, b1 = cell(u1, v1, su1, sv1, k)
++        a2, b2 = cell(u2, v2, su2, sv2, k)
++        a3, b3 = cell(u3, v3, su3, sv3, k)
++        a4, b4 = cell(u4, v4, su4, sv4, k)
++        st!(ou1, a1, x); st!(ov1, b1, x)
++        st!(ou2, a2, x); st!(ov2, b2, x)
++        st!(ou3, a3, x); st!(ov3, b3, x)
++        st!(ou4, a4, x); st!(ov4, b4, x)
++    end
++    return nothing
++end
++
++# Columns per group and ring-buffer slots per intermediate level.
++const GROUP = 4
++const RING = GROUP + 2
+ 
+-    # Update concentration fields
+-    Threads.@threads for y in 2:(ny-1)
+-        for x in 2:(nx-1)
+-            @inbounds U[x, y] += DU[x, y] * dt
+-            @inbounds V[x, y] += DV[x, y] * dt
++# Advance the tile xa:xb × ya:yb by T steps: read (U, V), write (Un, Vn).
++#
++# Level t (t = 1..T) is the field after t steps; it is computed on rows
++# xlo_t:xhi_t and columns ylo_t:yhi_t, the tile grown by g = T - t cells
++# (clipped to the interior). Levels 1..T-1 live in per-worker ring buffers of
++# RING columns (column y of level t in slot mod(y, RING)); level 0 is (U, V)
++# and level T is written straight to (Un, Vn). The sweep advances in rounds:
++# in the round ending at s, level t computes its columns in
++# (s - GROUP - (t-1), s - (t-1)]. Level t-1 has then already produced column
++# s - (t-1) + 1, and still holds column s - GROUP - (t-1), so every input is
++# the correct level-(t-1) value. Ghost columns (y = 1, ny) are read from the
++# global arrays; ghost rows (x = 1, nx) are copied into each ring column.
++# Column pointers. `pG` is a global array (element x of column y at linear
++# index (y-1)*lda + x, lda the padded column stride), `pS` the worker's ring buffer (level `lev` >= 1, column y
++# in slot mod(y, RING), row x at r = x - xoff).
++@inline gcol(pG::Ptr{Float64}, y, nx) = pG + 8 * ((y - 1) * nx)
++@inline scol(pS::Ptr{Float64}, lev, y, srows, xoff) =
++    pS + 8 * ((RING * (lev - 1) + mod(y, RING)) * srows - xoff)
++# Level lev - 1 input column (ghost columns always come from the global array).
++@inline incol(pG, pS, lev, y, nx, ny, srows, xoff) =
++    (lev == 1 || y == 1 || y == ny) ? gcol(pG, y, nx) : scol(pS, lev - 1, y, srows, xoff)
++# Level t output column (level T goes to the global output array).
++@inline outcol(pO, pS, t, T, y, nx, srows, xoff) =
++    t == T ? gcol(pO, y, nx) : scol(pS, t, y, srows, xoff)
++
++function advance_tile!(Un, Vn, U, V, SU, SV, xa, xb, ya, yb, T, Tmax, nx, ny, k)
++    srows = size(SU, 1)
++    lda = size(U, 1)                # padded column stride of the global arrays
++    xoff = xa - Tmax - 1            # scratch row r <-> global row r + xoff
++    GC.@preserve Un Vn U V SU SV begin
++        pU = pointer(U); pV = pointer(V)
++        pUn = pointer(Un); pVn = pointer(Vn)
++        pSU = pointer(SU); pSV = pointer(SV)
++        s = max(2, ya - (T - 1)) - 1 + GROUP
++        while true
++            for t in 1:T
++                g = T - t
++                a = max(2, ya - g, s - GROUP - (t - 1) + 1)
++                b = min(ny - 1, yb + g, s - (t - 1))
++                a > b && continue
++                xlo = max(2, xa - g)
++                xhi = min(nx - 1, xb + g)
++                if t < T
++                    # Carry the fixed ghost rows along so level t+1 can read them.
++                    for y in a:b
++                        ou = scol(pSU, t, y, srows, xoff)
++                        ov = scol(pSV, t, y, srows, xoff)
++                        if xlo == 2
++                            st!(ou, ld(gcol(pU, y, lda), 1), 1)
++                            st!(ov, ld(gcol(pV, y, lda), 1), 1)
++                        end
++                        if xhi == nx - 1
++                            st!(ou, ld(gcol(pU, y, lda), nx), nx)
++                            st!(ov, ld(gcol(pV, y, lda), nx), nx)
++                        end
++                    end
++                end
++                y = a
++                while y + GROUP - 1 <= b
++                    iu = (incol(pU, pSU, t, y - 1, lda, ny, srows, xoff),
++                          incol(pU, pSU, t, y, lda, ny, srows, xoff),
++                          incol(pU, pSU, t, y + 1, lda, ny, srows, xoff),
++                          incol(pU, pSU, t, y + 2, lda, ny, srows, xoff),
++                          incol(pU, pSU, t, y + 3, lda, ny, srows, xoff),
++                          incol(pU, pSU, t, y + 4, lda, ny, srows, xoff))
++                    iv = (incol(pV, pSV, t, y - 1, lda, ny, srows, xoff),
++                          incol(pV, pSV, t, y, lda, ny, srows, xoff),
++                          incol(pV, pSV, t, y + 1, lda, ny, srows, xoff),
++                          incol(pV, pSV, t, y + 2, lda, ny, srows, xoff),
++                          incol(pV, pSV, t, y + 3, lda, ny, srows, xoff),
++                          incol(pV, pSV, t, y + 4, lda, ny, srows, xoff))
++                    ou = (outcol(pUn, pSU, t, T, y, lda, srows, xoff),
++                          outcol(pUn, pSU, t, T, y + 1, lda, srows, xoff),
++                          outcol(pUn, pSU, t, T, y + 2, lda, srows, xoff),
++                          outcol(pUn, pSU, t, T, y + 3, lda, srows, xoff))
++                    ov = (outcol(pVn, pSV, t, T, y, lda, srows, xoff),
++                          outcol(pVn, pSV, t, T, y + 1, lda, srows, xoff),
++                          outcol(pVn, pSV, t, T, y + 2, lda, srows, xoff),
++                          outcol(pVn, pSV, t, T, y + 3, lda, srows, xoff))
++                    update_col4!(ou, ov, iu, iv, xlo, xhi, k)
++                    y += GROUP
++                end
++                while y <= b
++                    update_col1!(outcol(pUn, pSU, t, T, y, lda, srows, xoff),
++                                 outcol(pVn, pSV, t, T, y, lda, srows, xoff),
++                                 incol(pU, pSU, t, y - 1, lda, ny, srows, xoff),
++                                 incol(pU, pSU, t, y, lda, ny, srows, xoff),
++                                 incol(pU, pSU, t, y + 1, lda, ny, srows, xoff),
++                                 incol(pV, pSV, t, y - 1, lda, ny, srows, xoff),
++                                 incol(pV, pSV, t, y, lda, ny, srows, xoff),
++                                 incol(pV, pSV, t, y + 1, lda, ny, srows, xoff),
++                                 xlo, xhi, k)
++                    y += 1
++                end
++            end
++            s - (T - 1) >= yb && break
++            s += GROUP
+         end
+     end
++    return nothing
++end
+ 
+-    return
++# Try to claim tile `tile` (0-based, coordinates i, j) for its next block.
++# Returns the block number, or -1 if the tile is busy, finished or not ready.
++@inline function try_claim(claimed, done, tile, i, j, nxtiles, nytiles, nblocks)
++    @inbounds begin
++        c = claimed[tile + 1][]
++        c < nblocks || return -1
++        done[tile + 1][] == c || return -1            # in progress elsewhere
++        for jj in max(0, j - 1):min(nytiles - 1, j + 1)
++            for ii in max(0, i - 1):min(nxtiles - 1, i + 1)
++                done[jj * nxtiles + ii + 1][] >= c || return -1
++            end
++        end
++        Threads.atomic_cas!(claimed[tile + 1], c, c + 1) == c || return -1
++        return c
++    end
+ end
+ 
+-struct CandidateState{A}
+-    U::A
+-    V::A
++# Worker loop: repeatedly claim a ready tile (lowest block first) and advance
++# it by one block, until every (block, tile) task has been claimed.
++function run_worker!(state::CandidateState, w, steps, k)
++    U0, V0, U1, V1 = state.U, state.V, state.Un, state.Vn
++    SU, SV = state.scratchU[w], state.scratchV[w]
++    nxtiles, nytiles = state.nxtiles, state.nytiles
++    claimed, done = state.claimed, state.done
++    Tmax = state.T
++    ntiles = nxtiles * nytiles
++    nblocks = cld(steps, Tmax)
++    ntasks = nblocks * ntiles
++    nx, ny = state.nx, state.ny
++    # Workers start their scans at different tiles to reduce CAS contention.
++    start = div((w - 1) * ntiles, state.nworkers)
++    spins = 0
++    while state.nclaimed[] < ntasks
++        # Pick the ready tile with the lowest block (keeps the front even).
++        b = -1
++        tile = -1
++        lowest = @inbounds minimum_claimed(claimed)
++        for pass in 1:2
++            for idx in 0:(ntiles - 1)
++                t = start + idx
++                t >= ntiles && (t -= ntiles)
++                c = @inbounds claimed[t + 1][]
++                (pass == 1 && c != lowest) && continue
++                j, i = divrem(t, nxtiles)
++                b = try_claim(claimed, done, t, i, j, nxtiles, nytiles, nblocks)
++                if b >= 0
++                    tile = t
++                    break
++                end
++            end
++            b >= 0 && break
++        end
++        if b < 0
++            spins += 1
++            if spins > 64
++                ccall(:sched_yield, Cint, ())
++                spins = 0
++            end
++            continue
++        end
++        spins = 0
++        Threads.atomic_add!(state.nclaimed, 1)
++        j, i = divrem(tile, nxtiles)                   # y-tile j, x-tile i (0-based)
++        T = min(Tmax, steps - b * Tmax)
++        ya = 2 + div(j * (ny - 2), nytiles)
++        yb = 1 + div((j + 1) * (ny - 2), nytiles)
++        xa = 2 + div(i * (nx - 2), nxtiles)
++        xb = 1 + div((i + 1) * (nx - 2), nxtiles)
++        if iseven(b)
++            advance_tile!(U1, V1, U0, V0, SU, SV, xa, xb, ya, yb, T, Tmax, nx, ny, k)
++        else
++            advance_tile!(U0, V0, U1, V1, SU, SV, xa, xb, ya, yb, T, Tmax, nx, ny, k)
++        end
++        Threads.atomic_add!(done[tile + 1], 1)   # publishes the tile's output
++        start = tile                              # prefer nearby tiles next
++    end
++    return nothing
+ end
+ 
+-prepare_candidate(U::AbstractMatrix{Float64}, V::AbstractMatrix{Float64}) =
+-    CandidateState(copy(U), copy(V))
++@inline function minimum_claimed(claimed)
++    m = typemax(Int)
++    @inbounds for c in claimed
++        m = min(m, c[])
++    end
++    return m
++end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    nx, ny = size(state.U)
+-    for _ in 1:steps
+-        calculate_gs_cpu_mt!(state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dt, p.dx, nx, ny)
++    nx, ny = state.nx, state.ny
++    (nx > 2 && ny > 2 && steps > 0) || return state
++    dx = Float64(p.dx)
++    dt = Float64(p.dt)
++    F = Float64(p.F)
++    cu = dt * Float64(p.D_u) / dx
++    cv = dt * Float64(p.D_v) / dx
++    au = 1 - dt * F - 4 * cu
++    bu = dt * F
++    av = 1 - dt * (F + Float64(p.k)) - 4 * cv
++    k = (cu, au, bu, cv, av, dt)
++    state.nclaimed[] = 0
++    for d in state.done
++        d[] = 0
++    end
++    for c in state.claimed
++        c[] = 0
++    end
++    # Only the state object is captured: Polyester passes it to the workers
++    # by reference, and each worker uses its own scratch buffers.
++    @batch for w in 1:state.nworkers
++        run_worker!(state, w, steps, k)
++    end
++    if isodd(cld(steps, state.T))
++        state.U, state.Un = state.Un, state.U
++        state.V, state.Vn = state.Vn, state.V
+     end
+     return state
+ end
+ 
+-candidate_fields(state::CandidateState) = (state.U, state.V)
++# Views of the logical nx-by-ny fields inside the padded arrays.
++candidate_fields(state::CandidateState) =
++    (view(state.U, 1:state.nx, 1:state.ny), view(state.V, 1:state.nx, 1:state.ny))
+ 
+ end

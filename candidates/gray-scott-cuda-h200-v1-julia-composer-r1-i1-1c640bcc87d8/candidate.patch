@@ -1,0 +1,120 @@
+diff --git a/kernels/gray_scott/candidate.jl b/kernels/gray_scott/candidate.jl
+index 032bded..b297695 100644
+--- a/kernels/gray_scott/candidate.jl
++++ b/kernels/gray_scott/candidate.jl
+@@ -4,49 +4,94 @@ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# This file is the only source file coding agents may edit. The initial
+-# candidate intentionally matches the trusted corrected baseline.
++const TILE = 32
++const TILE_P = TILE + 2
++const THREADS = (TILE, TILE)
++
+ mutable struct CandidateState{A}
+     u::A
+     v::A
+     u_next::A
+     v_next::A
++    blocks::NTuple{2,Int}
++    height::Int
++    width::Int
+ end
+ 
+ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<:AbstractFloat}
+     u_gpu, v_gpu = CuArray(u), CuArray(v)
+-    return CandidateState(u_gpu, v_gpu, copy(u_gpu), copy(v_gpu))
++    height, width = size(u_gpu)
++    blocks = (cld(height, TILE), cld(width, TILE))
++    return CandidateState(u_gpu, v_gpu, copy(u_gpu), copy(v_gpu), blocks, height, width)
+ end
+ 
+-function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
+-    y = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    x = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+-    height, width = size(u)
++function candidate_kernel!(
++    u_next,
++    v_next,
++    u,
++    v,
++    height::Int,
++    width::Int,
++    diffusion_u,
++    diffusion_v,
++    feed,
++    kill,
++    dt,
++)
++    tile_u = CuStaticSharedArray(eltype(u), (TILE_P, TILE_P))
++    tile_v = CuStaticSharedArray(eltype(u), (TILE_P, TILE_P))
++
++    tx = threadIdx().x
++    ty = threadIdx().y
++    y_off = (blockIdx().x - 1) * TILE
++    x_off = (blockIdx().y - 1) * TILE
++
++    y = y_off + tx
++    x = x_off + ty
++
++    total = TILE_P * TILE_P
++    stride = TILE * TILE
++    tid = (ty - 1) * TILE + tx
++
++    @inbounds for offset in 0:stride:(total - 1)
++        idx = tid + offset
++        if idx <= total
++            slx = (idx - 1) % TILE_P + 1
++            sly = (idx - 1) ÷ TILE_P + 1
++            gy = y_off + sly - 1
++            gx = x_off + slx - 1
++            if 1 <= gy <= height && 1 <= gx <= width
++                tile_u[sly, slx] = u[gy, gx]
++                tile_v[sly, slx] = v[gy, gx]
++            end
++        end
++    end
++
++    sync_threads()
++
+     if 1 < y < height && 1 < x < width
+-        u_center = u[y, x]
+-        v_center = v[y, x]
+-        lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
+-                4 * u_center
+-        lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
+-                4 * v_center
+-        reaction = u_center * v_center * v_center
+-        u_next[y, x] = u_center +
+-                       dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
+-        v_next[y, x] = v_center +
+-                       dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++        uc = @inbounds tile_u[tx + 1, ty + 1]
++        vc = @inbounds tile_v[tx + 1, ty + 1]
++        lap_u = @inbounds tile_u[tx, ty + 1] + tile_u[tx + 2, ty + 1] +
++                            tile_u[tx + 1, ty] + tile_u[tx + 1, ty + 2] - 4 * uc
++        lap_v = @inbounds tile_v[tx, ty + 1] + tile_v[tx + 2, ty + 1] +
++                            tile_v[tx + 1, ty] + tile_v[tx + 1, ty + 2] - 4 * vc
++        reaction = uc * vc * vc
++        u_next[y, x] = uc + dt * (diffusion_u * lap_u - reaction + feed * (1 - uc))
++        v_next[y, x] = vc + dt * (diffusion_v * lap_v + reaction - (feed + kill) * vc)
+     end
+     return
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    threads = (16, 16)
+-    blocks = cld.(size(state.u), threads)
+     for _ in 1:steps
+-        @cuda threads=threads blocks=blocks candidate_kernel!(
++        @cuda threads=THREADS blocks=state.blocks candidate_kernel!(
+             state.u_next,
+             state.v_next,
+             state.u,
+             state.v,
++            state.height,
++            state.width,
+             p.diffusion_u,
+             p.diffusion_v,
+             p.feed,

@@ -1,0 +1,53 @@
+{
+  "baseline_commit": "cffa7d3cce9992650e9127b6ba8101dbea5e40f7",
+  "candidate_id": "gray-scott-cuda-h200-v1-julia-composer-r1-i1-081cfee127aa",
+  "created_at": "2026-09-22T22:50:20.969042Z",
+  "evaluation": {
+    "atol": 2e-05,
+    "correctness_shapes": [
+      [
+        31,
+        29
+      ],
+      [
+        64,
+        64
+      ],
+      [
+        127,
+        65
+      ]
+    ],
+    "dtype": "Float32",
+    "max_regression_fraction": 0.03,
+    "min_relative_improvement": 0.05,
+    "performance_shapes": [
+      [
+        1024,
+        1024
+      ],
+      [
+        2048,
+        2048
+      ],
+      [
+        4096,
+        4096
+      ]
+    ],
+    "repetitions": 10,
+    "rtol": 0.0002,
+    "steps": 1000,
+    "warmups": 3
+  },
+  "iteration": 1,
+  "language": "julia",
+  "parent_candidate_id": null,
+  "patch_file": "candidate.patch",
+  "patch_sha256": "081cfee127aacf1144cc6d9c1c56a43668f28544330c7fdcd3defdf8380546bc",
+  "prompt_sha256": "f611faf2ba414fd34ca7b33c48de80e10c008c49e12455e4cde41987bdc87021",
+  "schema_version": "2.0",
+  "study_hash": "35bad1a9f831231c6f737891f4ad3a3dd59b444bcec3d63cdafb1ffccd173f80",
+  "task_version": "gray-scott-2d-five-point-v1",
+  "trial_id": "gray-scott-cuda-h200-v1-julia-composer-r1"
+}

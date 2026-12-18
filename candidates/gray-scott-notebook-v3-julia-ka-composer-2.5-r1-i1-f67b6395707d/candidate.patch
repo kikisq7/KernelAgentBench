@@ -1,0 +1,176 @@
+diff --git a/kernels/gray_scott/ka/candidate.jl b/kernels/gray_scott/ka/candidate.jl
+index 7ae570d..e68f632 100644
+--- a/kernels/gray_scott/ka/candidate.jl
++++ b/kernels/gray_scott/ka/candidate.jl
+@@ -9,45 +9,113 @@ using ..GrayScottKABackend
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-function laplacian(A, x, y, dx)
+-    @inbounds DAx = (A[x-1, y] - (2 * A[x, y]) + A[x+1, y]) / dx
+-    @inbounds DAy = (A[x, y-1] - (2 * A[x, y]) + A[x, y+1]) / dx
+-    return DAx + DAy
+-end
++const WG_X = 16
++const WG_Y = 16
++const PAD_X = WG_X + 2
++const PAD_Y = WG_Y + 2
++const UPDATE_WG = (64, 4)
+ 
+ @kernel function calculate_gs_ka!(DU, DV, U, V, D_u, D_v, F, k, dx, nx, ny)
+-    x, y = @index(Global, NTuple)
+-
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Compute diffusion
+-        ΔU = laplacian(U, x, y, dx)
+-        ΔV = laplacian(V, x, y, dx)
+-
+-        # Update concentration fields
+-        UVV = @inbounds U[x, y] * (V[x, y] ^ 2)
+-        @inbounds DU[x, y] = D_u * ΔU - UVV + F * (1 - U[x, y])
+-        @inbounds DV[x, y] = D_v * ΔV + UVV - (F + k) * V[x, y]
++    lx, ly = @index(Local, NTuple)
++    gi, gj = @index(Global, NTuple)
++
++    sU = @localmem Float64 (PAD_X, PAD_Y)
++    sV = @localmem Float64 (PAD_X, PAD_Y)
++
++    x = gi + 1
++    y = gj + 1
++
++    if (1 <= gi <= nx - 2) && (1 <= gj <= ny - 2)
++        @inbounds begin
++            sU[lx + 1, ly + 1] = U[x, y]
++            sV[lx + 1, ly + 1] = V[x, y]
++        end
++    end
++    if (1 <= gj <= ny - 2) && gi >= 1
++        @inbounds begin
++            sU[lx, ly + 1] = U[x - 1, y]
++            sV[lx, ly + 1] = V[x - 1, y]
++        end
++    end
++    if (1 <= gj <= ny - 2) && gi + 1 < nx
++        @inbounds begin
++            sU[lx + 2, ly + 1] = U[x + 1, y]
++            sV[lx + 2, ly + 1] = V[x + 1, y]
++        end
++    end
++    if (1 <= gi <= nx - 2) && gj >= 1
++        @inbounds begin
++            sU[lx + 1, ly] = U[x, y - 1]
++            sV[lx + 1, ly] = V[x, y - 1]
++        end
++    end
++    if (1 <= gi <= nx - 2) && gj + 1 < ny
++        @inbounds begin
++            sU[lx + 1, ly + 2] = U[x, y + 1]
++            sV[lx + 1, ly + 2] = V[x, y + 1]
++        end
++    end
++    if gi >= 1 && gj >= 1
++        @inbounds begin
++            sU[lx, ly] = U[x - 1, y - 1]
++            sV[lx, ly] = V[x - 1, y - 1]
++        end
++    end
++    if gi + 1 < nx && gj >= 1
++        @inbounds begin
++            sU[lx + 2, ly] = U[x + 1, y - 1]
++            sV[lx + 2, ly] = V[x + 1, y - 1]
++        end
++    end
++    if gi >= 1 && gj + 1 < ny
++        @inbounds begin
++            sU[lx, ly + 2] = U[x - 1, y + 1]
++            sV[lx, ly + 2] = V[x - 1, y + 1]
++        end
++    end
++    if gi + 1 < nx && gj + 1 < ny
++        @inbounds begin
++            sU[lx + 2, ly + 2] = U[x + 1, y + 1]
++            sV[lx + 2, ly + 2] = V[x + 1, y + 1]
++        end
++    end
++
++    @synchronize()
++
++    if (1 <= gi <= nx - 2) && (1 <= gj <= ny - 2)
++        u = sU[lx + 1, ly + 1]
++        v = sV[lx + 1, ly + 1]
++        UVV = u * (v ^ 2)
++        ΔU =
++            (sU[lx, ly + 1] - 2 * u + sU[lx + 2, ly + 1]) / dx +
++            (sU[lx + 1, ly] - 2 * u + sU[lx + 1, ly + 2]) / dx
++        ΔV =
++            (sV[lx, ly + 1] - 2 * v + sV[lx + 2, ly + 1]) / dx +
++            (sV[lx + 1, ly] - 2 * v + sV[lx + 1, ly + 2]) / dx
++        @inbounds begin
++            DU[gi + 1, gj + 1] = D_u * ΔU - UVV + F * (1 - u)
++            DV[gi + 1, gj + 1] = D_v * ΔV + UVV - (F + k) * v
++        end
+     end
+ end
+ 
+ @kernel function update_gs_ka!(U, V, DU, DV, dt, nx, ny)
+-    x, y = @index(Global, NTuple)
++    gi, gj = @index(Global, NTuple)
++    x = gi + 1
++    y = gj + 1
+ 
+-    # Skip ghost cells on the boundaries
+-    if (1 < x < nx) && (1 < y < ny)
+-        # Update concentration fields
+-        @inbounds U[x, y] += DU[x, y] * dt
+-        @inbounds V[x, y] += DV[x, y] * dt
+-    end
++    @inbounds U[x, y] += DU[x, y] * dt
++    @inbounds V[x, y] += DV[x, y] * dt
+ end
+ 
+-struct CandidateState{B,A}
++struct CandidateState{B,A,KC,KU}
+     backend::B
+     U::A
+     V::A
+     DU::A
+     DV::A
++    calculate!::KC
++    update!::KU
+ end
+ 
+ function prepare_candidate(
+@@ -55,25 +123,24 @@ function prepare_candidate(
+     V::AbstractMatrix{Float64};
+     backend=select_backend(),
+ )
+-    # Transfer to the GPU
+     U_gpu = to_device(backend, U)
+     V_gpu = to_device(backend, V)
+     DU = KernelAbstractions.allocate(backend, Float64, size(U)...)
+     DV = KernelAbstractions.allocate(backend, Float64, size(U)...)
+-    return CandidateState(backend, U_gpu, V_gpu, DU, DV)
++    calculate! = calculate_gs_ka!(backend, (WG_X, WG_Y))
++    update! = update_gs_ka!(backend, UPDATE_WG)
++    return CandidateState(backend, U_gpu, V_gpu, DU, DV, calculate!, update!)
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+     nx, ny = size(state.U)
+-    # Compile KA kernels
+-    calculate! = calculate_gs_ka!(state.backend, (16, 16))
+-    update! = update_gs_ka!(state.backend, (16, 16))
++    interior = (nx - 2, ny - 2)
+     for _ in 1:steps
+-        calculate!(
++        state.calculate!(
+             state.DU, state.DV, state.U, state.V, p.D_u, p.D_v, p.F, p.k, p.dx, nx, ny;
+-            ndrange=(nx, ny),
++            ndrange=interior,
+         )
+-        update!(state.U, state.V, state.DU, state.DV, p.dt, nx, ny; ndrange=(nx, ny))
++        state.update!(state.U, state.V, state.DU, state.DV, p.dt, nx, ny; ndrange=interior)
+     end
+     KernelAbstractions.synchronize(state.backend)
+     return state

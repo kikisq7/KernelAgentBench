@@ -1,0 +1,112 @@
+diff --git a/kernels/gray_scott/candidate.jl b/kernels/gray_scott/candidate.jl
+index 032bded..922db10 100644
+--- a/kernels/gray_scott/candidate.jl
++++ b/kernels/gray_scott/candidate.jl
+@@ -4,8 +4,12 @@ using CUDA
+ 
+ export candidate_fields, prepare_candidate, run_candidate!
+ 
+-# This file is the only source file coding agents may edit. The initial
+-# candidate intentionally matches the trusted corrected baseline.
++const TILE_Y = 16
++const TILE_X = 16
++const SHY = TILE_Y + 2
++const SHX = TILE_X + 2
++const THREADS = (TILE_Y, TILE_X)
++
+ mutable struct CandidateState{A}
+     u::A
+     v::A
+@@ -19,30 +23,79 @@ function prepare_candidate(u::AbstractMatrix{T}, v::AbstractMatrix{T}) where {T<
+ end
+ 
+ function candidate_kernel!(u_next, v_next, u, v, diffusion_u, diffusion_v, feed, kill, dt)
+-    y = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+-    x = (blockIdx().y - 1) * blockDim().y + threadIdx().y
++    SU = CuStaticSharedArray(eltype(u), (SHY, SHX))
++    SV = CuStaticSharedArray(eltype(v), (SHY, SHX))
++
+     height, width = size(u)
++    gy0 = (blockIdx().x - 1) * TILE_Y
++    gx0 = (blockIdx().y - 1) * TILE_X
++    ty = threadIdx().x
++    tx = threadIdx().y
++    gy = gy0 + ty
++    gx = gx0 + tx
++
++    if 1 <= gy <= height && 1 <= gx <= width
++        SU[ty + 1, tx + 1] = u[gy, gx]
++        SV[ty + 1, tx + 1] = v[gy, gx]
++    end
++    if tx == 1
++        gx_l = gx0
++        if 1 <= gy <= height && 1 <= gx_l <= width
++            SU[ty + 1, 1] = u[gy, gx_l]
++            SV[ty + 1, 1] = v[gy, gx_l]
++        end
++    end
++    if tx == TILE_X
++        gx_r = gx0 + TILE_X + 1
++        if 1 <= gy <= height && 1 <= gx_r <= width
++            SU[ty + 1, SHX] = u[gy, gx_r]
++            SV[ty + 1, SHX] = v[gy, gx_r]
++        end
++    end
++    if ty == 1
++        gy_t = gy0
++        if 1 <= gy_t <= height && 1 <= gx <= width
++            SU[1, tx + 1] = u[gy_t, gx]
++            SV[1, tx + 1] = v[gy_t, gx]
++        end
++    end
++    if ty == TILE_Y
++        gy_b = gy0 + TILE_Y + 1
++        if 1 <= gy_b <= height && 1 <= gx <= width
++            SU[SHY, tx + 1] = u[gy_b, gx]
++            SV[SHY, tx + 1] = v[gy_b, gx]
++        end
++    end
++    sync_threads()
++
++    y = gy
++    x = gx
+     if 1 < y < height && 1 < x < width
+-        u_center = u[y, x]
+-        v_center = v[y, x]
+-        lap_u = u[y - 1, x] + u[y + 1, x] + u[y, x - 1] + u[y, x + 1] -
++        u_center = SU[ty + 1, tx + 1]
++        v_center = SV[ty + 1, tx + 1]
++        lap_u = SU[ty, tx + 1] + SU[ty + 2, tx + 1] + SU[ty + 1, tx] + SU[ty + 1, tx + 2] -
+                 4 * u_center
+-        lap_v = v[y - 1, x] + v[y + 1, x] + v[y, x - 1] + v[y, x + 1] -
++        lap_v = SV[ty, tx + 1] + SV[ty + 2, tx + 1] + SV[ty + 1, tx] + SV[ty + 1, tx + 2] -
+                 4 * v_center
+         reaction = u_center * v_center * v_center
+-        u_next[y, x] = u_center +
+-                       dt * (diffusion_u * lap_u - reaction + feed * (1 - u_center))
+-        v_next[y, x] = v_center +
+-                       dt * (diffusion_v * lap_v + reaction - (feed + kill) * v_center)
++        u_next[y, x] = fma(
++            dt,
++            diffusion_u * lap_u - reaction + feed * (1 - u_center),
++            u_center,
++        )
++        v_next[y, x] = fma(
++            dt,
++            diffusion_v * lap_v + reaction - (feed + kill) * v_center,
++            v_center,
++        )
+     end
+     return
+ end
+ 
+ function run_candidate!(state::CandidateState, p, steps::Int)
+-    threads = (16, 16)
+-    blocks = cld.(size(state.u), threads)
++    blocks = cld.(size(state.u), THREADS)
+     for _ in 1:steps
+-        @cuda threads=threads blocks=blocks candidate_kernel!(
++        @cuda threads=THREADS blocks=blocks candidate_kernel!(
+             state.u_next,
+             state.v_next,
+             state.u,

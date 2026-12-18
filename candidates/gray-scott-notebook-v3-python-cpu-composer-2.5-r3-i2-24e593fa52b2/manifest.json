@@ -1,0 +1,59 @@
+{
+  "baseline_commit": "233d439589000ce78691d416e798db96f4aae420",
+  "candidate_id": "gray-scott-notebook-v3-python-cpu-composer-2.5-r3-i2-24e593fa52b2",
+  "created_at": "2026-11-11T20:34:52.321558Z",
+  "evaluation": {
+    "atol": 1e-10,
+    "correctness_dtypes": [
+      "Float64"
+    ],
+    "correctness_shapes": [
+      [
+        31,
+        29
+      ],
+      [
+        64,
+        64
+      ],
+      [
+        127,
+        65
+      ]
+    ],
+    "cpu_threads": 4,
+    "dtype": "Float64",
+    "float64_atol": 1e-10,
+    "float64_rtol": 1e-08,
+    "max_regression_fraction": 0.03,
+    "min_relative_improvement": 0.05,
+    "performance_shapes": [
+      [
+        256,
+        256
+      ],
+      [
+        512,
+        512
+      ],
+      [
+        1024,
+        1024
+      ]
+    ],
+    "repetitions": 3,
+    "rtol": 1e-08,
+    "steps": 200,
+    "warmups": 1
+  },
+  "iteration": 2,
+  "language": "python-cpu",
+  "parent_candidate_id": "gray-scott-notebook-v3-python-cpu-composer-2.5-r3-i1-7e2bc5d598fd",
+  "patch_file": "candidate.patch",
+  "patch_sha256": "24e593fa52b248028f5bfa8fa56c27cd943e7211c55ecdf11fe8bd89069a329c",
+  "prompt_sha256": "b8cfdc6614b5a1cfc5a95e4eb4c9c199c01a2a512abd21fedfe4acd0bcb1a2f0",
+  "schema_version": "3.0",
+  "study_hash": "dcf5745058e50492ed820b5a638f086372ea85746b7e3ae11802fbeacf99c644",
+  "task_version": "gray-scott-sc25-notebook-v3",
+  "trial_id": "gray-scott-notebook-v3-python-cpu-composer-2.5-r3"
+}

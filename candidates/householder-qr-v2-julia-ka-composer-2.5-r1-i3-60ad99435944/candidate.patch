@@ -1,0 +1,285 @@
+diff --git a/qr/optimized/julia/ka/candidate.jl b/qr/optimized/julia/ka/candidate.jl
+index a5fb775..f501e67 100644
+--- a/qr/optimized/julia/ka/candidate.jl
++++ b/qr/optimized/julia/ka/candidate.jl
+@@ -1,58 +1,201 @@
+ module HouseholderQRCandidate
+ 
+-# GPU Householder QR as supplied, on a KernelAbstractions backend.
+-# Reflectors are applied from the left to the augmented matrix [A | I], so the
+-# right block finishes as Qᵀ and is transposed on the way out.
+-#
+-# The supplied householder_qr_gpu(A, to_device) is split along the same
+-# prepare / run / fields lines as the Gray-Scott baselines:
+-#   prepare_candidate  uploads [A | I]          (the supplied `to_device` line)
+-#   run_candidate!     the supplied k loop      (timed)
+-#   candidate_factors  Array(B), transpose, triu (the supplied return lines)
+-# Only the timed region changed: the host-device copies are no longer in it,
+-# as in the 2D and 3D Gray-Scott evaluators.
+-#
+-# One line differs from the supplied kernel. It wrote
+-#   j = k - 1 + @index(Global, Linear)
+-# KernelAbstractions 0.9 only rewrites @index when it is the whole right-hand
+-# side, so on the CPU backend that line is a MethodError. It is split in two.
+-
+ using LinearAlgebra
+ using KernelAbstractions
+ 
+ export candidate_factors, prepare_candidate, run_candidate!
+ 
+-@kernel function apply_householder!(B, v, k)
+-    j0 = @index(Global, Linear)          # one thread per active column
+-    j = k - 1 + j0
++const WG = 256
++
++# Single workgroup: load column k, form Householder vector v (or set skip).
++@kernel unsafe_indices = true function form_reflector!(v, skip, B, k, @Const(len))
++    lid = @index(Local, Linear)
++    W = @uniform @groupsize()[1]
++    part = @localmem eltype(B) (W,)
+ 
+-    d = zero(eltype(B))
+-    for i in eachindex(v)
+-        d += v[i] * B[k+i-1, j]
++    row = lid
++    @inbounds while row <= len
++        v[row] = B[k + row - 1, k]
++        row += W
+     end
++    @synchronize
+ 
+-    for i in eachindex(v)
+-        B[k+i-1, j] -= 2 * d * v[i]
++    loc = zero(eltype(B))
++    row = lid
++    @inbounds while row <= len
++        loc = muladd(v[row], v[row], loc)
++        row += W
++    end
++    part[lid] = loc
++    @synchronize
++
++    if lid <= 128
++        part[lid] += part[lid + 128]
++    end
++    @synchronize
++    if lid <= 64
++        part[lid] += part[lid + 64]
++    end
++    @synchronize
++    if lid <= 32
++        part[lid] += part[lid + 32]
++    end
++    @synchronize
++    if lid <= 16
++        part[lid] += part[lid + 16]
++    end
++    @synchronize
++    if lid <= 8
++        part[lid] += part[lid + 8]
++    end
++    @synchronize
++    if lid <= 4
++        part[lid] += part[lid + 4]
++    end
++    @synchronize
++    if lid <= 2
++        part[lid] += part[lid + 2]
++    end
++    @synchronize
++    if lid <= 1
++        part[lid] += part[lid + 1]
++    end
++    @synchronize
++
++    if lid == 1
++        s = sqrt(part[1])
++        T = eltype(B)
++        if iszero(s)
++            skip[1] = UInt8(1)
++        else
++            skip[1] = UInt8(0)
++            part[1] = one(T) / s
++        end
++    end
++    @synchronize
++
++    if skip[1] == UInt8(0)
++        invs = part[1]
++        row = lid
++        @inbounds while row <= len
++            v[row] *= invs
++            row += W
++        end
++        @synchronize
++
++        if lid == 1
++            v[1] = v[1] + copysign(one(eltype(B)), v[1])
++        end
++        @synchronize
++
++        loc = zero(eltype(B))
++        row = lid
++        @inbounds while row <= len
++            loc = muladd(v[row], v[row], loc)
++            row += W
++        end
++        part[lid] = loc
++        @synchronize
++
++        if lid <= 128
++            part[lid] += part[lid + 128]
++        end
++        @synchronize
++        if lid <= 64
++            part[lid] += part[lid + 64]
++        end
++        @synchronize
++        if lid <= 32
++            part[lid] += part[lid + 32]
++        end
++        @synchronize
++        if lid <= 16
++            part[lid] += part[lid + 16]
++        end
++        @synchronize
++        if lid <= 8
++            part[lid] += part[lid + 8]
++        end
++        @synchronize
++        if lid <= 4
++            part[lid] += part[lid + 4]
++        end
++        @synchronize
++        if lid <= 2
++            part[lid] += part[lid + 2]
++        end
++        @synchronize
++        if lid <= 1
++            part[lid] += part[lid + 1]
++        end
++        @synchronize
++
++        if lid == 1
++            part[1] = one(eltype(B)) / sqrt(part[1])
++        end
++        @synchronize
++
++        invn = part[1]
++        row = lid
++        @inbounds while row <= len
++            v[row] *= invn
++            row += W
++        end
+     end
+ end
+ 
+-function householder_qr_gpu!(B, m, n)
+-    backend = get_backend(B)
+-    apply! = apply_householder!(backend, 64)
++# One workgroup per active column: parallel dot, tree reduction, rank-1 update.
++@kernel unsafe_indices = true function householder_apply!(B, v, skip, k, @Const(len))
++    col = @index(Group, Linear)
++    lid = @index(Local, Linear)
++    W = @uniform @groupsize()[1]
++    part = @localmem eltype(B) (W,)
++
++    if skip[1] == UInt8(0)
++        if lid <= min(len, W)
++            part[lid] = v[lid] * B[k + lid - 1, k - 1 + col]
++        elseif lid <= W
++            part[lid] = zero(eltype(B))
++        end
++        @synchronize
++
++        if lid == 1
++            acc = zero(eltype(B))
++            hi = min(len, W)
++            @inbounds @simd for r in 1:hi
++                acc += part[r]
++            end
++            row = W + 1
++            @inbounds while row <= len
++                acc = muladd(v[row], B[k + row - 1, k - 1 + col], acc)
++                row += 1
++            end
++            part[1] = acc
++        end
++        @synchronize
++        twod = 2 * part[1]
++
++        row = lid
++        @inbounds while row <= len
++            B[k + row - 1, k - 1 + col] =
++                muladd(-twod, v[row], B[k + row - 1, k - 1 + col])
++            row += W
++        end
++    end
++end
+ 
++function householder_qr_gpu!(B, v_ws, skip, m, n, form!, apply!)
++    ncols_B = size(B, 2)
+     for k in 1:min(m, n)
+-        v = B[k:end, k]                  # independent copy on the GPU
+-        s = norm(v)
+-        iszero(s) && continue
+-
+-        v ./= s
+-        head = @view v[1:1]              # one-element GPU view
+-        head .+= copysign.(one(s), head)
+-        v ./= norm(v)
++        len = m - k + 1
++        ncol = ncols_B - k + 1
++        len == 0 && continue
+ 
+-        apply!(B, v, k; ndrange=size(B, 2) - k + 1)
++        form!(v_ws, skip, B, k, len; ndrange=WG)
++        apply!(B, v_ws, skip, k, len; ndrange=ncol * WG)
+     end
+ 
++    backend = get_backend(B)
+     KernelAbstractions.synchronize(backend)
+     return B
+ end
+@@ -64,20 +207,30 @@ function to_device(backend, host::AbstractArray{T}) where {T}
+     return device
+ end
+ 
+-struct CandidateState{T,D}
++struct CandidateState{T, DB, DV, DS, KF, KA}
+     m::Int
+     n::Int
+-    B::D
++    B::DB
++    v::DV
++    skip::DS
++    form_kern::KF
++    apply_kern::KA
+ end
+ 
+ function prepare_candidate(A::AbstractMatrix{T}; backend=KernelAbstractions.CPU()) where {T<:AbstractFloat}
+     m, n = size(A)
+     B = to_device(backend, hcat(Matrix{T}(A), Matrix{T}(I, m, m)))
+-    return CandidateState{T,typeof(B)}(m, n, B)
++    v = KernelAbstractions.allocate(backend, T, m)
++    skip = KernelAbstractions.allocate(backend, UInt8, 1)
++    form_kern = form_reflector!(backend, WG)
++    apply_kern = householder_apply!(backend, WG)
++    return CandidateState{T,typeof(B),typeof(v),typeof(skip),typeof(form_kern),typeof(apply_kern)}(
++        m, n, B, v, skip, form_kern, apply_kern,
++    )
+ end
+ 
+ function run_candidate!(state::CandidateState)
+-    householder_qr_gpu!(state.B, state.m, state.n)
++    householder_qr_gpu!(state.B, state.v, state.skip, state.m, state.n, state.form_kern, state.apply_kern)
+     return state
+ end
+ 
+@@ -87,4 +240,4 @@ function candidate_factors(state::CandidateState)
+     return copy(result[:, n+1:end]'), triu!(result[:, 1:n])
+ end
+ 
+-end
++end
+\ No newline at end of file

@@ -38,9 +38,14 @@ class ModelSelector(StrictModel):
     # Effort is the only reasoning-depth control on both direct APIs; set it
     # explicitly so a trial does not follow a later API default.
     effort: Literal["", "minimal", "low", "medium", "high", "xhigh", "max"] = ""
+    # An agent scaffold on top of the model. kda: NVlabs Kernel Design Agents
+    # (its basic-flow prompt plus the KernelWiki and ncu-report skills), Claude only.
+    scaffold: Literal["", "kda"] = ""
 
     @model_validator(mode="after")
     def direct_api_models_are_literal(self) -> ModelSelector:
+        if self.scaffold and self.provider != "anthropic":
+            raise ValueError(f"{self.alias}: scaffold {self.scaffold!r} runs on Claude only")
         if self.provider in {"anthropic", "openai"}:
             api = "Anthropic" if self.provider == "anthropic" else "OpenAI"
             if not self.model_id or any(char in self.model_id for char in " ^$[]()*+?\\"):
@@ -62,7 +67,7 @@ class Budgets(StrictModel):
     max_h200_evaluations: int = Field(ge=1, le=5)
     max_total_tokens: int = Field(ge=1)
     max_wall_seconds: int = Field(ge=1)
-    no_improvement_streak_to_stop: int = Field(default=2, ge=1, le=5)
+    no_improvement_streak_to_stop: int = Field(default=5, ge=1, le=5)
 
 
 def _grid_shape(value: object) -> tuple[int, ...]:
